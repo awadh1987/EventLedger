@@ -8,6 +8,17 @@ const intlMiddleware = createMiddleware({
 
 const ROOT_DOMAIN = (process.env.NEXT_PUBLIC_ROOT_DOMAIN || 'events-ye.services').split(':')[0].toLowerCase();
 const ROOT_DOMAINS = Array.from(new Set([ROOT_DOMAIN]));
+const PROTECTED_PAGE_RE =
+  /^(?:\/(?:ar|en)(?:\/t\/[a-z0-9-]+)?)?\/(?:erp(?:\/|$)|gate(?:\/|$)|admin(?:\/|$)|portal\/dashboard(?:\/|$)|portal\/events(?:\/|$))/i;
+
+function applyNoStoreIfProtected(pathname: string, res: NextResponse): NextResponse {
+  if (PROTECTED_PAGE_RE.test(pathname)) {
+    res.headers.set('Cache-Control', 'private, no-cache, no-store, max-age=0, must-revalidate');
+    res.headers.set('Pragma', 'no-cache');
+    res.headers.set('Expires', '0');
+  }
+  return res;
+}
 
 export function middleware(req: NextRequest) {
   const { pathname, search } = req.nextUrl;
@@ -48,7 +59,7 @@ export function middleware(req: NextRequest) {
     res.headers.set('x-tenant-mode', 'TENANT_WORKSPACE');
     res.headers.set('x-tenant-identifier', slug);
     res.headers.set('x-tenant-identifier-type', 'SLUG');
-    return res;
+    return applyNoStoreIfProtected(pathname, res);
   }
 
   const host = (req.headers.get('x-forwarded-host') || req.headers.get('host') || '').split(':')[0].toLowerCase();
@@ -56,12 +67,12 @@ export function middleware(req: NextRequest) {
 
   if (host === `admin.${ROOT_DOMAIN}` || host.startsWith('admin.') || /^\/(ar|en)\/admin(\/|$)/.test(pathname)) {
     res.headers.set('x-tenant-mode', 'PLATFORM_SUPER_ADMIN');
-    return res;
+    return applyNoStoreIfProtected(pathname, res);
   }
 
   if (host === ROOT_DOMAIN || host === `www.${ROOT_DOMAIN}` || host === 'localhost' || host === '127.0.0.1') {
     res.headers.set('x-tenant-mode', 'PLATFORM_ROOT');
-    return res;
+    return applyNoStoreIfProtected(pathname, res);
   }
 
   for (const domain of ROOT_DOMAINS) {
@@ -72,7 +83,7 @@ export function middleware(req: NextRequest) {
         res.headers.set('x-tenant-slug', slug);
         res.headers.set('x-tenant-identifier', slug);
         res.headers.set('x-tenant-identifier-type', 'SLUG');
-        return res;
+        return applyNoStoreIfProtected(pathname, res);
       }
     }
   }
@@ -82,7 +93,7 @@ export function middleware(req: NextRequest) {
   res.headers.set('x-tenant-custom-domain', host);
   res.headers.set('x-tenant-identifier', host);
   res.headers.set('x-tenant-identifier-type', 'CUSTOM_DOMAIN');
-  return res;
+  return applyNoStoreIfProtected(pathname, res);
 }
 
 export const config = {

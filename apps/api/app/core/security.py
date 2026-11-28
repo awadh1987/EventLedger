@@ -21,6 +21,9 @@ from app.models.users import EventDelegate, StaffProfile, StaffRole, User, UserT
 
 bearer_scheme = HTTPBearer(auto_error=False)
 _OTP_STORE: dict[str, tuple[str, datetime, str]] = {}
+_REVOKED_JTIS: dict[str, datetime] = {}
+_AUTH_FAILURES: dict[str, list[datetime]] = {}
+_ENDPOINT_BUCKETS: dict[str, list[datetime]] = {}
 
 RBAC_MODULES = [
     "dashboard",
@@ -259,6 +262,7 @@ def create_access_token(
 ) -> str:
     expire = datetime.now(timezone.utc) + timedelta(minutes=settings.JWT_EXPIRE_MINUTES)
     payload = {
+        "jti": uuid.uuid4().hex,
         "sub": str(user_id),
         "tenant_id": str(tenant_id) if tenant_id else None,
         "user_type": user_type.value,
@@ -266,6 +270,118 @@ def create_access_token(
         "exp": expire,
     }
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+
+
+async def revoke_access_token_async(raw_token: str) -> Optional[dict]:
+    try:
+        claims = jwt.decode(raw_token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+    except PyJWTError:
+        return None
+    jti = claims.get("jti")
+    now = datetime.now(timezone.utc)
+    for k in [key for key, exp_dt in _REVOKED_JTIS.items() if exp_dt <= now]:
+        _REVOKED_JTIS.pop(k, None)
+    if jti:
+        jti_str = str(jti)
+        exp_ts = claims.get("exp")
+        if isinstance(exp_ts, (int, float)):
+            exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
+        else:
+            exp_dt = now + timedelta(minutes=settings.JWT_EXPIRE_MINUTES)
+        _REVOKED_JTIS[jti_str] = exp_dt
+        ttl = max(60, int((exp_dt - now).total_seconds()))
+        if settings.APP_ENV != "test":
+            try:
+                import redis.asyncio as aioredis
+
+                r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=0.3, socket_timeout=0.3, decode_responses=True)
+                await r.setex(f"el:revoked:{jti_str}", ttl, "1")
+                await r.aclose()
+            except Exception:
+                pass
+    return claims
+
+
+async def is_jti_revoked_async(jti: Optional[str]) -> bool:
+    if not jti:
+        return False
+    now = datetime.now(timezone.utc)
+    exp_dt = _REVOKED_JTIS.get(jti)
+    if exp_dt is not None:
+        if exp_dt > now:
+            return True
+        _REVOKED_JTIS.pop(jti, None)
+    if settings.APP_ENV != "test":
+        try:
+            import redis.asyncio as aioredis
+
+            r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=0.3, socket_timeout=0.3, decode_responses=True)
+            hit = await r.get(f"el:revoked:{jti}")
+            await r.aclose()
+            if hit:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def check_auth_rate_limit(key: str, max_attempts: int = 15, window_seconds: int = 60) -> None:
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=window_seconds)
+    attempts = [ts for ts in _AUTH_FAILURES.get(key, []) if ts > cutoff]
+    if attempts:
+        _AUTH_FAILURES[key] = attempts
+    else:
+        _AUTH_FAILURES.pop(key, None)
+    if len(attempts) >= max_attempts:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed authentication attempts. Please wait a minute and try again.",
+        )
+
+
+def record_auth_failure(key: str, window_seconds: int = 60) -> None:
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=window_seconds)
+    attempts = [ts for ts in _AUTH_FAILURES.get(key, []) if ts > cutoff]
+    attempts.append(now)
+    _AUTH_FAILURES[key] = attempts
+
+
+def clear_auth_failures(key: str) -> None:
+    _AUTH_FAILURES.pop(key, None)
+
+
+def check_endpoint_rate_limit(
+    request: Request,
+    scope: str,
+    *,
+    max_requests: int = 30,
+    window_seconds: int = 60,
+) -> None:
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    fwd_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    host = real_ip or fwd_ip or (request.client.host if request.client and request.client.host else "local")
+    req_tenant = getattr(getattr(request, "state", None), "tenant", None)
+    tenant_slug = (
+        (getattr(req_tenant, "slug", None) or request.headers.get("x-tenant-slug") or "").strip().lower()
+    )
+    bucket_key = f"{scope}:{tenant_slug}:{host}" if tenant_slug else f"{scope}:{host}"
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=window_seconds)
+    hits = [ts for ts in _ENDPOINT_BUCKETS.get(bucket_key, []) if ts > cutoff]
+    if len(hits) >= max_requests:
+        _ENDPOINT_BUCKETS[bucket_key] = hits
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded. Please slow down and try again shortly.",
+        )
+    hits.append(now)
+    _ENDPOINT_BUCKETS[bucket_key] = hits
+
+
+def clear_endpoint_rate_limits() -> None:
+    _ENDPOINT_BUCKETS.clear()
 
 
 class AuthContext:
@@ -295,6 +411,10 @@ async def get_current_auth(
         claims = jwt.decode(credentials.credentials, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
     except PyJWTError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
+
+    token_jti = claims.get("jti")
+    if token_jti and await is_jti_revoked_async(str(token_jti)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session has been signed out")
 
     user_id_str = claims.get("sub")
     if not user_id_str:

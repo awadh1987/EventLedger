@@ -14,6 +14,7 @@ from app.core.security import AuthContext, get_current_auth, require_roles, veri
 from app.models.accounting import ChartOfAccount, Invoice, JournalEntry
 from app.models.events import AuditLog, DraftStatus, DraftType, Event, EventDraft, EventMessage, GatePass
 from app.models.events_extensions import NotificationLog
+from app.models.tenant import PlatformInvoice
 from app.models.users import StaffRole, User, UserType
 from app.models.venue import EventInventoryAllocation, Hall, InventoryItem
 from app.services.accounting_service import DoubleEntryService
@@ -32,7 +33,7 @@ class PostEventMessageBody(BaseModel):
 
 class ShareDocumentBody(BaseModel):
     document_type: Literal["INVOICE", "CONTRACT", "DEPOSIT_SETTLEMENT", "BEO"]
-    channel: Literal["WHATSAPP", "EMAIL", "IN_APP"] = "WHATSAPP"
+    channel: Literal["WHATSAPP", "SMS", "EMAIL", "IN_APP"] = "WHATSAPP"
     recipient_phone: Optional[str] = None
     recipient_email: Optional[str] = None
     locale: Literal["ar", "en"] = "ar"
@@ -223,6 +224,29 @@ async def export_deposit_settlement_pdf(
     )
 
 
+@router.get("/exports/platform-invoices/{platform_invoice_id}/pdf")
+async def export_platform_invoice_pdf(
+    platform_invoice_id: uuid.UUID,
+    locale: str = Query(default="ar", pattern="^(ar|en)$"),
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    inv = (
+        await db.execute(select(PlatformInvoice).where(PlatformInvoice.id == platform_invoice_id))
+    ).scalar_one_or_none()
+    if not inv:
+        raise HTTPException(status_code=404, detail="Platform invoice not found")
+    if auth.user.user_type != UserType.SUPER_ADMIN:
+        if auth.user.user_type != UserType.INTERNAL_STAFF or auth.tenant_id != inv.tenant_id:
+            raise HTTPException(status_code=403, detail="Access denied")
+    pdf_bytes = await ImportExportService.render_platform_invoice_pdf(db, platform_invoice_id, locale)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="platform-invoice-{platform_invoice_id}-{locale}.pdf"'},
+    )
+
+
 @router.get("/notifications")
 async def list_notifications(
     limit: int = Query(default=30, ge=1, le=100),
@@ -230,6 +254,19 @@ async def list_notifications(
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
+        if auth.user.user_type == UserType.SUPER_ADMIN:
+            rows = (
+                await db.execute(
+                    select(NotificationLog)
+                    .where(NotificationLog.scope == "PLATFORM")
+                    .order_by(NotificationLog.created_at.desc())
+                    .limit(limit)
+                )
+            ).scalars().all()
+            return {
+                "unread_count": sum(1 for r in rows if not r.is_read),
+                "items": [CommsService.serialize_log(r) for r in rows],
+            }
         return {"unread_count": 0, "items": []}
 
     q = select(NotificationLog).where(NotificationLog.tenant_id == auth.tenant_id)
@@ -248,22 +285,7 @@ async def list_notifications(
     unread = sum(1 for r in rows if not r.is_read)
     return {
         "unread_count": unread,
-        "items": [
-            {
-                "id": str(r.id),
-                "event_id": str(r.event_id) if r.event_id else None,
-                "channel": r.channel,
-                "category": r.category,
-                "title": r.title,
-                "content": r.content,
-                "delivery_status": r.delivery_status,
-                "provider_message_id": r.provider_message_id,
-                "recipient_address": r.recipient_address,
-                "is_read": r.is_read,
-                "created_at": r.created_at.isoformat(),
-            }
-            for r in rows
-        ],
+        "items": [CommsService.serialize_log(r) for r in rows],
     }
 
 
@@ -274,6 +296,20 @@ async def mark_notification_read(
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
+        if auth.user.user_type == UserType.SUPER_ADMIN:
+            row = (
+                await db.execute(
+                    select(NotificationLog).where(
+                        NotificationLog.id == notification_id,
+                        NotificationLog.scope == "PLATFORM",
+                    )
+                )
+            ).scalar_one_or_none()
+            if not row:
+                raise HTTPException(status_code=404, detail="Notification not found")
+            row.is_read = True
+            await db.commit()
+            return {"status": "READ"}
         raise HTTPException(status_code=400, detail="Tenant context required")
     q = select(NotificationLog).where(
         NotificationLog.id == notification_id,
@@ -295,6 +331,19 @@ async def mark_all_notifications_read(
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
+        if auth.user.user_type == UserType.SUPER_ADMIN:
+            rows = (
+                await db.execute(
+                    select(NotificationLog).where(
+                        NotificationLog.scope == "PLATFORM",
+                        NotificationLog.is_read == False,  # noqa: E712
+                    )
+                )
+            ).scalars().all()
+            for r in rows:
+                r.is_read = True
+            await db.commit()
+            return {"status": "ALL_READ", "count": len(rows)}
         return {"status": "OK"}
     q = select(NotificationLog).where(NotificationLog.tenant_id == auth.tenant_id, NotificationLog.is_read == False)  # noqa: E712
     if auth.user.user_type in (UserType.INTERNAL_STAFF, UserType.SUPER_ADMIN):
@@ -359,28 +408,33 @@ async def share_event_document(
         title=f"مشاركة مستند · {doc_title}",
         content=msg,
         category="DOCUMENT_SHARE",
+        template_key="DOCUMENT_SHARE",
+        subject=doc_title,
         event_id=ev.id,
         recipient_user_id=client.id if client else None,
         recipient_phone=target_phone,
+        recipient_email=target_email,
         send_whatsapp=(body.channel == "WHATSAPP"),
+        send_sms=(body.channel == "SMS"),
+        send_email=(body.channel == "EMAIL"),
         channel=body.channel,
+        locale=body.locale,
     )
-    if body.channel == "EMAIL" and target_email:
-        db.add(
-            NotificationLog(
-                tenant_id=auth.tenant_id,
-                event_id=ev.id,
-                recipient_user_id=client.id if client else None,
-                recipient_address=target_email,
-                channel="EMAIL",
-                category="DOCUMENT_SHARE",
-                title=f"Email Dispatch: {doc_title}",
-                content=msg,
-                delivery_status="SIMULATED_FALLBACK",
-                provider_message_id=f"sim-mail-{uuid.uuid4().hex[:10]}",
-                is_read=True,
-            )
+    if body.channel == "SMS" and target_phone and dispatch["delivery_status"] == "DELIVERED":
+        sms_log = await CommsService.dispatch_and_log(
+            db,
+            channel="SMS",
+            title=doc_title,
+            content=msg,
+            category="DOCUMENT_SHARE",
+            template_key="DOCUMENT_SHARE",
+            tenant_id=auth.tenant_id,
+            event_id=ev.id,
+            recipient_user_id=client.id if client else None,
+            recipient_address=target_phone,
+            locale=body.locale,
         )
+        dispatch["delivery_status"] = sms_log.delivery_status
     db.add(
         AuditLog(
             tenant_id=auth.tenant_id,
@@ -405,6 +459,49 @@ async def share_event_document(
         "whatsapp_url": dispatch["whatsapp_url"],
         "mailto_url": mailto_url,
     }
+
+
+@router.post("/events/{event_id}/send-reminder")
+async def send_event_day_reminder(
+    event_id: uuid.UUID,
+    locale: Literal["ar", "en"] = Query(default="ar"),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    ev = (
+        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id))
+    ).scalar_one_or_none()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Event not found")
+    client = (await db.execute(select(User).where(User.id == ev.primary_client_id))).scalar_one_or_none()
+    if not client:
+        raise HTTPException(status_code=404, detail="Event client not found")
+    lang = locale or client.preferred_lang or "ar"
+    start_str = ev.start_time.strftime("%Y-%m-%d %H:%M")
+    dispatch = await CommsService.notify_and_whatsapp(
+        db,
+        auth.tenant_id,
+        title=f"تذكير موعد الفعالية وتصاريح البوابة · {ev.event_code}" if lang == "ar" else f"Event & Gate Readiness Reminder · {ev.event_code}",
+        content=(
+            f"نذكّركم بموعد فعاليتكم {ev.event_code} بتاريخ {start_str}. يرجى التأكد من استكمال تصاريح البوابة والـ QR."
+            if lang == "ar"
+            else f"Reminder: Event {ev.event_code} starts on {start_str}. Please confirm your Gate QR passes."
+        ),
+        category="EVENT_REMINDER",
+        template_key="EVENT_REMINDER",
+        event_id=ev.id,
+        recipient_user_id=client.id,
+        recipient_phone=client.phone,
+        recipient_email=client.email,
+        send_whatsapp=True,
+        send_sms=True,
+        send_email=bool(client.email),
+        locale=lang,
+    )
+    await db.commit()
+    return {"status": "SENT", **dispatch}
 
 
 @router.get("/events/{event_id}/messages")

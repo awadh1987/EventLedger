@@ -544,10 +544,15 @@ class DoubleEntryService:
                     title=f"تم اعتماد الدفعة المالية · {entry.entry_number}",
                     content=f"تم التحقق المحاسبي من الدفعة ({milestone.title}) بمبلغ {amount:,.2f} للفعالية {ev_obj.event_code}.",
                     category="STATUS_UPDATE",
+                    template_key="PAYMENT_VERIFIED",
                     event_id=ev_obj.id,
                     recipient_user_id=client.id,
                     recipient_phone=client.phone,
+                    recipient_email=client.email,
                     send_whatsapp=True,
+                    send_sms=True,
+                    send_email=bool(client.email),
+                    locale=client.preferred_lang or "ar",
                 )
         await db.commit()
         return {

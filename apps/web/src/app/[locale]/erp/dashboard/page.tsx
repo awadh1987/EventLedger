@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { useParams } from 'next/navigation';
+import { useParams, usePathname } from 'next/navigation';
 import {
   Calendar,
   CheckCircle2,
@@ -11,6 +11,7 @@ import {
   Edit3,
   GitCompare,
   Layers,
+  Loader2,
   Palette,
   Search,
   Send,
@@ -24,15 +25,21 @@ import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
 import { useNavigationHistory } from '@/components/navigation/NavigationHistoryProvider';
 import { useAuthSession } from '@/components/providers/auth-provider';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { CatalogControlPlane } from '@/components/erp/CatalogControlPlane';
 import { ClientAccountsControlPanel, type RichClientRow } from '@/components/erp/ClientAccountsControlPanel';
 import { InvoicingAndContractsPanel, type ErpInvoiceDetail } from '@/components/erp/InvoicingAndContractsPanel';
 import { OutlookHallCalendar, type CalendarEventRow } from '@/components/erp/OutlookHallCalendar';
 import { SecurityAndCloseControlPlane, type SecuritySubTab } from '@/components/erp/SecurityAndCloseControlPlane';
 import { BackButton } from '@/components/ui/BackButton';
+import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
+import { ModalOverlay } from '@/components/ui/ModalOverlay';
+import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownloadsSection';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { apiFetch, getAccessToken, tenantPath } from '@/lib/api';
+import { apiFetch, getAccessToken, getExplicitTenantSlugFromLocation, tenantPath } from '@/lib/api';
+import { buildSanitizedWhatsAppUrl } from '@/lib/validation';
 import type { HallInfo } from '@/lib/types';
 
 type ErpTab = 'SCHEDULE' | 'CATALOG' | 'INVOICING' | 'OPERATIONS' | 'SECURITY' | 'CLIENTS' | 'BRANDING' | 'GOVERNANCE';
@@ -146,7 +153,11 @@ export default function ErpDashboardPage() {
   const locale: 'ar' | 'en' = params?.locale === 'en' ? 'en' : 'ar';
   const isRtl = locale === 'ar';
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
-  const { tenantSlug } = useAuthSession();
+  const { user, tenantSlug } = useAuthSession();
+  const pathname = usePathname() || `/${locale}/erp/dashboard`;
+  const explicitErpSlug = getExplicitTenantSlugFromLocation(pathname);
+  const effectiveErpSlug =
+    explicitErpSlug || user?.tenant_slug || (user?.user_type !== 'SUPER_ADMIN' ? tenantSlug : '') || '';
   const { currentSearch } = useNavigationHistory();
 
   const [activeTab, setActiveTab] = useState<ErpTab>('SCHEDULE');
@@ -203,6 +214,14 @@ export default function ErpDashboardPage() {
   const [resubmitRemarks, setResubmitRemarks] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { busy, runLocked } = useActionLock();
+
+  useAutoDismiss(notice, () => setNotice(null), 4000);
+  const [confirmReject, setConfirmReject] = useState<
+    | { kind: 'APPROVAL'; id: string }
+    | { kind: 'GOV'; id: string; title: string }
+    | null
+  >(null);
 
   // Post-Event Damage Inspection modal state
   const [inspectEvent, setInspectEvent] = useState<CalendarEventRow | null>(null);
@@ -221,22 +240,28 @@ export default function ErpDashboardPage() {
       setError(tr('يرجى تسجيل الدخول بحساب الموظف', 'Staff login required'));
       return;
     }
+    if (!effectiveErpSlug) {
+      setError(null);
+      return;
+    }
     try {
       const [evs, apps, hallList, invs, , clis, br, govs] = await Promise.all([
-        apiFetch<CalendarEventRow[]>('/api/v1/bookings/events'),
-        apiFetch<ApprovalRow[]>('/api/v1/approvals?status=PENDING'),
-        apiFetch<HallInfo[]>('/api/v1/venue/halls'),
-        apiFetch<ErpInvoiceDetail[]>('/api/v1/finance/invoices').catch(() => [] as ErpInvoiceDetail[]),
-        apiFetch<InventoryRow[]>('/api/v1/venue/inventory').catch(() => [] as InventoryRow[]),
-        apiFetch<RichClientRow[]>('/api/v1/tenant/clients').catch(() => [] as RichClientRow[]),
+        apiFetch<CalendarEventRow[]>('/api/v1/bookings/events', {}, effectiveErpSlug),
+        apiFetch<ApprovalRow[]>('/api/v1/approvals?status=PENDING', {}, effectiveErpSlug),
+        apiFetch<HallInfo[]>('/api/v1/venue/halls', {}, effectiveErpSlug),
+        apiFetch<ErpInvoiceDetail[]>('/api/v1/finance/invoices', {}, effectiveErpSlug).catch(() => [] as ErpInvoiceDetail[]),
+        apiFetch<InventoryRow[]>('/api/v1/venue/inventory', {}, effectiveErpSlug).catch(() => [] as InventoryRow[]),
+        apiFetch<RichClientRow[]>('/api/v1/tenant/clients', {}, effectiveErpSlug).catch(() => [] as RichClientRow[]),
         apiFetch<{
           primary_color?: string;
           accent_color?: string;
           logo_light_url?: string | null;
           logo_dark_url?: string | null;
           favicon_url?: string | null;
-        }>('/api/v1/tenant/branding').catch(() => null),
-        apiFetch<GovernanceRequestRow[]>('/api/v1/governance/change-requests').catch(() => [] as GovernanceRequestRow[]),
+        }>('/api/v1/tenant/branding', {}, effectiveErpSlug).catch(() => null),
+        apiFetch<GovernanceRequestRow[]>('/api/v1/governance/change-requests', {}, effectiveErpSlug).catch(
+          () => [] as GovernanceRequestRow[]
+        ),
       ]);
       setEvents(evs);
       setApprovals(apps);
@@ -291,117 +316,131 @@ export default function ErpDashboardPage() {
   const eventApprovals = selectedEvent ? approvals.filter((a) => a.event_id === selectedEvent.id) : [];
   const selectedApproval = approvals.find((a) => a.id === selectedApprovalId) || approvals[0] || null;
 
-  const resolveApproval = async (id: string, decision: 'APPROVED' | 'REJECTED' | 'RETURNED_FOR_AMENDMENT') => {
-    try {
-      const res = await apiFetch<{ status: string }>(`/api/v1/approvals/${id}/resolve`, {
-        method: 'POST',
-        body: {
-          decision,
-          rejection_reason:
-            decision !== 'APPROVED' ? rejectionReason || `${decision} by ERP manager` : null,
-        },
-      });
-      setRejectionReason('');
-      setNotice(tr(`تم تنفيذ قرار الاعتماد والمزامنة (${res.status})`, `Approval resolved & synced (${res.status})`));
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to resolve approval');
-    }
-  };
-
-  const verifyMilestone = async (milestoneId: string, method: string) => {
-    try {
-      await apiFetch(`/api/v1/erp/finance/milestones/${milestoneId}/verify`, {
-        method: 'PATCH',
-        body: { payment_method: method || 'KURAIMI_BANK', is_security_deposit: false },
-      });
-      setNotice(tr('تم تأكيد الدفعة وترحيل القيد المزدوج', 'Milestone verified & journal posted'));
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Verification failed');
-    }
-  };
-
-  const saveBranding = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch('/api/v1/tenant/branding', {
-        method: 'PUT',
-        body: {
-          primary_color: branding.primary_color,
-          accent_color: branding.accent_color,
-          logo_light_url: branding.logo_light_url || null,
-          logo_dark_url: branding.logo_dark_url || null,
-          favicon_url: branding.favicon_url || null,
-        },
-      });
-      setNotice(tr('تم حفظ الهوية البصرية للمنشأة', 'Tenant branding updated'));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Branding update failed');
-    }
-  };
-
-  const submitInspection = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inspectEvent) return;
-    try {
-      const res = await apiFetch<{ status: string; deposit_status: string | null }>(
-        `/api/v1/erp/ops/events/${inspectEvent.id}/inspection`,
-        {
+  const resolveApproval = (id: string, decision: 'APPROVED' | 'REJECTED' | 'RETURNED_FOR_AMENDMENT') =>
+    runLocked(`approval:${id}`, async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ status: string }>(`/api/v1/approvals/${id}/resolve`, {
           method: 'POST',
           body: {
-            status: inspectStatus,
-            deduction_amount: inspectStatus === 'DAMAGE_CLAIMED' ? Number(deductionAmount) || 0 : 0,
-            notes: inspectNotes || null,
-            checklist_json: checklist,
+            decision,
+            rejection_reason:
+              decision !== 'APPROVED' ? rejectionReason || `${decision} by ERP manager` : null,
           },
-        }
-      );
-      setNotice(
-        tr(
-          `تم تسجيل فحص القاعة (${res.status}) — حالة التأمين: ${res.deposit_status || '-'}`,
-          `Damage inspection submitted (${res.status}) — Deposit status: ${res.deposit_status || '-'}`
-        )
-      );
-      setInspectEvent(null);
-      setInspectNotes('');
-      setDeductionAmount('0');
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to submit damage inspection');
-    }
+        });
+        setRejectionReason('');
+        setNotice(tr(`تم تنفيذ قرار الاعتماد والمزامنة (${res.status})`, `Approval resolved & synced (${res.status})`));
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to resolve approval');
+      }
+    });
+
+  const verifyMilestone = (milestoneId: string, method: string) =>
+    runLocked(`verify:${milestoneId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/erp/finance/milestones/${milestoneId}/verify`, {
+          method: 'PATCH',
+          body: { payment_method: method || 'KURAIMI_BANK', is_security_deposit: false },
+        });
+        setNotice(tr('تم تأكيد الدفعة وترحيل القيد المزدوج', 'Milestone verified & journal posted'));
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Verification failed');
+      }
+    });
+
+  const saveBranding = (e: React.FormEvent) => {
+    e.preventDefault();
+    return runLocked('save-branding', async () => {
+      setError(null);
+      try {
+        await apiFetch('/api/v1/tenant/branding', {
+          method: 'PUT',
+          body: {
+            primary_color: branding.primary_color,
+            accent_color: branding.accent_color,
+            logo_light_url: branding.logo_light_url || null,
+            logo_dark_url: branding.logo_dark_url || null,
+            favicon_url: branding.favicon_url || null,
+          },
+        });
+        setNotice(tr('تم حفظ الهوية البصرية للمنشأة', 'Tenant branding updated'));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Branding update failed');
+      }
+    });
   };
 
-  const saveInlineEventTitle = async (eventId: string) => {
-    try {
-      await apiFetch(`/api/v1/bookings/events/${eventId}`, {
-        method: 'PATCH',
-        body: { title: titleDraft.trim() || null, remarks: titleRemarks.trim() || null },
-      });
-      setEditingTitleEventId(null);
-      setTitleRemarks('');
-      setNotice(tr('تم تحديث عنوان الفعالية بنجاح', 'Event title updated'));
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update event title');
-    }
+  const submitInspection = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectEvent) return;
+    return runLocked(`inspect:${inspectEvent.id}`, async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ status: string; deposit_status: string | null }>(
+          `/api/v1/erp/ops/events/${inspectEvent.id}/inspection`,
+          {
+            method: 'POST',
+            body: {
+              status: inspectStatus,
+              deduction_amount: inspectStatus === 'DAMAGE_CLAIMED' ? Number(deductionAmount) || 0 : 0,
+              notes: inspectNotes || null,
+              checklist_json: checklist,
+            },
+          }
+        );
+        setNotice(
+          tr(
+            `تم تسجيل فحص القاعة (${res.status}) — حالة التأمين: ${res.deposit_status || '-'}`,
+            `Damage inspection submitted (${res.status}) — Deposit status: ${res.deposit_status || '-'}`
+          )
+        );
+        setInspectEvent(null);
+        setInspectNotes('');
+        setDeductionAmount('0');
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to submit damage inspection');
+      }
+    });
   };
 
-  const resolveGovRequest = async (id: string, decision: 'APPROVED' | 'REJECTED' | 'RETURNED_FOR_AMENDMENT') => {
-    try {
-      await apiFetch(`/api/v1/governance/change-requests/${id}/resolve`, {
-        method: 'POST',
-        body: { decision, remarks: govRemarksMap[id]?.trim() || null },
-      });
-      setGovRemarksMap((prev) => ({ ...prev, [id]: '' }));
-      setNotice(tr(`تم تنفيذ قرار الحوكمة (${decision})`, `Governance request ${decision}`));
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to resolve governance request');
-    }
-  };
+  const saveInlineEventTitle = (eventId: string) =>
+    runLocked(`title:${eventId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/bookings/events/${eventId}`, {
+          method: 'PATCH',
+          body: { title: titleDraft.trim() || null, remarks: titleRemarks.trim() || null },
+        });
+        setEditingTitleEventId(null);
+        setTitleRemarks('');
+        setNotice(tr('تم تحديث عنوان الفعالية بنجاح', 'Event title updated'));
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to update event title');
+      }
+    });
 
-  const submitTenantGovRequest = async (e: React.FormEvent) => {
+  const resolveGovRequest = (id: string, decision: 'APPROVED' | 'REJECTED' | 'RETURNED_FOR_AMENDMENT') =>
+    runLocked(`gov:${id}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/governance/change-requests/${id}/resolve`, {
+          method: 'POST',
+          body: { decision, remarks: govRemarksMap[id]?.trim() || null },
+        });
+        setGovRemarksMap((prev) => ({ ...prev, [id]: '' }));
+        setNotice(tr(`تم تنفيذ قرار الحوكمة (${decision})`, `Governance request ${decision}`));
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to resolve governance request');
+      }
+    });
+
+  const submitTenantGovRequest = (e: React.FormEvent) => {
     e.preventDefault();
     const proposed: Record<string, unknown> = {};
     if (tenantGovForm.name.trim()) proposed.name = tenantGovForm.name.trim();
@@ -413,31 +452,34 @@ export default function ErpDashboardPage() {
       setError(tr('أدخل حقلاً واحداً على الأقل للتعديل', 'Provide at least one field to update'));
       return;
     }
-    try {
-      if (resubmitTenantId) {
-        await apiFetch(`/api/v1/governance/change-requests/${resubmitTenantId}/resubmit`, {
-          method: 'PATCH',
-          body: { proposed_values: proposed, remarks: resubmitRemarks.trim() || tenantGovForm.remarks.trim() || null },
-        });
-        setNotice(tr('تم تعديل وإعادة إرسال الطلب لمدير المنصة', 'Amended request resubmitted to Super Admin'));
-        setResubmitTenantId(null);
-        setResubmitRemarks('');
-      } else {
-        await apiFetch('/api/v1/governance/change-requests', {
-          method: 'POST',
-          body: {
-            target_entity_type: 'TENANT',
-            proposed_values: proposed,
-            remarks: tenantGovForm.remarks.trim() || null,
-          },
-        });
-        setNotice(tr('تم رفع طلب تعديل بيانات المنشأة لمدير المنصة', 'Tenant change request submitted for Super Admin approval'));
+    return runLocked('tenant-gov-submit', async () => {
+      setError(null);
+      try {
+        if (resubmitTenantId) {
+          await apiFetch(`/api/v1/governance/change-requests/${resubmitTenantId}/resubmit`, {
+            method: 'PATCH',
+            body: { proposed_values: proposed, remarks: resubmitRemarks.trim() || tenantGovForm.remarks.trim() || null },
+          });
+          setNotice(tr('تم تعديل وإعادة إرسال الطلب لمدير المنصة', 'Amended request resubmitted to Super Admin'));
+          setResubmitTenantId(null);
+          setResubmitRemarks('');
+        } else {
+          await apiFetch('/api/v1/governance/change-requests', {
+            method: 'POST',
+            body: {
+              target_entity_type: 'TENANT',
+              proposed_values: proposed,
+              remarks: tenantGovForm.remarks.trim() || null,
+            },
+          });
+          setNotice(tr('تم رفع طلب تعديل بيانات المنشأة لمدير المنصة', 'Tenant change request submitted for Super Admin approval'));
+        }
+        setTenantGovForm({ name: '', slug: '', custom_domain: '', currency: '', tax_rate: '', remarks: '' });
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to submit governance request');
       }
-      setTenantGovForm({ name: '', slug: '', custom_domain: '', currency: '', tax_rate: '', remarks: '' });
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to submit governance request');
-    }
+    });
   };
 
   const totalRevenue = events.reduce((acc, e) => acc + (e.total_amount || 0), 0);
@@ -464,10 +506,10 @@ export default function ErpDashboardPage() {
       : 0;
 
   return (
-    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
       <AppHeader locale={locale} />
 
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+      <main className="mx-auto max-w-7xl min-w-0 space-y-6 px-4 py-6 sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-3 text-start">
           <SpotlightHeading as="h1" className="text-start text-2xl">
             {tr('لوحة تحكم إدارة القاعة (ERP)', 'Tenant Operations & Venue Control Panel')}
@@ -528,11 +570,23 @@ export default function ErpDashboardPage() {
 
         {notice && (
           <SpotlightCard className="border-emerald-500/40 bg-emerald-500/10 py-3 text-start text-xs text-emerald-600 dark:text-emerald-300">
-            {notice}
+            <div className="flex items-start justify-between gap-2">
+              <span className="min-w-0 flex-1 break-words">{notice}</span>
+              <button type="button" onClick={() => setNotice(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5 opacity-70 hover:opacity-100">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </SpotlightCard>
         )}
         {error && (
-          <SpotlightCard className="border-rose-500/40 bg-rose-500/10 py-3 text-start text-xs text-rose-500">{error}</SpotlightCard>
+          <SpotlightCard role="alert" className="border-rose-500/40 bg-rose-500/10 py-3 text-start text-xs text-rose-500">
+            <div className="flex items-start justify-between gap-2">
+              <span className="min-w-0 flex-1 break-words">{error}</span>
+              <button type="button" onClick={() => setError(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5 opacity-70 hover:opacity-100">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </SpotlightCard>
         )}
 
         {/* Horizontal Underlined Sub-Tabs */}
@@ -559,7 +613,7 @@ export default function ErpDashboardPage() {
 
         {/* Main Content + Right-Side Event Inspector */}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <div className="space-y-6 lg:col-span-8">
+          <div className="min-w-0 space-y-6 lg:col-span-8">
             {activeTab === 'SCHEDULE' && (
               <OutlookHallCalendar
                 locale={locale}
@@ -646,22 +700,25 @@ export default function ErpDashboardPage() {
                           />
                           <button
                             type="button"
+                            disabled={busy}
                             onClick={() => resolveApproval(selectedApproval.id, 'APPROVED')}
-                            className="min-h-[38px] rounded-lg bg-emerald-600 px-3 font-bold text-white"
+                            className="min-h-[38px] rounded-lg bg-emerald-600 px-3 font-bold text-white disabled:opacity-50"
                           >
                             {tr('اعتماد ومزامنة', 'Approve & Sync')}
                           </button>
                           <button
                             type="button"
+                            disabled={busy}
                             onClick={() => resolveApproval(selectedApproval.id, 'RETURNED_FOR_AMENDMENT')}
-                            className="min-h-[38px] rounded-lg bg-amber-500 px-3 font-bold text-slate-950"
+                            className="min-h-[38px] rounded-lg bg-amber-500 px-3 font-bold text-slate-950 disabled:opacity-50"
                           >
                             {tr('إعادة للتعديل', 'Return')}
                           </button>
                           <button
                             type="button"
-                            onClick={() => resolveApproval(selectedApproval.id, 'REJECTED')}
-                            className="min-h-[38px] rounded-lg bg-rose-600 px-3 font-bold text-white"
+                            disabled={busy}
+                            onClick={() => setConfirmReject({ kind: 'APPROVAL', id: selectedApproval.id })}
+                            className="min-h-[38px] rounded-lg bg-rose-600 px-3 font-bold text-white disabled:opacity-50"
                           >
                             {tr('رفض', 'Reject')}
                           </button>
@@ -716,14 +773,14 @@ export default function ErpDashboardPage() {
                               {tr('مقدم الطلب:', 'Requester:')} {g.requester_name} · {g.target_entity_type}
                               {g.requester_remarks ? ` — "${g.requester_remarks}"` : ''}
                             </div>
-                            <div className="grid gap-2 rounded-lg bg-slate-100 p-2 font-mono text-[11px] dark:bg-slate-900 sm:grid-cols-2">
-                              <div>
+                            <div className="grid grid-cols-1 gap-2 rounded-lg bg-slate-100 p-2 font-mono text-[11px] dark:bg-slate-900 sm:grid-cols-2">
+                              <div className="min-w-0">
                                 <div className="text-[10px] font-bold text-slate-500">{tr('الحالي', 'Current')}</div>
-                                <pre className="whitespace-pre-wrap">{JSON.stringify(g.current_values, null, 1)}</pre>
+                                <pre className="whitespace-pre-wrap break-all">{JSON.stringify(g.current_values, null, 1)}</pre>
                               </div>
-                              <div>
+                              <div className="min-w-0">
                                 <div className="text-[10px] font-bold text-emerald-500">{tr('المقترح', 'Proposed')}</div>
-                                <pre className="whitespace-pre-wrap">{JSON.stringify(g.proposed_values, null, 1)}</pre>
+                                <pre className="whitespace-pre-wrap break-all">{JSON.stringify(g.proposed_values, null, 1)}</pre>
                               </div>
                             </div>
                             {(g.status === 'PENDING' || g.status === 'RETURNED_FOR_AMENDMENT') && (
@@ -736,22 +793,25 @@ export default function ErpDashboardPage() {
                                 />
                                 <button
                                   type="button"
+                                  disabled={busy}
                                   onClick={() => resolveGovRequest(g.id, 'APPROVED')}
-                                  className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white"
+                                  className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white disabled:opacity-50"
                                 >
                                   {tr('اعتماد', 'Approve')}
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={busy}
                                   onClick={() => resolveGovRequest(g.id, 'RETURNED_FOR_AMENDMENT')}
-                                  className="rounded-lg bg-amber-500 px-3 py-1.5 font-bold text-slate-950"
+                                  className="rounded-lg bg-amber-500 px-3 py-1.5 font-bold text-slate-950 disabled:opacity-50"
                                 >
                                   {tr('إعادة للتعديل', 'Return')}
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => resolveGovRequest(g.id, 'REJECTED')}
-                                  className="rounded-lg bg-rose-600 px-3 py-1.5 font-bold text-white"
+                                  disabled={busy}
+                                  onClick={() => setConfirmReject({ kind: 'GOV', id: g.id, title: g.request_title })}
+                                  className="rounded-lg bg-rose-600 px-3 py-1.5 font-bold text-white disabled:opacity-50"
                                 >
                                   {tr('رفض', 'Reject')}
                                 </button>
@@ -793,13 +853,13 @@ export default function ErpDashboardPage() {
                       placeholder={tr('النطاق المخصص (CNAME)', 'Custom Domain (optional)')}
                       className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
                     />
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       <input
                         dir="ltr"
                         value={tenantGovForm.currency}
                         onChange={(e) => setTenantGovForm({ ...tenantGovForm, currency: e.target.value })}
                         placeholder={tr('العملة (USD)', 'Currency')}
-                        className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
+                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
                       />
                       <input
                         dir="ltr"
@@ -808,7 +868,7 @@ export default function ErpDashboardPage() {
                         value={tenantGovForm.tax_rate}
                         onChange={(e) => setTenantGovForm({ ...tenantGovForm, tax_rate: e.target.value })}
                         placeholder={tr('نسبة الضريبة %', 'Tax Rate %')}
-                        className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
+                        className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
                       />
                     </div>
                     <input
@@ -821,21 +881,22 @@ export default function ErpDashboardPage() {
                       placeholder={tr('سبب التعديل / ملاحظات لمدير المنصة', 'Reason / remarks for Super Admin')}
                       className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 sm:col-span-2 dark:border-slate-700 dark:bg-slate-950"
                     />
-                    <div className="flex gap-2 sm:col-span-2">
-                      <button type="submit" className="min-h-[38px] rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950">
+                    <div className="flex flex-wrap gap-2 sm:col-span-2">
+                      <button type="submit" disabled={busy} className="min-h-[38px] rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950 disabled:opacity-50">
                         {resubmitTenantId ? tr('إعادة إرسال للمنصة', 'Resubmit Request') : tr('رفع الطلب لمدير المنصة', 'Submit to Super Admin')}
                       </button>
                       {resubmitTenantId && (
-                        <button
-                          type="button"
+                        <BackButton
+                          locale={locale}
+                          showLabel
+                          labelAr="رجوع"
+                          labelEn="Back"
                           onClick={() => {
                             setResubmitTenantId(null);
                             setTenantGovForm({ name: '', slug: '', custom_domain: '', currency: '', tax_rate: '', remarks: '' });
                           }}
-                          className="min-h-[38px] rounded-lg border border-slate-300 px-3 dark:border-slate-700"
-                        >
-                          {tr('إلغاء', 'Cancel')}
-                        </button>
+                          className="!min-h-[38px] px-3"
+                        />
                       )}
                     </div>
                   </form>
@@ -936,7 +997,7 @@ export default function ErpDashboardPage() {
           </div>
 
           {/* Live Right-Side Event Inspector Panel */}
-          <aside className="lg:col-span-4">
+          <aside className="min-w-0 lg:col-span-4">
             <SpotlightCard className="sticky top-20 space-y-4 text-start">
               <SpotlightHeading as="h2" className="text-base">
                 {tr('مفتش الفعالية المباشر', 'Live Event Inspector')}
@@ -945,10 +1006,10 @@ export default function ErpDashboardPage() {
               {!selectedEvent ? (
                 <p className="text-xs text-slate-500">{tr('اختر فعالية من الجدول للمعاينة.', 'Select an event to inspect.')}</p>
               ) : (
-                <div className="space-y-4 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono text-sm font-bold text-amber-500">{selectedEvent.event_code}</span>
-                    <span className={`rounded border px-2 py-0.5 font-bold ${STATUS_STYLE[selectedEvent.status] || STATUS_STYLE.CONFIRMED}`}>
+                <div className="min-w-0 space-y-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="break-all font-mono text-sm font-bold text-amber-500">{selectedEvent.event_code}</span>
+                    <span className={`shrink-0 rounded border px-2 py-0.5 font-bold ${STATUS_STYLE[selectedEvent.status] || STATUS_STYLE.CONFIRMED}`}>
                       {selectedEvent.status}
                     </span>
                   </div>
@@ -973,6 +1034,12 @@ export default function ErpDashboardPage() {
                     </div>
                     {editingTitleEventId === selectedEvent.id && (
                       <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/5 p-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-amber-600 dark:text-amber-300">
+                            {tr('تعديل عنوان الفعالية', 'Edit Event Title')}
+                          </span>
+                          <BackButton locale={locale} compact onClick={() => setEditingTitleEventId(null)} />
+                        </div>
                         <input
                           value={titleDraft}
                           onChange={(e) => setTitleDraft(e.target.value)}
@@ -985,11 +1052,12 @@ export default function ErpDashboardPage() {
                           placeholder={tr('ملاحظة سجل التدقيق (اختياري)', 'Audit remarks (optional)')}
                           className="min-h-[34px] w-full rounded border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950"
                         />
-                        <div className="flex gap-1.5">
+                        <div className="flex flex-wrap gap-1.5">
                           <button
                             type="button"
+                            disabled={busy}
                             onClick={() => saveInlineEventTitle(selectedEvent.id)}
-                            className="rounded bg-[var(--brand-primary,#D4AF37)] px-2.5 py-1 text-[11px] font-bold text-slate-950"
+                            className="rounded bg-[var(--brand-primary,#D4AF37)] px-2.5 py-1 text-[11px] font-bold text-slate-950 disabled:opacity-50"
                           >
                             {tr('حفظ', 'Save')}
                           </button>
@@ -1105,6 +1173,19 @@ export default function ErpDashboardPage() {
                     >
                       {tr('فحص سريع', 'Quick Inspect')}
                     </button>
+                    <a
+                      href={buildSanitizedWhatsAppUrl(
+                        selectedEvent.client_phone,
+                        isRtl
+                          ? `ملخص الحجز (${selectedEvent.event_code})\nالعميل: ${selectedEvent.client_name}\nالقاعة: ${selectedEvent.hall_name_ar}\nالتاريخ: ${selectedEvent.start_time.slice(0, 16).replace('T', ' ')}\nالحالة: ${selectedEvent.status}\nالإجمالي: ${Number(selectedEvent.total_amount).toLocaleString()}`
+                          : `Booking Summary (${selectedEvent.event_code})\nClient: ${selectedEvent.client_name}\nHall: ${selectedEvent.hall_name}\nDate: ${selectedEvent.start_time.slice(0, 16).replace('T', ' ')}\nStatus: ${selectedEvent.status}\nTotal: ${Number(selectedEvent.total_amount).toLocaleString()}`
+                      )}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 font-bold text-emerald-700 dark:text-emerald-300"
+                    >
+                      {tr('تأكيد واتساب', 'WA Booking')}
+                    </a>
                     <Link
                       href={
                         process.env.NEXT_PUBLIC_BUILD_TARGET === 'NATIVE'
@@ -1121,92 +1202,108 @@ export default function ErpDashboardPage() {
             </SpotlightCard>
           </aside>
         </div>
+
+        <NativeAppDownloadsSection locale={locale} mode="TENANT_ERP" tenantSlug={effectiveErpSlug} />
       </main>
 
       {/* Post-Event Damage Inspection Modal */}
-      {inspectEvent && (
-        <div
-          dir={isRtl ? 'rtl' : 'ltr'}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
-        >
-          <SpotlightCard className="w-full max-w-lg space-y-4 text-start">
-            <div className="flex items-center justify-between gap-2">
-              <SpotlightHeading as="h3" className="text-start text-lg">
-                {tr(`فحص القاعة وتسوية التأمين (${inspectEvent.event_code})`, `Post-Event Damage Inspection (${inspectEvent.event_code})`)}
-              </SpotlightHeading>
-              <div className="flex items-center gap-2">
-                <BackButton locale={locale} compact onClick={() => setInspectEvent(null)} />
-                <button type="button" onClick={() => setInspectEvent(null)} aria-label="Close modal" className="rounded-lg p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white">
-                  <X className="h-5 w-5" />
-                </button>
-              </div>
+      <ModalOverlay
+        open={Boolean(inspectEvent)}
+        onClose={() => setInspectEvent(null)}
+        onBack={() => setInspectEvent(null)}
+        busy={busy}
+        locale={locale}
+        maxWidthClass="max-w-lg"
+        title={inspectEvent ? tr(`فحص القاعة وتسوية التأمين (${inspectEvent.event_code})`, `Post-Event Damage Inspection (${inspectEvent.event_code})`) : ''}
+      >
+        {inspectEvent && (
+          <form onSubmit={submitInspection} className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {Object.entries(checklist).map(([key, val]) => (
+                <label key={key} className="flex min-w-0 items-center gap-2 rounded-lg border border-slate-200 p-2.5 dark:border-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={val}
+                    onChange={(e) => setChecklist((prev) => ({ ...prev, [key]: e.target.checked }))}
+                  />
+                  <span className="min-w-0 break-words capitalize">{key.replace(/_/g, ' ')}</span>
+                </label>
+              ))}
             </div>
 
-            <form onSubmit={submitInspection} className="space-y-4 text-xs">
-              <div className="grid grid-cols-2 gap-2">
-                {Object.entries(checklist).map(([key, val]) => (
-                  <label key={key} className="flex items-center gap-2 rounded-lg border border-slate-200 p-2.5 dark:border-slate-800">
-                    <input
-                      type="checkbox"
-                      checked={val}
-                      onChange={(e) => setChecklist((prev) => ({ ...prev, [key]: e.target.checked }))}
-                    />
-                    <span className="capitalize">{key.replace(/_/g, ' ')}</span>
-                  </label>
-                ))}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="min-w-0">
+                <label className="mb-1 block font-semibold">{tr('نتيجة الفحص', 'Inspection Result')}</label>
+                <select
+                  value={inspectStatus}
+                  onChange={(e) => setInspectStatus(e.target.value as 'PASSED' | 'DAMAGE_CLAIMED')}
+                  className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="PASSED">{tr('سليم — اعتماد استرداد التأمين', 'PASSED — Release Deposit')}</option>
+                  <option value="DAMAGE_CLAIMED">{tr('أضرار — خصم من التأمين', 'DAMAGE_CLAIMED — Deduct')}</option>
+                </select>
               </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block font-semibold">{tr('نتيجة الفحص', 'Inspection Result')}</label>
-                  <select
-                    value={inspectStatus}
-                    onChange={(e) => setInspectStatus(e.target.value as 'PASSED' | 'DAMAGE_CLAIMED')}
-                    className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
-                  >
-                    <option value="PASSED">{tr('سليم — اعتماد استرداد التأمين', 'PASSED — Release Deposit')}</option>
-                    <option value="DAMAGE_CLAIMED">{tr('أضرار — خصم من التأمين', 'DAMAGE_CLAIMED — Deduct')}</option>
-                  </select>
+              {inspectStatus === 'DAMAGE_CLAIMED' && (
+                <div className="min-w-0">
+                  <label className="mb-1 block font-semibold">{tr('مبلغ الخصم', 'Deduction Amount')}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={deductionAmount}
+                    onChange={(e) => setDeductionAmount(e.target.value)}
+                    className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono dark:border-slate-700 dark:bg-slate-950"
+                  />
                 </div>
-                {inspectStatus === 'DAMAGE_CLAIMED' && (
-                  <div>
-                    <label className="mb-1 block font-semibold">{tr('مبلغ الخصم', 'Deduction Amount')}</label>
-                    <input
-                      type="number"
-                      min={0}
-                      step="0.01"
-                      value={deductionAmount}
-                      onChange={(e) => setDeductionAmount(e.target.value)}
-                      className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono dark:border-slate-700 dark:bg-slate-950"
-                    />
-                  </div>
-                )}
-              </div>
+              )}
+            </div>
 
-              <div>
-                <label className="mb-1 block font-semibold">{tr('ملاحظات المشرف', 'Inspector Notes')}</label>
-                <textarea
-                  rows={2}
-                  value={inspectNotes}
-                  onChange={(e) => setInspectNotes(e.target.value)}
-                  placeholder={tr('حالة القاعة والتجهيزات...', 'Hall and equipment condition...')}
-                  className="w-full rounded-lg border border-slate-300 bg-white p-2.5 dark:border-slate-700 dark:bg-slate-950"
-                />
-              </div>
+            <div>
+              <label className="mb-1 block font-semibold">{tr('ملاحظات المشرف', 'Inspector Notes')}</label>
+              <textarea
+                rows={2}
+                value={inspectNotes}
+                onChange={(e) => setInspectNotes(e.target.value)}
+                placeholder={tr('حالة القاعة والتجهيزات...', 'Hall and equipment condition...')}
+                className="w-full rounded-lg border border-slate-300 bg-white p-2.5 dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
 
-              <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setInspectEvent(null)} className="min-h-[40px] rounded-lg border border-slate-300 px-4 font-semibold dark:border-slate-700">
-                  {tr('إلغاء', 'Cancel')}
-                </button>
-                <button type="submit" className="min-h-[40px] rounded-lg bg-[var(--brand-primary,#D4AF37)] px-5 font-bold text-slate-950">
-                  {tr('حفظ الفحص وإتمام الفعالية', 'Submit Inspection & Complete')}
-                </button>
-              </div>
-            </form>
-          </SpotlightCard>
-        </div>
-      )}
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <button type="button" disabled={busy} onClick={() => setInspectEvent(null)} className="min-h-[40px] rounded-lg border border-slate-300 px-4 font-semibold disabled:opacity-50 dark:border-slate-700">
+                {tr('إلغاء', 'Cancel')}
+              </button>
+              <button type="submit" disabled={busy} className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-5 font-bold text-slate-950 disabled:opacity-50">
+                {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{tr('حفظ الفحص وإتمام الفعالية', 'Submit Inspection & Complete')}</span>
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalOverlay>
 
+      <ConfirmActionModal
+        open={Boolean(confirmReject)}
+        locale={locale}
+        tone="danger"
+        loading={busy}
+        title={
+          confirmReject?.kind === 'GOV'
+            ? tr(`رفض طلب الحوكمة (${confirmReject.title})`, `Reject Governance Request`)
+            : tr('رفض طلب التعديل', 'Reject Change Request')
+        }
+        description={tr(
+          'سيتم رفض الطلب وتسجيل القرار في سجل التدقيق دون تطبيق التعديلات.',
+          'The request will be rejected and logged in the audit trail without applying changes.'
+        )}
+        onCancel={() => setConfirmReject(null)}
+        onConfirm={async () => {
+          if (!confirmReject) return;
+          if (confirmReject.kind === 'APPROVAL') await resolveApproval(confirmReject.id, 'REJECTED');
+          else await resolveGovRequest(confirmReject.id, 'REJECTED');
+          setConfirmReject(null);
+        }}
+      />
       <MobileBottomNav persona="ERP_STAFF" locale={locale} />
     </div>
   );

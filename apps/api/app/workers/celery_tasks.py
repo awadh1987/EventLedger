@@ -1,14 +1,30 @@
 import asyncio
+from datetime import timedelta
 import uuid
 from celery import Celery
+from celery.schedules import crontab
 from sqlalchemy import select
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.accounting import Invoice, InvoiceStatus, JournalEntry, PaymentMilestone
+from app.models.base import utcnow
 from app.models.events import Event, EventStatus
+from app.models.tenant import Tenant
+from app.models.users import User
 from app.services.accounting_service import DoubleEntryService
+from app.services.comms_service import CommsService
 
 celery_app = Celery("eventledger_worker", broker=settings.REDIS_URL, backend=settings.REDIS_URL)
+celery_app.conf.beat_schedule = {
+    "sweep-overdue-48h-holds": {
+        "task": "eventledger.sweep_overdue_48h_holds",
+        "schedule": crontab(minute="*/15"),
+    },
+    "send-lifecycle-reminders": {
+        "task": "eventledger.send_lifecycle_reminders",
+        "schedule": crontab(minute=5),
+    },
+}
 
 
 async def _expire_hold_async(event_id_str: str) -> str:
@@ -53,10 +69,101 @@ async def _expire_hold_async(event_id_str: str) -> str:
             inv.status = InvoiceStatus.VOIDED
 
         ev.status = EventStatus.CANCELLED
+        client = (await db.execute(select(User).where(User.id == ev.primary_client_id))).scalar_one_or_none()
+        if client:
+            lang = "en" if (client.preferred_lang or "ar").lower().startswith("en") else "ar"
+            await CommsService.notify_and_whatsapp(
+                db,
+                ev.tenant_id,
+                title=f"انتهاء مهلة الحجز المؤقت · {ev.event_code}" if lang == "ar" else f"Provisional Hold Expired · {ev.event_code}",
+                content=(
+                    f"تم إلغاء الحجز المؤقت {ev.event_code} لانتهاء مهلة الـ 48 ساعة دون سداد دفعة التأكيد."
+                    if lang == "ar"
+                    else f"Provisional hold {ev.event_code} was cancelled automatically after 48 hours without deposit settlement."
+                ),
+                category="HOLD_EXPIRED",
+                template_key="HOLD_EXPIRED_48H",
+                event_id=ev.id,
+                recipient_user_id=client.id,
+                recipient_phone=client.phone,
+                recipient_email=client.email,
+                send_whatsapp=True,
+                send_email=bool(client.email),
+                locale=lang,
+            )
+        tenant = (await db.execute(select(Tenant).where(Tenant.id == ev.tenant_id))).scalar_one_or_none()
+        if tenant:
+            await CommsService.notify_tenant_staff(
+                db,
+                tenant,
+                title=f"انتهاء مهلة حجز مؤقت · {ev.event_code}",
+                content=f"تم إلغاء الحجز المؤقت {ev.event_code} تلقائياً لانتهاء مهلة الـ 48 ساعة.",
+                category="HOLD_EXPIRED",
+                template_key="HOLD_EXPIRED_48H",
+                event_id=ev.id,
+                send_whatsapp_alert=True,
+                send_email_alert=False,
+            )
         await db.commit()
         return "EXPIRED_AND_CANCELLED"
+
+
+async def sweep_overdue_48h_holds_async() -> dict:
+    now = utcnow()
+    checked = 0
+    expired = 0
+    skipped_paid = 0
+    async with AsyncSessionLocal() as db:
+        tenants = (await db.execute(select(Tenant).where(Tenant.is_active == True))).scalars().all()  # noqa: E712
+        overdue_ids: list[str] = []
+        for t in tenants:
+            hold_hours = int((t.settings or {}).get("holdExpiryHours", 48) or 48) if isinstance(t.settings, dict) else 48
+            cutoff = now - timedelta(hours=max(1, hold_hours))
+            rows = (
+                await db.execute(
+                    select(Event.id).where(
+                        Event.tenant_id == t.id,
+                        Event.status == EventStatus.HOLD_48H,
+                        Event.created_at <= cutoff,
+                    )
+                )
+            ).scalars().all()
+            for eid in rows:
+                overdue_ids.append(str(eid))
+    for eid_str in overdue_ids:
+        checked += 1
+        outcome = await _expire_hold_async(eid_str)
+        if outcome == "EXPIRED_AND_CANCELLED":
+            expired += 1
+        elif outcome == "PAID_OR_UNDER_REVIEW":
+            skipped_paid += 1
+    return {"checked": checked, "expired": expired, "skipped_paid_or_review": skipped_paid}
+
+
+async def _process_all_lifecycle_reminders_async() -> dict:
+    hold_sweep = await sweep_overdue_48h_holds_async()
+    summary = {"tenants": 0, "reminded_holds": 0, "reminded_events": 0, "hold_sweep": hold_sweep}
+    async with AsyncSessionLocal() as db:
+        tenants = (await db.execute(select(Tenant).where(Tenant.is_active == True))).scalars().all()  # noqa: E712
+        for t in tenants:
+            res = await CommsService.process_tenant_lifecycle_reminders(db, t)
+            summary["tenants"] += 1
+            summary["reminded_holds"] += res["reminded_holds"]
+            summary["reminded_events"] += res["reminded_events"]
+        await db.commit()
+    return summary
 
 
 @celery_app.task(name="eventledger.expire_unpaid_48h_hold")
 def expire_unpaid_48h_hold(event_id: str) -> str:
     return asyncio.run(_expire_hold_async(event_id))
+
+
+@celery_app.task(name="eventledger.sweep_overdue_48h_holds")
+def sweep_overdue_48h_holds() -> dict:
+    return asyncio.run(sweep_overdue_48h_holds_async())
+
+
+@celery_app.task(name="eventledger.send_lifecycle_reminders")
+def send_lifecycle_reminders() -> dict:
+    return asyncio.run(_process_all_lifecycle_reminders_async())

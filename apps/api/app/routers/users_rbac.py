@@ -3,12 +3,17 @@ import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.validators import (
+    validate_email_strict,
+    validate_optional_strict_phone,
+    validate_strict_phone,
+)
 from app.core.security import (
     RBAC_ACTIONS,
     RBAC_MODULES,
@@ -26,52 +31,109 @@ router = APIRouter(prefix="/api/v1", tags=["Tenant Users, RBAC & Platform User O
 
 
 class CreateTenantUserBody(BaseModel):
-    full_name: str = Field(..., min_length=2, max_length=255)
-    phone: str = Field(..., min_length=7, max_length=40)
-    email: Optional[str] = Field(default=None, max_length=255)
-    password: str = Field(..., min_length=8)
+    full_name: str = Field(..., min_length=2, max_length=120)
+    phone: str = Field(..., min_length=7, max_length=32)
+    email: Optional[str] = Field(default=None, max_length=160)
+    password: str = Field(..., min_length=8, max_length=128)
     staff_role: StaffRole = StaffRole.STAFF
     custom_role_title: Optional[str] = Field(default=None, max_length=120)
     department: str = Field(default="OPERATIONS", max_length=80)
-    max_discount_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100)
-    commission_rate: Decimal = Field(default=Decimal("0.00"), ge=0, le=100)
+    max_discount_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, allow_inf_nan=False)
+    commission_rate: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, allow_inf_nan=False)
     is_2fa_enabled: bool = False
     is_active: bool = True
     permissions: Optional[dict[str, list[str]]] = None
 
+    @field_validator("full_name")
+    @classmethod
+    def _clean_full_name(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
+
+    @field_validator("phone")
+    @classmethod
+    def _check_phone(cls, v: str) -> str:
+        return validate_strict_phone(v)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, v: Optional[str]) -> Optional[str]:
+        return validate_email_strict(v)
+
 
 class UpdateTenantUserBody(BaseModel):
-    full_name: Optional[str] = Field(default=None, min_length=2, max_length=255)
-    phone: Optional[str] = Field(default=None, min_length=7, max_length=40)
-    email: Optional[str] = Field(default=None, max_length=255)
+    full_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    phone: Optional[str] = Field(default=None, min_length=7, max_length=32)
+    email: Optional[str] = Field(default=None, max_length=160)
     staff_role: Optional[StaffRole] = None
     custom_role_title: Optional[str] = Field(default=None, max_length=120)
     department: Optional[str] = Field(default=None, max_length=80)
-    max_discount_percent: Optional[Decimal] = Field(default=None, ge=0, le=100)
-    commission_rate: Optional[Decimal] = Field(default=None, ge=0, le=100)
+    max_discount_percent: Optional[Decimal] = Field(default=None, ge=0, le=100, allow_inf_nan=False)
+    commission_rate: Optional[Decimal] = Field(default=None, ge=0, le=100, allow_inf_nan=False)
     is_2fa_enabled: Optional[bool] = None
     phone_verified: Optional[bool] = None
     is_active: Optional[bool] = None
     permissions: Optional[dict[str, list[str]]] = None
 
+    @field_validator("full_name")
+    @classmethod
+    def _clean_full_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
+
+    @field_validator("phone")
+    @classmethod
+    def _check_phone(cls, v: Optional[str]) -> Optional[str]:
+        return validate_optional_strict_phone(v)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, v: Optional[str]) -> Optional[str]:
+        return validate_email_strict(v)
+
 
 class ResetUserPasswordBody(BaseModel):
-    new_password: str = Field(..., min_length=8)
+    new_password: str = Field(..., min_length=8, max_length=128)
 
 
 class AdminCreateUserBody(BaseModel):
     tenant_id: Optional[uuid.UUID] = None
     user_type: UserType = UserType.INTERNAL_STAFF
-    full_name: str = Field(..., min_length=2, max_length=255)
-    phone: str = Field(..., min_length=7, max_length=40)
-    email: Optional[str] = Field(default=None, max_length=255)
-    password: str = Field(..., min_length=8)
+    full_name: str = Field(..., min_length=2, max_length=120)
+    phone: str = Field(..., min_length=7, max_length=32)
+    email: Optional[str] = Field(default=None, max_length=160)
+    password: str = Field(..., min_length=8, max_length=128)
     staff_role: Optional[StaffRole] = StaffRole.ADMIN
     custom_role_title: Optional[str] = Field(default=None, max_length=120)
     department: str = Field(default="MANAGEMENT", max_length=80)
+    max_discount_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, allow_inf_nan=False)
     is_2fa_enabled: bool = False
     is_active: bool = True
     permissions: Optional[dict[str, list[str]]] = None
+
+    @field_validator("full_name")
+    @classmethod
+    def _clean_full_name(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
+
+    @field_validator("phone")
+    @classmethod
+    def _check_phone(cls, v: str) -> str:
+        return validate_strict_phone(v)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, v: Optional[str]) -> Optional[str]:
+        return validate_email_strict(v)
 
 
 class AdminUpdateUserBody(UpdateTenantUserBody):
@@ -569,9 +631,25 @@ async def admin_update_user(
     if body.full_name is not None:
         user.full_name = body.full_name.strip()
     if body.phone is not None:
-        user.phone = body.phone.strip()
+        clean_phone = body.phone.strip()
+        if clean_phone != user.phone:
+            scope_filter = User.tenant_id.is_(None) if user.tenant_id is None else (User.tenant_id == user.tenant_id)
+            dup_phone = (
+                await db.execute(select(User.id).where(scope_filter, User.phone == clean_phone, User.id != user.id))
+            ).scalar_one_or_none()
+            if dup_phone:
+                raise HTTPException(status_code=409, detail="Phone number already exists in scope")
+            user.phone = clean_phone
     if body.email is not None:
-        user.email = body.email.strip().lower() or None
+        clean_email = body.email.strip().lower() or None
+        if clean_email and clean_email != user.email:
+            scope_filter = User.tenant_id.is_(None) if user.tenant_id is None else (User.tenant_id == user.tenant_id)
+            dup_email = (
+                await db.execute(select(User.id).where(scope_filter, User.email == clean_email, User.id != user.id))
+            ).scalar_one_or_none()
+            if dup_email:
+                raise HTTPException(status_code=409, detail="Email already exists in scope")
+        user.email = clean_email
     if body.is_active is not None:
         user.is_active = body.is_active
     if body.is_2fa_enabled is not None:

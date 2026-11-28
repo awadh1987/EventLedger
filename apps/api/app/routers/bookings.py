@@ -6,15 +6,18 @@ from decimal import Decimal
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.idempotency import IdempotencyGuard, extract_idempotency_key
 from app.core.tenant_middleware import resolve_active_tenant_by_slug
+from app.core.validators import validate_email_strict, validate_strict_phone
 from app.core.security import (
     AuthContext,
+    check_endpoint_rate_limit,
     create_access_token,
     create_receipt_upload_token,
     get_optional_auth,
@@ -33,8 +36,13 @@ from app.models.venue import CateringMenuItem, EventInventoryAllocation, Hall, I
 from app.routers.portal import save_milestone_receipt
 from app.services.accounting_service import DoubleEntryService
 from app.services.availability_service import AvailabilityService
+from app.services.comms_service import CommsService
+from app.services.payment_methods_service import PaymentMethodsService
 
 router = APIRouter(prefix="/api/v1", tags=["Tier 2: Reservation, Partition Merge & 48h Hold Engine"])
+
+
+HALL_CONFLICT_MSG = "تعارض في جدول القاعة مع مناسبة أخرى أو مهلة التنظيف | Hall schedule conflict detected (including cleaning buffer)"
 
 
 def _to_naive_utc(dt: datetime) -> datetime:
@@ -54,21 +62,21 @@ class PaymentMethodCode(str, enum.Enum):
 
 class HoldAddonItem(BaseModel):
     item_id: uuid.UUID
-    quantity: int = Field(default=1, ge=1)
-    unit_price: Optional[Decimal] = Field(default=None, ge=0)
+    quantity: int = Field(default=1, ge=1, le=10000)
+    unit_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class CustomCateringInput(BaseModel):
-    title: str = Field(..., min_length=2, max_length=200)
-    price_per_guest: Decimal = Field(default=Decimal("0.00"), ge=0)
-    notes: Optional[str] = Field(default=None, max_length=500)
+    title: str = Field(..., min_length=2, max_length=120)
+    price_per_guest: Decimal = Field(default=Decimal("0.00"), ge=0, allow_inf_nan=False)
+    notes: Optional[str] = Field(default=None, max_length=2000)
 
 
 class CustomAddonInput(BaseModel):
-    title: str = Field(..., min_length=2, max_length=200)
-    quantity: int = Field(default=1, ge=1)
-    unit_price: Decimal = Field(default=Decimal("0.00"), ge=0)
-    notes: Optional[str] = Field(default=None, max_length=500)
+    title: str = Field(..., min_length=2, max_length=120)
+    quantity: int = Field(default=1, ge=1, le=10000)
+    unit_price: Decimal = Field(default=Decimal("0.00"), ge=0, allow_inf_nan=False)
+    notes: Optional[str] = Field(default=None, max_length=2000)
 
 
 DEFAULT_PAYMENT_ACCOUNTS = [
@@ -89,31 +97,49 @@ CALENDAR_SLOTS = {
 class PublicHoldBookingRequest(BaseModel):
     payment_mode: Literal["HOLD_48H", "IMMEDIATE_DEPOSIT"] = "HOLD_48H"
     transfer_reference: Optional[str] = Field(default=None, max_length=80)
-    selected_payment_method: Optional[PaymentMethodCode] = None
+    selected_payment_method: Optional[str] = Field(default=None, max_length=60)
     addons: list[HoldAddonItem] = Field(default_factory=list)
     hall_id: uuid.UUID
     hall_ids: list[uuid.UUID] = Field(default_factory=list)
     merge_combinable_hall: bool = False
-    event_title: Optional[str] = Field(default=None, max_length=255)
-    event_type: str = "WEDDING"
+    event_title: Optional[str] = Field(default=None, max_length=120)
+    event_type: str = Field(default="WEDDING", max_length=50)
     start_time: datetime
     end_time: datetime
-    guest_count: int = Field(default=250, ge=10)
+    guest_count: int = Field(default=250, ge=1, le=50000)
     catering_item_id: Optional[uuid.UUID] = None
-    catering_guest_count: Optional[int] = Field(default=None, ge=0)
-    catering_notes: Optional[str] = Field(default=None, max_length=500)
+    catering_guest_count: Optional[int] = Field(default=None, ge=0, le=50000)
+    catering_notes: Optional[str] = Field(default=None, max_length=2000)
     custom_catering: Optional[CustomCateringInput] = None
     custom_addons: list[CustomAddonInput] = Field(default_factory=list)
-    offer_id: Optional[str] = None
-    addon_amount: Decimal = Decimal("0.00")
-    client_full_name: str = Field(..., min_length=2)
-    client_phone: str = Field(..., min_length=7)
-    client_email: Optional[str] = None
-    client_password: Optional[str] = Field(default=None, min_length=8)
+    offer_id: Optional[str] = Field(default=None, max_length=80)
+    addon_amount: Decimal = Field(default=Decimal("0.00"), ge=0, allow_inf_nan=False)
+    client_full_name: str = Field(..., min_length=2, max_length=120)
+    client_phone: str = Field(..., min_length=7, max_length=32)
+    client_email: Optional[str] = Field(default=None, max_length=160)
+    client_password: Optional[str] = Field(default=None, min_length=8, max_length=128)
     client_auth_mode: Literal["REGISTER", "LOGIN", "GUEST_AUTO"] = "GUEST_AUTO"
     client_category: ClientCategory = ClientCategory.INDIVIDUAL_B2C
-    company_name: Optional[str] = None
-    tax_id: Optional[str] = None
+    company_name: Optional[str] = Field(default=None, max_length=120)
+    tax_id: Optional[str] = Field(default=None, max_length=60)
+
+    @field_validator("client_full_name")
+    @classmethod
+    def _clean_client_name(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
+
+    @field_validator("client_phone")
+    @classmethod
+    def _check_client_phone(cls, v: str) -> str:
+        return validate_strict_phone(v)
+
+    @field_validator("client_email")
+    @classmethod
+    def _check_client_email(cls, v: Optional[str]) -> Optional[str]:
+        return validate_email_strict(v)
 
 
 class UpdateEventStatusBody(BaseModel):
@@ -121,10 +147,13 @@ class UpdateEventStatusBody(BaseModel):
 
 
 class UpdateEventDetailsBody(BaseModel):
-    title: Optional[str] = Field(default=None, max_length=255)
+    title: Optional[str] = Field(default=None, max_length=120)
     event_type: Optional[str] = Field(default=None, max_length=50)
-    guest_count: Optional[int] = Field(default=None, ge=1)
-    remarks: Optional[str] = Field(default=None, max_length=500)
+    guest_count: Optional[int] = Field(default=None, ge=1, le=50000)
+    hall_id: Optional[uuid.UUID] = None
+    start_time: Optional[datetime] = None
+    end_time: Optional[datetime] = None
+    remarks: Optional[str] = Field(default=None, max_length=2000)
 
 
 async def _compute_addons(
@@ -135,6 +164,8 @@ async def _compute_addons(
     catering_item_id: Optional[uuid.UUID],
     merge_combinable_hall: bool,
     hall_ids: Optional[list[uuid.UUID]] = None,
+    start_time: Optional[datetime] = None,
+    end_time: Optional[datetime] = None,
 ) -> tuple[Decimal, Decimal, list[dict]]:
     catering_total = Decimal("0.00")
     if catering_item_id:
@@ -162,7 +193,13 @@ async def _compute_addons(
             merge_combinable_hall=merge_combinable_hall,
         )
         for extra_hall in requested_halls[1:]:
-            eh_price = (Decimal(str(extra_hall.base_price)) * Decimal("0.85")).quantize(Decimal("0.01"))
+            base_extra = (
+                AvailabilityService.resolve_hall_slot_base_price(extra_hall, start_time, end_time)
+                if start_time is not None
+                else Decimal(str(extra_hall.base_price))
+            )
+            rate_pct = Decimal(str(getattr(extra_hall, "combined_hall_rate_percent", None) or "85.00"))
+            eh_price = (base_extra * (rate_pct / Decimal("100.00"))).quantize(Decimal("0.01"))
             merged_hall_addon += eh_price
             additional_halls.append(
                 {
@@ -282,10 +319,26 @@ async def create_public_or_staff_48h_hold(
     opt_auth: Optional[AuthContext] = Depends(get_optional_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    check_endpoint_rate_limit(request, "bookings.hold", max_requests=30, window_seconds=60)
     tenant = getattr(request.state, "tenant", None)
     if not tenant:
         raise HTTPException(status_code=400, detail="Tenant context required")
 
+    idem_key = extract_idempotency_key(request)
+    async with IdempotencyGuard(f"bookings.hold:{tenant.id}", idem_key) as guard:
+        if guard.replayed:
+            return guard.cached_response
+        resp = await _execute_booking_hold(body, request, tenant, opt_auth, db)
+        return await guard.save(resp)
+
+
+async def _execute_booking_hold(
+    body: PublicHoldBookingRequest,
+    request: Request,
+    tenant: Tenant,
+    opt_auth: Optional[AuthContext],
+    db: AsyncSession,
+) -> dict:
     naive_start = _to_naive_utc(body.start_time)
     naive_end = _to_naive_utc(body.end_time)
     AvailabilityService.validate_booking_horizon(naive_start, naive_end)
@@ -320,7 +373,7 @@ async def create_public_or_staff_48h_hold(
     if not avail["available"]:
         raise HTTPException(
             status_code=409,
-            detail={"message": "Hall schedule conflict detected", "conflicts": avail["conflicts"]},
+            detail={"message": HALL_CONFLICT_MSG, "conflicts": avail["conflicts"]},
         )
 
     clean_phone = body.client_phone.strip()
@@ -328,6 +381,7 @@ async def create_public_or_staff_48h_hold(
 
     client_user: Optional[User] = None
     issued_token: Optional[str] = None
+    is_new_client = False
 
     if (
         opt_auth is not None
@@ -405,6 +459,7 @@ async def create_public_or_staff_48h_hold(
             preferred_lang="ar",
             last_login_at=utcnow() if body.client_password else None,
         )
+        is_new_client = True
         db.add(client_user)
         await db.flush()
         db.add(
@@ -452,6 +507,8 @@ async def create_public_or_staff_48h_hold(
         None,
         body.merge_combinable_hall,
         hall_ids=requested_hall_ids,
+        start_time=naive_start,
+        end_time=naive_end,
     )
 
     # Enforce DB-authoritative pricing for addons and validate stock
@@ -503,7 +560,7 @@ async def create_public_or_staff_48h_hold(
         matched_offer = next((o for o in offers if str(o.get("id")) == str(body.offer_id)), None)
         if not matched_offer:
             raise HTTPException(status_code=400, detail="Invalid promotional offer_id")
-        disc_pct = Decimal(str(matched_offer.get("discount_percent") or 0))
+        disc_pct = max(Decimal("0.00"), min(Decimal("100.00"), Decimal(str(matched_offer.get("discount_percent") or 0))))
         if disc_pct > Decimal("0.00"):
             pre_disc = await AvailabilityService.calculate_dynamic_quote(
                 db,
@@ -512,12 +569,19 @@ async def create_public_or_staff_48h_hold(
                 naive_start,
                 addon_amount=catering_total + merged_hall_addon + total_addons_amount,
                 discount_amount=Decimal("0.00"),
+                end_time=naive_end,
             )
-            discount_amount = (Decimal(str(pre_disc["subtotal"])) * (disc_pct / Decimal("100.00"))).quantize(
-                Decimal("0.01")
+            gross_subtotal = Decimal(str(pre_disc["subtotal"]))
+            discount_amount = min(
+                gross_subtotal,
+                (gross_subtotal * (disc_pct / Decimal("100.00"))).quantize(Decimal("0.01")),
             )
 
-    pay_method = body.selected_payment_method.value if body.selected_payment_method else None
+    pay_method = (
+        body.selected_payment_method.strip().upper()[:60]
+        if body.selected_payment_method and body.selected_payment_method.strip()
+        else None
+    )
     immediate = body.payment_mode == "IMMEDIATE_DEPOSIT"
     transfer_ref = (body.transfer_reference or "").strip() or None
     if immediate:
@@ -535,6 +599,7 @@ async def create_public_or_staff_48h_hold(
         naive_start,
         addon_amount=catering_total + merged_hall_addon + total_addons_amount,
         discount_amount=discount_amount,
+        end_time=naive_end,
     )
     quote["catering_total"] = float(catering_total)
     quote["merged_hall_addon"] = float(merged_hall_addon)
@@ -768,7 +833,12 @@ async def create_public_or_staff_48h_hold(
         "terms_ar": contract.terms_ar,
         "terms_en": contract.terms_en,
     }
-    payment_accounts = tenant.payment_accounts or DEFAULT_PAYMENT_ACCOUNTS
+    methods = await PaymentMethodsService.ensure_tenant_payment_methods(db, tenant)
+    payment_accounts = [
+        PaymentMethodsService.serialize_tenant_method(m, tenant.name)
+        for m in methods
+        if m.is_active and m.supports_booking_payment
+    ]
 
     db.add(
         AuditLog(
@@ -794,6 +864,18 @@ async def create_public_or_staff_48h_hold(
                 "custom_addons": normalized_custom_addons,
             },
         )
+    )
+    hall_ar_str = " + ".join(h.name_ar for h in requested_halls)
+    hall_en_str = " + ".join(h.name for h in requested_halls)
+    await CommsService.send_new_booking_notifications(
+        db,
+        tenant,
+        event,
+        hall_ar_str,
+        hall_en_str,
+        invoice,
+        client_user,
+        is_new_client=is_new_client,
     )
     await db.commit()
 
@@ -854,6 +936,8 @@ async def create_public_or_staff_48h_hold(
         "milestones": milestones_out,
         "contract": contract_out,
         "payment_accounts": payment_accounts,
+        "payment_instructions_ar": (tenant.settings or {}).get("payment_general_instructions_ar") or "",
+        "payment_instructions_en": (tenant.settings or {}).get("payment_general_instructions_en") or "",
     }
 
 
@@ -1065,6 +1149,17 @@ async def get_three_month_calendar(
         pids = AvailabilityService.resolve_combinable_partner_ids(tenant_halls, target_h.id)
         return str(pids[0]) if pids else None
 
+    payment_accounts_by_tenant: dict[uuid.UUID, list[dict]] = {}
+    for t in tenants:
+        t_methods = await PaymentMethodsService.ensure_tenant_payment_methods(db, t)
+        payment_accounts_by_tenant[t.id] = [
+            PaymentMethodsService.serialize_tenant_method(m, t.name)
+            for m in t_methods
+            if m.is_active and m.supports_booking_payment
+        ]
+    if tenants:
+        await db.commit()
+
     return {
         "start_date": first_day.isoformat(),
         "end_date": last_day.isoformat(),
@@ -1079,7 +1174,9 @@ async def get_three_month_calendar(
                 "branding": _branding(t),
                 "tax_rate": float(t.tax_rate),
                 "default_security_deposit": float((t.settings or {}).get("defaultSecurityDeposit", 0)),
-                "payment_accounts": t.payment_accounts or DEFAULT_PAYMENT_ACCOUNTS,
+                "payment_accounts": payment_accounts_by_tenant.get(t.id) or DEFAULT_PAYMENT_ACCOUNTS,
+                "payment_instructions_ar": (t.settings or {}).get("payment_general_instructions_ar") or "",
+                "payment_instructions_en": (t.settings or {}).get("payment_general_instructions_en") or "",
                 "catering_items": [
                     {
                         "id": str(c.id),
@@ -1093,6 +1190,7 @@ async def get_three_month_calendar(
                     {
                         "id": str(a.id),
                         "name": a.name,
+                        "name_ar": getattr(a, "name_ar", None),
                         "category": a.category,
                         "total_stock": a.total_stock,
                         "unit_addon_price": float(a.unit_addon_price),
@@ -1107,6 +1205,10 @@ async def get_three_month_calendar(
                         "capacity_banquet": h.capacity_banquet,
                         "capacity_theater": h.capacity_theater,
                         "base_price": float(h.base_price),
+                        "morning_price": float(h.morning_price) if getattr(h, "morning_price", None) is not None else None,
+                        "evening_price": float(h.evening_price) if getattr(h, "evening_price", None) is not None else None,
+                        "full_day_price": float(h.full_day_price) if getattr(h, "full_day_price", None) is not None else None,
+                        "combined_hall_rate_percent": float(getattr(h, "combined_hall_rate_percent", 85) or 85),
                         "combinable_with_hall_id": _active_partner(halls_by_tenant.get(t.id, []), h),
                         "cleaning_buffer_minutes": h.cleaning_buffer_minutes,
                     }
@@ -1130,6 +1232,7 @@ async def upload_public_milestone_receipt(
     db: AsyncSession = Depends(get_db),
 ):
     """One-time signed-token receipt upload for a milestone created by POST /bookings/hold."""
+    check_endpoint_rate_limit(request, "milestones.receipt", max_requests=25, window_seconds=60)
     tenant = getattr(request.state, "tenant", None)
     if not tenant:
         raise HTTPException(status_code=400, detail="Tenant context required")
@@ -1138,28 +1241,35 @@ async def upload_public_milestone_receipt(
         raise HTTPException(status_code=401, detail="Signed upload_token is required")
     jti = verify_receipt_upload_token(token, tenant.id, milestone_id)
 
-    milestone = (
-        await db.execute(
-            select(PaymentMilestone)
-            .where(PaymentMilestone.id == milestone_id, PaymentMilestone.tenant_id == tenant.id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    if not milestone:
-        raise HTTPException(status_code=404, detail="Milestone not found")
-    if not milestone.upload_token_jti or milestone.upload_token_jti != jti:
-        raise HTTPException(status_code=403, detail="Upload token already used or revoked")
-    if milestone.status not in ("PENDING", "UNDER_REVIEW", "RETURNED_FOR_AMENDMENT"):
-        raise HTTPException(status_code=409, detail="Milestone no longer accepts receipts")
-    milestone.upload_token_jti = None
-    client_id = (
-        await db.execute(
-            select(Event.primary_client_id)
-            .join(Invoice, Invoice.event_id == Event.id)
-            .where(Invoice.id == milestone.invoice_id, Invoice.tenant_id == tenant.id, Event.tenant_id == tenant.id)
-        )
-    ).scalar_one_or_none()
-    return await save_milestone_receipt(db, milestone, receipt, payment_method, transfer_reference, client_id)
+    idem_key = extract_idempotency_key(request)
+    async with IdempotencyGuard(f"public.receipt:{milestone_id}", idem_key) as guard:
+        if guard.replayed:
+            return guard.cached_response
+        milestone = (
+            await db.execute(
+                select(PaymentMilestone)
+                .where(PaymentMilestone.id == milestone_id, PaymentMilestone.tenant_id == tenant.id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if not milestone:
+            raise HTTPException(status_code=404, detail="Milestone not found")
+        if milestone.status == "PAID":
+            raise HTTPException(status_code=409, detail="This payment milestone has already been verified and settled.")
+        if not milestone.upload_token_jti or milestone.upload_token_jti != jti:
+            raise HTTPException(status_code=403, detail="Upload token already used or revoked")
+        if milestone.status not in ("PENDING", "UNDER_REVIEW", "RETURNED_FOR_AMENDMENT"):
+            raise HTTPException(status_code=409, detail="Milestone no longer accepts receipts")
+        milestone.upload_token_jti = None
+        client_id = (
+            await db.execute(
+                select(Event.primary_client_id)
+                .join(Invoice, Invoice.event_id == Event.id)
+                .where(Invoice.id == milestone.invoice_id, Invoice.tenant_id == tenant.id, Event.tenant_id == tenant.id)
+            )
+        ).scalar_one_or_none()
+        res = await save_milestone_receipt(db, milestone, receipt, payment_method, transfer_reference, client_id)
+        return await guard.save(res)
 
 
 @router.get("/bookings/events")
@@ -1254,18 +1364,91 @@ async def update_event_details(
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
     ev = (
-        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id))
+        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id).with_for_update())
     ).scalar_one_or_none()
     if not ev:
         raise HTTPException(status_code=404, detail="Event not found")
-    old_val = {"title": ev.title, "event_type": ev.event_type, "guest_count": ev.guest_count}
+    old_val = {
+        "title": ev.title,
+        "event_type": ev.event_type,
+        "guest_count": ev.guest_count,
+        "hall_id": str(ev.hall_id),
+        "start_time": ev.start_time.isoformat(),
+        "end_time": ev.end_time.isoformat(),
+    }
+
+    if body.hall_id is not None or body.start_time is not None or body.end_time is not None:
+        target_hall_id = body.hall_id or ev.hall_id
+        new_start = _to_naive_utc(body.start_time) if body.start_time is not None else ev.start_time
+        new_end = _to_naive_utc(body.end_time) if body.end_time is not None else ev.end_time
+        AvailabilityService.validate_booking_horizon(new_start, new_end)
+
+        inv_row = (
+            await db.execute(select(Invoice).where(Invoice.event_id == ev.id, Invoice.tenant_id == auth.tenant_id))
+        ).scalar_one_or_none()
+        all_halls = (
+            await db.execute(
+                select(Hall).where(Hall.tenant_id == auth.tenant_id, Hall.lifecycle == RecordLifecycle.ACTIVE)
+            )
+        ).scalars().all()
+        if body.hall_id is not None and body.hall_id != ev.hall_id:
+            target_hall_ids = [target_hall_id]
+        else:
+            target_hall_ids = AvailabilityService.extract_booked_hall_ids(
+                ev, inv_row.line_items_json if inv_row else None, all_halls
+            )
+            if target_hall_id not in target_hall_ids:
+                target_hall_ids = [target_hall_id]
+
+        locked_halls = (
+            await db.execute(
+                select(Hall.id)
+                .where(
+                    Hall.id.in_(sorted(target_hall_ids)),
+                    Hall.tenant_id == auth.tenant_id,
+                    Hall.lifecycle == RecordLifecycle.ACTIVE,
+                )
+                .order_by(Hall.id)
+                .with_for_update()
+            )
+        ).scalars().all()
+        if target_hall_id not in locked_halls:
+            raise HTTPException(status_code=404, detail="Target hall not found or inactive")
+
+        if ev.status in AvailabilityService.BLOCKING_STATUSES:
+            avail = await AvailabilityService.check_hall_availability(
+                db,
+                auth.tenant_id,
+                target_hall_id,
+                new_start,
+                new_end,
+                hall_ids=target_hall_ids,
+                exclude_event_id=ev.id,
+            )
+            if not avail["available"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"message": HALL_CONFLICT_MSG, "conflicts": avail["conflicts"]},
+                )
+        ev.hall_id = target_hall_id
+        ev.start_time = new_start
+        ev.end_time = new_end
+
     if body.title is not None:
         ev.title = body.title.strip() or None
     if body.event_type is not None and body.event_type.strip():
         ev.event_type = body.event_type.strip()
     if body.guest_count is not None:
         ev.guest_count = body.guest_count
-    new_val = {"title": ev.title, "event_type": ev.event_type, "guest_count": ev.guest_count, "remarks": body.remarks}
+    new_val = {
+        "title": ev.title,
+        "event_type": ev.event_type,
+        "guest_count": ev.guest_count,
+        "hall_id": str(ev.hall_id),
+        "start_time": ev.start_time.isoformat(),
+        "end_time": ev.end_time.isoformat(),
+        "remarks": body.remarks,
+    }
     db.add(
         AuditLog(
             tenant_id=auth.tenant_id,
@@ -1277,7 +1460,16 @@ async def update_event_details(
         )
     )
     await db.commit()
-    return {"status": "UPDATED", "event_id": str(ev.id), "title": ev.title, "event_type": ev.event_type, "guest_count": ev.guest_count}
+    return {
+        "status": "UPDATED",
+        "event_id": str(ev.id),
+        "hall_id": str(ev.hall_id),
+        "start_time": ev.start_time.isoformat(),
+        "end_time": ev.end_time.isoformat(),
+        "title": ev.title,
+        "event_type": ev.event_type,
+        "guest_count": ev.guest_count,
+    }
 
 
 @router.post("/bookings/events/{event_id}/status")
@@ -1295,10 +1487,44 @@ async def update_event_status(
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
     ev = (
-        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id))
+        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id).with_for_update())
     ).scalar_one_or_none()
     if not ev:
         raise HTTPException(status_code=404, detail="Event not found")
+
+    if body.status in AvailabilityService.BLOCKING_STATUSES:
+        inv_row = (
+            await db.execute(select(Invoice).where(Invoice.event_id == ev.id, Invoice.tenant_id == auth.tenant_id))
+        ).scalar_one_or_none()
+        all_halls = (
+            await db.execute(
+                select(Hall).where(Hall.tenant_id == auth.tenant_id, Hall.lifecycle == RecordLifecycle.ACTIVE)
+            )
+        ).scalars().all()
+        ev_hall_ids = AvailabilityService.extract_booked_hall_ids(
+            ev, inv_row.line_items_json if inv_row else None, all_halls
+        )
+        await db.execute(
+            select(Hall.id)
+            .where(Hall.id.in_(sorted(ev_hall_ids)), Hall.tenant_id == auth.tenant_id)
+            .order_by(Hall.id)
+            .with_for_update()
+        )
+        avail = await AvailabilityService.check_hall_availability(
+            db,
+            auth.tenant_id,
+            ev.hall_id,
+            ev.start_time,
+            ev.end_time,
+            hall_ids=ev_hall_ids,
+            exclude_event_id=ev.id,
+        )
+        if not avail["available"]:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": HALL_CONFLICT_MSG, "conflicts": avail["conflicts"]},
+            )
+
     old_status = ev.status.value
     ev.status = body.status
     db.add(

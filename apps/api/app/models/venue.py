@@ -17,6 +17,10 @@ class Hall(UUIDPkMixin, TenantOwnedMixin, Base):
     capacity_banquet: Mapped[int] = mapped_column(Integer)
     capacity_theater: Mapped[int] = mapped_column(Integer)
     base_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    morning_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(12, 2), nullable=True)
+    evening_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(12, 2), nullable=True)
+    full_day_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(12, 2), nullable=True)
+    combined_hall_rate_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=Decimal("85.00"))
     cleaning_buffer_minutes: Mapped[int] = mapped_column(Integer, default=120)
     combinable_with_hall_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
     lifecycle: Mapped[RecordLifecycle] = mapped_column(Enum(RecordLifecycle), default=RecordLifecycle.ACTIVE)
@@ -40,6 +44,7 @@ class InventoryItem(UUIDPkMixin, TenantOwnedMixin, Base):
     __tablename__ = "inventory_items"
 
     name: Mapped[str] = mapped_column(String(255))
+    name_ar: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     category: Mapped[str] = mapped_column(String(80))
     total_stock: Mapped[int] = mapped_column(Integer, default=0)
     unit_addon_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))

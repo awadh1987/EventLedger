@@ -16,6 +16,7 @@ import {
   FileSignature,
   KeyRound,
   LayoutTemplate,
+  Loader2,
   Lock,
   MessageSquare,
   QrCode,
@@ -27,16 +28,23 @@ import {
   UserPlus,
   Users,
   Wallet,
+  X,
 } from 'lucide-react';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
 import { useNavigationHistory } from '@/components/navigation/NavigationHistoryProvider';
 import { ClientSecurityPanel } from '@/components/portal/ClientSecurityPanel';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
+import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { LookupSelect } from '@/components/ui/LookupSelect';
+import { ModalOverlay } from '@/components/ui/ModalOverlay';
 import { SelectOrOther } from '@/components/ui/SelectOrOther';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
+import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownloadsSection';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { apiFetch, downloadAuthorizedFile, getAccessToken, isNativeBuild, tenantPath } from '@/lib/api';
+import { apiFetch, createIdempotencyKey, downloadAuthorizedFile, getAccessToken, isNativeBuild, tenantPath } from '@/lib/api';
+import { buildSanitizedWhatsAppUrl, sanitizePhoneInput } from '@/lib/validation';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import type { PortalEvent } from '@/lib/types';
 
@@ -48,11 +56,19 @@ type PortalTab =
   | 'PASSES_AUDIT';
 
 interface PaymentAccount {
+  code?: string;
   method: string;
+  provider_type?: string;
   label_ar: string;
   label_en: string;
+  account_holder_name?: string;
   account_name: string;
   account_number: string;
+  iban?: string | null;
+  merchant_code?: string | null;
+  currency?: string | null;
+  instructions_ar?: string | null;
+  instructions_en?: string | null;
 }
 
 interface ContractDto {
@@ -193,6 +209,14 @@ export default function ClientPortalDashboard() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const { busy, isBusy, runLocked } = useActionLock();
+
+  useAutoDismiss(statusMsg, () => setStatusMsg(null), 4000);
+  const [confirmPortalOp, setConfirmPortalOp] = useState<
+    | { kind: 'REMOVE_DELEGATE'; id: string; name: string }
+    | { kind: 'REJECT_APPROVAL'; id: string; code: string }
+    | null
+  >(null);
 
   // Contract E-Sign & Return for Amendment
   const [signatureName, setSignatureName] = useState('');
@@ -215,8 +239,13 @@ export default function ClientPortalDashboard() {
   const [nationalId, setNationalId] = useState('');
   const [taxId, setTaxId] = useState('');
   const [companyName, setCompanyName] = useState('');
-  const [refundMethod, setRefundMethod] = useState('KURAIMI');
+  const [refundMethod, setRefundMethod] = useState('KURAIMI_BANK');
   const [refundAccount, setRefundAccount] = useState('');
+  const [tenantPaymentInstr, setTenantPaymentInstr] = useState<{ ar: string; en: string; currency: string } | null>(null);
+  const [payModalMilestone, setPayModalMilestone] = useState<PortalEvent['invoice'] extends infer _ ? { id: string; title: string; amount_due: number; status: string; reviewer_remarks?: string | null } | null : null>(null);
+  const [payModalMethod, setPayModalMethod] = useState('KURAIMI_BANK');
+  const [payModalRef, setPayModalRef] = useState('');
+  const [payModalFile, setPayModalFile] = useState<File | null>(null);
 
   // Change Password
   const [currentPassword, setCurrentPassword] = useState('');
@@ -309,11 +338,18 @@ export default function ClientPortalDashboard() {
             company_name?: string;
             refund_bank_details?: { method?: string; account_number?: string };
           } | null;
+          tenant_payment_instructions?: { ar: string; en: string; currency: string } | null;
         }>('/api/v1/portal/me'),
         apiFetch<GovernanceRequestRow[]>('/api/v1/governance/change-requests').catch(() => [] as GovernanceRequestRow[]),
       ]);
       setEvents(evs);
       setAccounts(accs);
+      if (accs.length > 0) {
+        setPayModalMethod((prev) => (accs.some((a) => (a.code || a.method) === prev) ? prev : accs[0].code || accs[0].method));
+      }
+      if (me.tenant_payment_instructions) {
+        setTenantPaymentInstr(me.tenant_payment_instructions);
+      }
       setApprovals(apps);
       setGovRequests(govs);
       if (me.user) {
@@ -352,29 +388,32 @@ export default function ClientPortalDashboard() {
     }
   }, [loadEventScopedData, selectedEventId]);
 
-  const submitEventTitleChange = async (e: React.FormEvent) => {
+  const submitEventTitleChange = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeEvent || !eventTitleReq.trim()) return;
-    try {
-      await apiFetch('/api/v1/governance/change-requests', {
-        method: 'POST',
-        body: {
-          target_entity_type: 'EVENT',
-          target_entity_id: activeEvent.id,
-          proposed_values: { title: eventTitleReq.trim() },
-          remarks: eventTitleRemarks.trim() || null,
-        },
-      });
-      setStatusMsg(tr('تم إرسال طلب تعديل عنوان الفعالية لاعتماد الإدارة', 'Event title change submitted for Tenant Admin approval'));
-      setEventTitleReq('');
-      setEventTitleRemarks('');
-      await loadAll();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to submit event title change');
-    }
+    return runLocked('title-change', async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch('/api/v1/governance/change-requests', {
+          method: 'POST',
+          body: {
+            target_entity_type: 'EVENT',
+            target_entity_id: activeEvent.id,
+            proposed_values: { title: eventTitleReq.trim() },
+            remarks: eventTitleRemarks.trim() || null,
+          },
+        });
+        setStatusMsg(tr('تم إرسال طلب تعديل عنوان الفعالية لاعتماد الإدارة', 'Event title change submitted for Tenant Admin approval'));
+        setEventTitleReq('');
+        setEventTitleRemarks('');
+        await loadAll();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to submit event title change');
+      }
+    });
   };
 
-  const submitClientIdentityChange = async (e: React.FormEvent) => {
+  const submitClientIdentityChange = (e: React.FormEvent) => {
     e.preventDefault();
     const proposed: Record<string, unknown> = {};
     if (idChangeForm.full_name.trim()) proposed.full_name = idChangeForm.full_name.trim();
@@ -387,30 +426,33 @@ export default function ClientPortalDashboard() {
       setErrorMsg(tr('أدخل حقلاً واحداً على الأقل للتعديل', 'Provide at least one field to change'));
       return;
     }
-    try {
-      if (resubmitGovId) {
-        await apiFetch(`/api/v1/governance/change-requests/${resubmitGovId}/resubmit`, {
-          method: 'PATCH',
-          body: { proposed_values: proposed, remarks: idChangeForm.remarks.trim() || null },
-        });
-        setStatusMsg(tr('تم تعديل وإعادة إرسال طلب تحديث الهوية', 'Amended identity request resubmitted'));
-        setResubmitGovId(null);
-      } else {
-        await apiFetch('/api/v1/governance/change-requests', {
-          method: 'POST',
-          body: {
-            target_entity_type: 'CLIENT',
-            proposed_values: proposed,
-            remarks: idChangeForm.remarks.trim() || null,
-          },
-        });
-        setStatusMsg(tr('تم رفع طلب تحديث بيانات الهوية لاعتماد إدارة المنشأة', 'Identity change request submitted for Tenant Admin approval'));
+    return runLocked('id-change', async () => {
+      setErrorMsg(null);
+      try {
+        if (resubmitGovId) {
+          await apiFetch(`/api/v1/governance/change-requests/${resubmitGovId}/resubmit`, {
+            method: 'PATCH',
+            body: { proposed_values: proposed, remarks: idChangeForm.remarks.trim() || null },
+          });
+          setStatusMsg(tr('تم تعديل وإعادة إرسال طلب تحديث الهوية', 'Amended identity request resubmitted'));
+          setResubmitGovId(null);
+        } else {
+          await apiFetch('/api/v1/governance/change-requests', {
+            method: 'POST',
+            body: {
+              target_entity_type: 'CLIENT',
+              proposed_values: proposed,
+              remarks: idChangeForm.remarks.trim() || null,
+            },
+          });
+          setStatusMsg(tr('تم رفع طلب تحديث بيانات الهوية لاعتماد إدارة المنشأة', 'Identity change request submitted for Tenant Admin approval'));
+        }
+        setIdChangeForm({ full_name: '', phone: '', email: '', company_name: '', tax_id: '', national_id_or_cr: '', remarks: '' });
+        await loadAll();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to submit client identity change');
       }
-      setIdChangeForm({ full_name: '', phone: '', email: '', company_name: '', tax_id: '', national_id_or_cr: '', remarks: '' });
-      await loadAll();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to submit client identity change');
-    }
+    });
   };
 
   const kpis = useMemo(() => {
@@ -450,139 +492,204 @@ export default function ClientPortalDashboard() {
     reader.readAsDataURL(file);
   };
 
-  const signContract = async (e: React.FormEvent) => {
+  const signContract = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeEvent || !signatureName.trim()) return;
-    await apiFetch(`/api/v1/portal/events/${activeEvent.id}/contract/sign`, {
-      method: 'POST',
-      body: { signature_name: signatureName.trim() },
+    return runLocked(`sign:${activeEvent.id}`, async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch(`/api/v1/portal/events/${activeEvent.id}/contract/sign`, {
+          method: 'POST',
+          body: { signature_name: signatureName.trim() },
+        });
+        setStatusMsg(tr('تم توقيع العقد إلكترونياً بنجاح', 'Contract signed electronically'));
+        await loadEventScopedData(activeEvent.id);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل توقيع العقد', 'Failed to sign contract'));
+      }
     });
-    setStatusMsg(tr('تم توقيع العقد إلكترونياً بنجاح', 'Contract signed electronically'));
-    await loadEventScopedData(activeEvent.id);
   };
 
-  const addGuest = async (e: React.FormEvent) => {
+  const addGuest = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeEvent || !guestName.trim()) return;
-    const created = await apiFetch<{ qr_token: string }>(`/api/v1/portal/events/${activeEvent.id}/guests`, {
-      method: 'POST',
-      body: {
-        full_name: guestName.trim(),
-        phone: guestPhone.trim() || null,
-        vip_tier: guestTier,
-        table_label: guestTable.trim() || null,
-        dietary_notes: guestDietary.trim() || null,
-      },
+    return runLocked(`guest:${activeEvent.id}`, async () => {
+      setErrorMsg(null);
+      try {
+        const created = await apiFetch<{ qr_token: string }>(`/api/v1/portal/events/${activeEvent.id}/guests`, {
+          method: 'POST',
+          body: {
+            full_name: guestName.trim(),
+            phone: guestPhone.trim() || null,
+            vip_tier: guestTier,
+            table_label: guestTable.trim() || null,
+            dietary_notes: guestDietary.trim() || null,
+          },
+        });
+        setGuestName('');
+        setGuestPhone('');
+        setGuestTable('');
+        setGuestDietary('');
+        setStatusMsg(tr(`تم إصدار بطاقة QR للضيف (${created.qr_token})`, `Guest QR pass generated (${created.qr_token})`));
+        await loadEventScopedData(activeEvent.id);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل إضافة الضيف', 'Failed to add guest'));
+      }
     });
-    setGuestName('');
-    setGuestPhone('');
-    setGuestTable('');
-    setGuestDietary('');
-    setStatusMsg(tr(`تم إصدار بطاقة QR للضيف (${created.qr_token})`, `Guest QR pass generated (${created.qr_token})`));
-    await loadEventScopedData(activeEvent.id);
   };
 
-  const uploadReceipt = async (milestoneId: string, file: File) => {
-    const fd = new FormData();
-    fd.append('receipt', file);
-    await apiFetch(`/api/v1/portal/milestones/${milestoneId}/receipt`, { method: 'POST', formData: fd });
-    setStatusMsg(tr('تم رفع الإيصال بنجاح وهو قيد مراجعة المالية', 'Receipt uploaded for finance review'));
-    await loadAll();
-  };
+  const uploadReceipt = (milestoneId: string, file: File, paymentMethod?: string, transferReference?: string) =>
+    runLocked(`upload:${milestoneId}`, async () => {
+      setErrorMsg(null);
+      try {
+        const fd = new FormData();
+        fd.append('receipt', file);
+        if (paymentMethod) fd.append('payment_method', paymentMethod);
+        if (transferReference && transferReference.trim()) fd.append('transfer_reference', transferReference.trim());
+        await apiFetch(`/api/v1/portal/milestones/${milestoneId}/receipt`, {
+          method: 'POST',
+          formData: fd,
+          idempotencyKey: createIdempotencyKey('rcpt'),
+        });
+        setStatusMsg(tr('تم رفع الإيصال بنجاح وهو قيد مراجعة المالية', 'Receipt uploaded for finance review'));
+        setPayModalMilestone(null);
+        setPayModalRef('');
+        setPayModalFile(null);
+        await loadAll();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل رفع الإيصال', 'Failed to upload receipt'));
+      }
+    });
 
-  const saveProfile = async (e: React.FormEvent) => {
+  const saveProfile = (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMsg(null);
-    await apiFetch('/api/v1/portal/profile', {
-      method: 'PATCH',
-      body: {
-        full_name: fullName.trim() || null,
-        is_2fa_enabled: is2faEnabled,
-        client_category: clientCategory,
-        national_id_or_cr: nationalId,
-        tax_id: taxId || null,
-        company_name: companyName || null,
-        refund_bank_details: { method: refundMethod, account_number: refundAccount },
-      },
+    return runLocked('save-profile', async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch('/api/v1/portal/profile', {
+          method: 'PATCH',
+          body: {
+            full_name: fullName.trim() || null,
+            is_2fa_enabled: is2faEnabled,
+            client_category: clientCategory,
+            national_id_or_cr: nationalId,
+            tax_id: taxId || null,
+            company_name: companyName || null,
+            refund_bank_details: { method: refundMethod, account_number: refundAccount },
+          },
+        });
+        setStatusMsg(tr('تم حفظ بيانات الحساب وحساب الاسترداد', 'Profile & refund vault saved'));
+        await loadAll();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل حفظ الملف الشخصي', 'Failed to save profile'));
+      }
     });
-    setStatusMsg(tr('تم حفظ بيانات الحساب وحساب الاسترداد', 'Profile & refund vault saved'));
-    await loadAll();
   };
 
-  const handleChangePassword = async (e: React.FormEvent) => {
+  const handleChangePassword = (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     if (newPassword !== confirmPassword) {
       setErrorMsg(tr('كلمتا المرور غير متطابقتين', 'New passwords do not match'));
       return;
     }
-    try {
-      await apiFetch('/api/v1/auth/change-password', {
-        method: 'POST',
-        body: { current_password: currentPassword, new_password: newPassword },
-      });
-      setCurrentPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
-      setStatusMsg(tr('تم تغيير كلمة المرور بنجاح', 'Password updated successfully'));
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : tr('فشل تغيير كلمة المرور', 'Password update failed'));
-    }
+    return runLocked('change-pw', async () => {
+      try {
+        await apiFetch('/api/v1/auth/change-password', {
+          method: 'POST',
+          body: { current_password: currentPassword, new_password: newPassword },
+        });
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+        setStatusMsg(tr('تم تغيير كلمة المرور بنجاح', 'Password updated successfully'));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل تغيير كلمة المرور', 'Password update failed'));
+      }
+    });
   };
 
-  const addDelegate = async (e: React.FormEvent) => {
+  const addDelegate = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeEvent) return;
-    await apiFetch(`/api/v1/portal/events/${activeEvent.id}/delegates`, {
-      method: 'POST',
-      body: {
-        full_name: delName,
-        phone: delPhone,
-        email: delEmail || null,
-        delegate_role: delRole,
-        permissions: {
-          canViewFinance,
-          canEditFloorplan,
-          canEditCatering,
-          canRequestAddons,
-          canManageGuests,
-          canChat: true,
-        },
-      },
+    return runLocked(`add-del:${activeEvent.id}`, async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch(`/api/v1/portal/events/${activeEvent.id}/delegates`, {
+          method: 'POST',
+          body: {
+            full_name: delName,
+            phone: delPhone,
+            email: delEmail || null,
+            delegate_role: delRole,
+            permissions: {
+              canViewFinance,
+              canEditFloorplan,
+              canEditCatering,
+              canRequestAddons,
+              canManageGuests,
+              canChat: true,
+            },
+          },
+        });
+        setDelName('');
+        setDelPhone('');
+        setDelEmail('');
+        setStatusMsg(tr('تم حفظ صلاحيات المفوض بنجاح', 'Delegate permissions saved'));
+        await loadEventScopedData(activeEvent.id);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل حفظ المفوض', 'Failed to add delegate'));
+      }
     });
-    setDelName('');
-    setDelPhone('');
-    setDelEmail('');
-    setStatusMsg(tr('تم حفظ صلاحيات المفوض بنجاح', 'Delegate permissions saved'));
-    await loadEventScopedData(activeEvent.id);
   };
 
-  const removeDelegate = async (delegateId: string) => {
+  const removeDelegate = (delegateId: string) => {
     if (!activeEvent) return;
-    await apiFetch(`/api/v1/portal/events/${activeEvent.id}/delegates/${delegateId}`, {
-      method: 'DELETE',
+    return runLocked(`rm-del:${delegateId}`, async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch(`/api/v1/portal/events/${activeEvent.id}/delegates/${delegateId}`, {
+          method: 'DELETE',
+        });
+        setStatusMsg(tr('تم إلغاء تفويض المستخدم بنجاح', 'Delegate access revoked'));
+        await loadEventScopedData(activeEvent.id);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل إزالة المفوض', 'Failed to revoke delegate'));
+      }
     });
-    await loadEventScopedData(activeEvent.id);
   };
 
-  const resolveApproval = async (id: string, decision: 'APPROVED' | 'REJECTED') => {
-    await apiFetch(`/api/v1/approvals/${id}/resolve`, {
-      method: 'POST',
-      body: { decision },
+  const resolveApproval = (id: string, decision: 'APPROVED' | 'REJECTED') =>
+    runLocked(`approval:${id}`, async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch(`/api/v1/approvals/${id}/resolve`, {
+          method: 'POST',
+          body: { decision },
+        });
+        setStatusMsg(tr('تم تحديث قرار الاعتماد ومزامنة الفاتورة', `Approval ${decision.toLowerCase()} & synced`));
+        await loadAll();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل تنفيذ قرار الاعتماد', 'Failed to resolve approval'));
+      }
     });
-    setStatusMsg(tr('تم تحديث قرار الاعتماد ومزامنة الفاتورة', `Approval ${decision.toLowerCase()} & synced`));
-    await loadAll();
-  };
 
-  const sendMessage = async (e: React.FormEvent) => {
+  const sendMessage = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeEvent || !chatText.trim()) return;
-    await apiFetch(`/api/v1/events/${activeEvent.id}/messages`, {
-      method: 'POST',
-      body: { content: chatText, department: chatDept },
+    return runLocked(`msg:${activeEvent.id}`, async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch(`/api/v1/events/${activeEvent.id}/messages`, {
+          method: 'POST',
+          body: { content: chatText, department: chatDept },
+        });
+        setChatText('');
+        await loadEventScopedData(activeEvent.id);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل إرسال الرسالة', 'Failed to send message'));
+      }
     });
-    setChatText('');
-    await loadEventScopedData(activeEvent.id);
   };
 
   const hoursUntilEvent = activeEvent
@@ -609,31 +716,31 @@ export default function ClientPortalDashboard() {
     'min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950';
 
   return (
-    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
       <AppHeader locale={locale} />
 
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+      <main className="mx-auto max-w-7xl min-w-0 space-y-6 px-4 py-6 sm:px-6">
         {/* Header + Event Switcher + Floor Plan Shortcut */}
         <div className="flex flex-wrap items-center justify-between gap-3 text-start">
-          <div>
+          <div className="min-w-0 flex-1">
             <SpotlightHeading as="h1" className="text-start text-2xl">
               {tr('لوحة تحكم العميل وبوابة الفعاليات', 'Client Account Control Panel')}
             </SpotlightHeading>
             {activeEvent && (
-              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+              <p className="mt-1 break-words text-xs text-slate-600 dark:text-slate-400">
                 {activeEvent.title ? `${activeEvent.title} · ` : ''}
                 {activeEvent.event_code} — {isRtl ? activeEvent.hall_name_ar : activeEvent.hall_name} ({activeEvent.status})
               </p>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
             {events.length > 0 && (
               <select
                 aria-label={tr('اختيار الفعالية', 'Select Event')}
                 value={activeEvent?.id || ''}
                 onChange={(e) => setSelectedEventId(e.target.value)}
-                className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold dark:border-slate-700 dark:bg-slate-900"
+                className="min-h-[44px] w-full max-w-full min-w-0 rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold dark:border-slate-700 dark:bg-slate-900 sm:w-auto"
               >
                 {events.map((ev) => (
                   <option key={ev.id} value={ev.id}>
@@ -720,12 +827,22 @@ export default function ClientPortalDashboard() {
 
         {statusMsg && (
           <SpotlightCard className="border-emerald-500/40 bg-emerald-500/10 py-3 text-start text-xs text-emerald-600 dark:text-emerald-300">
-            {statusMsg}
+            <div className="flex items-start justify-between gap-2">
+              <span className="min-w-0 flex-1 break-words">{statusMsg}</span>
+              <button type="button" onClick={() => setStatusMsg(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5 opacity-70 hover:opacity-100">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </SpotlightCard>
         )}
         {errorMsg && (
-          <SpotlightCard className="border-rose-500/40 bg-rose-500/10 py-3 text-start text-xs text-rose-500">
-            {errorMsg}
+          <SpotlightCard role="alert" className="border-rose-500/40 bg-rose-500/10 py-3 text-start text-xs text-rose-500">
+            <div className="flex items-start justify-between gap-2">
+              <span className="min-w-0 flex-1 break-words">{errorMsg}</span>
+              <button type="button" onClick={() => setErrorMsg(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5 opacity-70 hover:opacity-100">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </SpotlightCard>
         )}
 
@@ -882,15 +999,17 @@ export default function ClientPortalDashboard() {
                       <div className="flex gap-2">
                         <button
                           type="button"
+                          disabled={busy}
                           onClick={() => resolveApproval(ap.id, 'APPROVED')}
-                          className="min-h-[40px] flex-1 rounded-lg bg-emerald-600 px-3 text-xs font-bold text-white"
+                          className="min-h-[40px] flex-1 rounded-lg bg-emerald-600 px-3 text-xs font-bold text-white disabled:opacity-50"
                         >
                           {tr('اعتماد ومزامنة', 'Approve & Sync')}
                         </button>
                         <button
                           type="button"
-                          onClick={() => resolveApproval(ap.id, 'REJECTED')}
-                          className="min-h-[40px] rounded-lg bg-rose-600 px-4 text-xs font-bold text-white"
+                          disabled={busy}
+                          onClick={() => setConfirmPortalOp({ kind: 'REJECT_APPROVAL', id: ap.id, code: ap.event_code })}
+                          className="min-h-[40px] rounded-lg bg-rose-600 px-4 text-xs font-bold text-white disabled:opacity-50"
                         >
                           {tr('رفض', 'Reject')}
                         </button>
@@ -958,19 +1077,34 @@ export default function ClientPortalDashboard() {
                   },
                   {
                     key: 'pick',
-                    headerAr: 'تحديد',
-                    headerEn: 'Select',
+                    headerAr: 'تحديد ومشاركة',
+                    headerEn: 'Select / Share',
                     render: (r) => (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedEventId(r.id)}
-                        className={`rounded-lg px-3 py-1 text-xs font-bold ${r.id === activeEvent?.id
-                          ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
-                          : 'border border-slate-300 dark:border-slate-700'
-                          }`}
-                      >
-                        {r.id === activeEvent?.id ? tr('محدد ✓', 'Active ✓') : tr('عرض', 'Inspect')}
-                      </button>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedEventId(r.id)}
+                          className={`rounded-lg px-3 py-1 text-xs font-bold ${r.id === activeEvent?.id
+                            ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                            : 'border border-slate-300 dark:border-slate-700'
+                            }`}
+                        >
+                          {r.id === activeEvent?.id ? tr('محدد ✓', 'Active ✓') : tr('عرض', 'Inspect')}
+                        </button>
+                        <a
+                          href={buildSanitizedWhatsAppUrl(
+                            r.client_phone,
+                            isRtl
+                              ? `تفاصيل الحجز ${r.event_code}\nالقاعة: ${r.hall_name_ar}\nالتاريخ: ${r.start_time.slice(0, 16).replace('T', ' ')}\nالحالة: ${r.status}`
+                              : `Booking ${r.event_code}\nHall: ${r.hall_name}\nDate: ${r.start_time.slice(0, 16).replace('T', ' ')}\nStatus: ${r.status}`
+                          )}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+                        >
+                          {tr('واتساب', 'WhatsApp')}
+                        </a>
+                      </div>
                     ),
                   },
                 ]}
@@ -1055,22 +1189,42 @@ export default function ClientPortalDashboard() {
                               </div>
                             )}
                           </div>
-                          {m.status !== 'PAID' && (
-                            <label className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white dark:bg-slate-800">
-                              <Camera className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
-                              <span>{tr('تصوير / رفع الإيصال', 'Capture Receipt')}</span>
-                              <input
-                                type="file"
-                                accept="image/*,application/pdf"
-                                capture="environment"
-                                className="hidden"
-                                onChange={(e) => {
-                                  const f = e.target.files?.[0];
-                                  if (f) uploadReceipt(m.id, f);
+                          <div className="flex flex-wrap items-center gap-2">
+                            {m.status !== 'PAID' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPayModalMilestone({
+                                    id: m.id,
+                                    title: m.title,
+                                    amount_due: m.amount_due,
+                                    status: m.status,
+                                    reviewer_remarks: m.reviewer_remarks,
+                                  });
+                                  setPayModalMethod(m.payment_method || accounts[0]?.code || accounts[0]?.method || 'KURAIMI_BANK');
+                                  setPayModalRef('');
+                                  setPayModalFile(null);
                                 }}
-                              />
-                            </label>
-                          )}
+                                className="flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 py-2 text-xs font-bold text-slate-950"
+                              >
+                                <Wallet className="h-3.5 w-3.5" />
+                                <span>{tr('سداد ورفع الإيصال', 'Pay & Upload Proof')}</span>
+                              </button>
+                            )}
+                            <a
+                              href={buildSanitizedWhatsAppUrl(
+                                activeEvent.client_phone,
+                                isRtl
+                                  ? `إيصال دفعة (${activeEvent.invoice!.invoice_number} · ${activeEvent.event_code})\nالدفعة: ${m.title}\nالمبلغ: ${Number(m.amount_due).toLocaleString()}\nالحالة: ${m.status}`
+                                  : `Payment Receipt (${activeEvent.invoice!.invoice_number} · ${activeEvent.event_code})\nMilestone: ${m.title}\nAmount: ${Number(m.amount_due).toLocaleString()}\nStatus: ${m.status}`
+                              )}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="flex min-h-[38px] items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 text-xs font-bold text-emerald-700 dark:text-emerald-300"
+                            >
+                              <span>{tr('مشاركة واتساب', 'WA Receipt')}</span>
+                            </a>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -1078,28 +1232,46 @@ export default function ClientPortalDashboard() {
 
                   <SpotlightCard className="space-y-4">
                     <SpotlightHeading as="h2" className="text-lg">
-                      {tr('حسابات القاعة للتحويل (نسخ بلمسة)', 'Venue Payment Accounts (One-Tap Copy)')}
+                      {tr('حسابات القاعة وتعليمات الدفع (نسخ بلمسة)', 'Venue Payment Accounts & Instructions (One-Tap Copy)')}
                     </SpotlightHeading>
+                    {tenantPaymentInstr && (isRtl ? tenantPaymentInstr.ar : tenantPaymentInstr.en) && (
+                      <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 p-3 text-xs text-sky-900 dark:text-sky-200">
+                        {isRtl ? tenantPaymentInstr.ar : tenantPaymentInstr.en}
+                      </div>
+                    )}
                     <div className="grid gap-3 sm:grid-cols-2">
-                      {accounts.map((a) => (
-                        <div key={a.method} className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
-                          <div className="text-xs font-bold">{isRtl ? a.label_ar : a.label_en}</div>
-                          <div className="text-[11px] text-slate-500">{a.account_name}</div>
-                          <div className="mt-2 flex items-center justify-between gap-2">
-                            <span dir="ltr" className="font-mono text-xs font-bold">
-                              {a.account_number}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => copyValue(a.method, a.account_number)}
-                              className="flex min-h-[36px] items-center gap-1 rounded border border-slate-300 px-2 text-[11px] dark:border-slate-700"
-                            >
-                              {copiedKey === a.method ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                              <span>{copiedKey === a.method ? tr('نُسخ', 'Copied') : tr('نسخ', 'Copy')}</span>
-                            </button>
+                      {accounts.map((a) => {
+                        const codeKey = a.code || a.method;
+                        return (
+                          <div key={codeKey} className="space-y-1.5 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-xs font-bold">{isRtl ? a.label_ar : a.label_en}</div>
+                              {a.currency && <span className="font-mono text-[10px] text-slate-500">{a.currency}</span>}
+                            </div>
+                            <div className="text-[11px] text-slate-500">{a.account_holder_name || a.account_name}</div>
+                            {a.account_number && (
+                              <div className="flex items-center justify-between gap-2">
+                                <span dir="ltr" className="font-mono text-xs font-bold">
+                                  {a.account_number}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => copyValue(codeKey, a.account_number)}
+                                  className="flex min-h-[32px] items-center gap-1 rounded border border-slate-300 px-2 text-[11px] dark:border-slate-700"
+                                >
+                                  {copiedKey === codeKey ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                                  <span>{copiedKey === codeKey ? tr('نُسخ', 'Copied') : tr('نسخ', 'Copy')}</span>
+                                </button>
+                              </div>
+                            )}
+                            {a.iban && <div dir="ltr" className="font-mono text-[10px] text-slate-500">IBAN: {a.iban}</div>}
+                            {a.merchant_code && <div dir="ltr" className="font-mono text-[10px] text-slate-500">Merchant: {a.merchant_code}</div>}
+                            {(isRtl ? a.instructions_ar : a.instructions_en) && (
+                              <p className="text-[11px] text-slate-500">{isRtl ? a.instructions_ar : a.instructions_en}</p>
+                            )}
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </SpotlightCard>
                 </div>
@@ -1281,8 +1453,11 @@ export default function ClientPortalDashboard() {
                 />
                 <input
                   dir="ltr"
+                  type="tel"
+                  inputMode="tel"
+                  maxLength={16}
                   value={idChangeForm.phone}
-                  onChange={(e) => setIdChangeForm({ ...idChangeForm, phone: e.target.value })}
+                  onChange={(e) => setIdChangeForm({ ...idChangeForm, phone: sanitizePhoneInput(e.target.value) })}
                   placeholder={tr('رقم الجوال الجديد', 'New Phone / WhatsApp')}
                   className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
                 />
@@ -1389,8 +1564,8 @@ export default function ClientPortalDashboard() {
             </SpotlightHeading>
 
             <form onSubmit={addDelegate} className="grid gap-3 sm:grid-cols-4">
-              <input required value={delName} onChange={(e) => setDelName(e.target.value)} placeholder={tr('الاسم الكامل', 'Full Name')} className={inputCls} />
-              <input required dir="ltr" value={delPhone} onChange={(e) => setDelPhone(e.target.value)} placeholder="+96777..." className={inputCls} />
+              <input required minLength={2} maxLength={120} value={delName} onChange={(e) => setDelName(e.target.value)} placeholder={tr('الاسم الكامل', 'Full Name')} className={inputCls} />
+              <input required dir="ltr" type="tel" inputMode="tel" maxLength={16} value={delPhone} onChange={(e) => setDelPhone(sanitizePhoneInput(e.target.value))} placeholder="+967770000000" className={inputCls} />
               <input type="email" dir="ltr" value={delEmail} onChange={(e) => setDelEmail(e.target.value)} placeholder="email@studio.local" className={inputCls} />
               <select value={delRole} onChange={(e) => setDelRole(e.target.value)} className={inputCls}>
                 <option value="WEDDING_PLANNER">{tr('منسق زفاف', 'Wedding Planner')}</option>
@@ -1441,8 +1616,9 @@ export default function ClientPortalDashboard() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => removeDelegate(d.id)}
-                    className="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2.5 py-1 text-rose-500"
+                    disabled={busy}
+                    onClick={() => setConfirmPortalOp({ kind: 'REMOVE_DELEGATE', id: d.id, name: d.full_name })}
+                    className="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2.5 py-1 text-rose-500 disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     <span>{tr('إزالة', 'Revoke')}</span>
@@ -1522,8 +1698,9 @@ export default function ClientPortalDashboard() {
                         <div className="flex min-h-[44px] items-center rounded-lg border border-dashed border-amber-500/40 bg-amber-500/5 px-4 font-serif italic text-amber-500">
                           {signatureName || tr('معاينة التوقيع...', 'Signature preview...')}
                         </div>
-                        <button type="submit" className="min-h-[44px] rounded-xl bg-[var(--brand-primary,#D4AF37)] px-4 text-xs font-bold text-slate-950">
-                          {tr('توقيع العقد إلكترونياً', 'Sign Contract')}
+                        <button type="submit" disabled={busy} className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[var(--brand-primary,#D4AF37)] px-4 text-xs font-bold text-slate-950 disabled:opacity-50">
+                          {isBusy(`sign:${activeEvent?.id || ''}`) && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                          <span>{tr('توقيع العقد إلكترونياً', 'Sign Contract')}</span>
                         </button>
                       </form>
                       {activeEvent && (
@@ -1572,8 +1749,8 @@ export default function ClientPortalDashboard() {
               </SpotlightHeading>
 
               <form onSubmit={addGuest} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-                <input required value={guestName} onChange={(e) => setGuestName(e.target.value)} placeholder={tr('اسم الضيف', 'Guest Name')} className={inputCls} />
-                <input dir="ltr" value={guestPhone} onChange={(e) => setGuestPhone(e.target.value)} placeholder="+96777..." className={inputCls} />
+                <input required minLength={2} maxLength={120} value={guestName} onChange={(e) => setGuestName(e.target.value)} placeholder={tr('اسم الضيف', 'Guest Name')} className={inputCls} />
+                <input dir="ltr" type="tel" inputMode="tel" maxLength={16} value={guestPhone} onChange={(e) => setGuestPhone(sanitizePhoneInput(e.target.value))} placeholder="+967770000000" className={inputCls} />
                 <SelectOrOther
                   value={guestTier}
                   onChange={setGuestTier}
@@ -1608,17 +1785,32 @@ export default function ClientPortalDashboard() {
                   { key: 'table', headerAr: 'الطاولة', headerEn: 'Table', render: (r) => r.table_label || '-' },
                   {
                     key: 'qr',
-                    headerAr: 'تصريح QR',
-                    headerEn: 'QR Pass',
+                    headerAr: 'تصريح QR ومشاركة',
+                    headerEn: 'QR Pass & Share',
                     render: (r) =>
                       r.qr_token ? (
-                        <button
-                          type="button"
-                          onClick={() => copyValue(`qr-${r.id}`, r.qr_token!)}
-                          className="font-mono text-xs text-amber-500 underline"
-                        >
-                          {copiedKey === `qr-${r.id}` ? '✓' : r.qr_token}
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => copyValue(`qr-${r.id}`, r.qr_token!)}
+                            className="font-mono text-xs text-amber-500 underline"
+                          >
+                            {copiedKey === `qr-${r.id}` ? '✓' : r.qr_token}
+                          </button>
+                          <a
+                            href={buildSanitizedWhatsAppUrl(
+                              r.phone,
+                              isRtl
+                                ? `دعوة ضيف / تصريح دخول (${activeEvent?.event_code || ''})\nالضيف: ${r.full_name}\nالفئة: ${r.vip_tier}\nرمز QR: ${r.qr_token}`
+                                : `Guest Gate Pass (${activeEvent?.event_code || ''})\nGuest: ${r.full_name}\nTier: ${r.vip_tier}\nQR Token: ${r.qr_token}`
+                            )}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300"
+                          >
+                            {tr('واتساب', 'WhatsApp')}
+                          </a>
+                        </div>
                       ) : (
                         '-'
                       ),
@@ -1687,7 +1879,160 @@ export default function ClientPortalDashboard() {
             </div>
           </div>
         )}
+
+        <NativeAppDownloadsSection locale={locale} mode="TENANT_CLIENT" tenantSlug={tenantSlug} />
       </main>
+      <ModalOverlay
+        open={Boolean(payModalMilestone)}
+        onClose={() => setPayModalMilestone(null)}
+        onBack={() => setPayModalMilestone(null)}
+        busy={Boolean(payModalMilestone && isBusy(`upload:${payModalMilestone.id}`))}
+        locale={locale}
+        maxWidthClass="max-w-lg"
+        title={tr('سداد الدفعة وإرفاق إيصال التحويل', 'Submit Milestone Payment & Receipt')}
+      >
+        {payModalMilestone && (
+          <div className="space-y-4 text-start">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-900">
+              <div className="font-bold">{payModalMilestone.title}</div>
+              <div dir="ltr" className="mt-1 font-mono font-extrabold text-[var(--brand-primary,#D4AF37)]">
+                {Number(payModalMilestone.amount_due).toLocaleString()} {tenantPaymentInstr?.currency || ''} · {payModalMilestone.status}
+              </div>
+              {payModalMilestone.reviewer_remarks && (
+                <div className="mt-1 text-amber-600 dark:text-amber-300">{payModalMilestone.reviewer_remarks}</div>
+              )}
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <label className="block font-semibold">{tr('اختر وسيلة الدفع', 'Select Payment Method')}</label>
+              <div className="flex flex-wrap gap-1.5">
+                {accounts.map((a) => {
+                  const key = a.code || a.method;
+                  const active = payModalMethod === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setPayModalMethod(key)}
+                      className={`rounded-full border px-3 py-1.5 font-semibold ${
+                        active
+                          ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                          : 'border-slate-300 dark:border-slate-700'
+                      }`}
+                    >
+                      {isRtl ? a.label_ar : a.label_en}
+                    </button>
+                  );
+                })}
+              </div>
+              {(() => {
+                const chosen = accounts.find((a) => (a.code || a.method) === payModalMethod);
+                if (!chosen) return null;
+                return (
+                  <div className="space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+                    <div className="font-bold">{chosen.account_holder_name || chosen.account_name}</div>
+                    {chosen.account_number && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span dir="ltr" className="font-mono font-bold">{chosen.account_number}</span>
+                        <button
+                          type="button"
+                          onClick={() => copyValue(`modal:${chosen.code || chosen.method}`, chosen.account_number)}
+                          className="rounded border border-slate-300 px-2 py-0.5 text-[10px] dark:border-slate-700"
+                        >
+                          {copiedKey === `modal:${chosen.code || chosen.method}` ? tr('نُسخ', 'Copied') : tr('نسخ', 'Copy')}
+                        </button>
+                      </div>
+                    )}
+                    {chosen.iban && <div dir="ltr" className="font-mono text-[10px]">IBAN: {chosen.iban}</div>}
+                    {chosen.merchant_code && <div dir="ltr" className="font-mono text-[10px]">Merchant: {chosen.merchant_code}</div>}
+                    {(isRtl ? chosen.instructions_ar : chosen.instructions_en) && (
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">{isRtl ? chosen.instructions_ar : chosen.instructions_en}</p>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!payModalFile) {
+                  setErrorMsg(tr('يرجى اختيار صورة أو ملف PDF لإيصال السداد أولاً.', 'Please attach a receipt image or PDF file first.'));
+                  return;
+                }
+                void uploadReceipt(payModalMilestone.id, payModalFile, payModalMethod, payModalRef);
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div>
+                <label className="mb-1 block font-semibold">{tr('رقم الحوالة / المرجع', 'Transfer Reference')}</label>
+                <input
+                  dir="ltr"
+                  value={payModalRef}
+                  onChange={(e) => setPayModalRef(e.target.value)}
+                  placeholder="REF-123456"
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold">{tr('صورة أو PDF الإيصال', 'Receipt Image or PDF')}</label>
+                <input
+                  type="file"
+                  accept="image/*,application/pdf"
+                  capture="environment"
+                  onChange={(e) => setPayModalFile(e.target.files?.[0] || null)}
+                  className="w-full text-xs"
+                />
+              </div>
+              <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+                <button
+                  type="button"
+                  disabled={isBusy(`upload:${payModalMilestone.id}`)}
+                  onClick={() => setPayModalMilestone(null)}
+                  className="min-h-[38px] rounded-lg border border-slate-300 px-4 disabled:opacity-50 dark:border-slate-700"
+                >
+                  {tr('إلغاء', 'Cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={!payModalFile || isBusy(`upload:${payModalMilestone.id}`)}
+                  className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950 disabled:opacity-50"
+                >
+                  {isBusy(`upload:${payModalMilestone.id}`) ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Camera className="h-3.5 w-3.5" />
+                  )}
+                  <span>{tr('إرسال الإيصال للمراجعة', 'Submit Receipt')}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </ModalOverlay>
+      <ConfirmActionModal
+        open={Boolean(confirmPortalOp)}
+        locale={locale}
+        tone="danger"
+        loading={busy}
+        title={
+          confirmPortalOp?.kind === 'REMOVE_DELEGATE'
+            ? tr(`إلغاء تفويض (${confirmPortalOp.name})`, `Revoke Delegate (${confirmPortalOp.name})`)
+            : tr(`رفض طلب التعديل (${confirmPortalOp?.kind === 'REJECT_APPROVAL' ? confirmPortalOp.code : ''})`, `Reject Change Request`)
+        }
+        description={
+          confirmPortalOp?.kind === 'REMOVE_DELEGATE'
+            ? tr('سيتم سحب صلاحيات المفوض عن هذه الفعالية فوراً.', 'This immediately revokes the delegate’s access to this event.')
+            : tr('سيتم رفض طلب التعديل المقترح دون تطبيقه على الفاتورة.', 'The proposed change request will be rejected without modifying the invoice.')
+        }
+        onCancel={() => setConfirmPortalOp(null)}
+        onConfirm={async () => {
+          if (!confirmPortalOp) return;
+          if (confirmPortalOp.kind === 'REMOVE_DELEGATE') await removeDelegate(confirmPortalOp.id);
+          else await resolveApproval(confirmPortalOp.id, 'REJECTED');
+          setConfirmPortalOp(null);
+        }}
+      />
       <MobileBottomNav persona="CLIENT" locale={locale} />
     </div>
   );

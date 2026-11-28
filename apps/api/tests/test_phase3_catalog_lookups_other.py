@@ -183,7 +183,53 @@ async def test_phase3_catalog_lookups_other_and_custom_booking_line_items():
         assert res_custom2.status_code in (200, 201)
         lookup2_id = res_custom2.json()["id"]
 
-        # 3. Hall CRUD + DRAFT/ARCHIVED hiding on public endpoints
+        # 3. Hall CRUD + DRAFT/ARCHIVED hiding on public endpoints + Single-Hall Limit
+        res_hall_draft = await client.post(
+            "/api/v1/venue/halls",
+            headers=admin_hdr,
+            json={
+                "name": "Secret Draft Hall",
+                "name_ar": "قاعة مسودة",
+                "capacity_banquet": 100,
+                "capacity_theater": 150,
+                "base_price": 500,
+                "cleaning_buffer_minutes": 90,
+                "lifecycle": "DRAFT",
+            },
+        )
+        assert res_hall_draft.status_code in (200, 201), res_hall_draft.text
+        draft_hall_id = res_hall_draft.json()["id"]
+
+        # Second hall creation while tenant already has 1 hall is rejected (409)
+        res_hall_second = await client.post(
+            "/api/v1/venue/halls",
+            headers=admin_hdr,
+            json={
+                "name": "Second Forbidden Hall",
+                "name_ar": "قاعة ثانية مرفوضة",
+                "capacity_banquet": 200,
+                "capacity_theater": 300,
+                "base_price": 700,
+                "cleaning_buffer_minutes": 90,
+                "lifecycle": "ACTIVE",
+            },
+        )
+        assert res_hall_second.status_code == 409
+
+        pub_tenant_draft = await client.get(f"/api/v1/public/tenants/{slug}")
+        assert pub_tenant_draft.status_code == 200
+        assert draft_hall_id not in [h["id"] for h in pub_tenant_draft.json()["halls"]]
+
+        pub_cal_draft = await client.get(f"/api/v1/public/calendar/three-month?tenant_slug={slug}")
+        assert pub_cal_draft.status_code == 200
+        if pub_cal_draft.json()["tenants"]:
+            assert draft_hall_id not in [h["id"] for h in pub_cal_draft.json()["tenants"][0]["halls"]]
+
+        # Unused draft hall deletes cleanly, allowing creation of the single ACTIVE primary hall
+        res_del_draft = await client.delete(f"/api/v1/venue/halls/{draft_hall_id}", headers=admin_hdr)
+        assert res_del_draft.status_code == 200
+        assert res_del_draft.json()["status"] == "DELETED"
+
         res_hall_pub = await client.post(
             "/api/v1/venue/halls",
             headers=admin_hdr,
@@ -200,38 +246,15 @@ async def test_phase3_catalog_lookups_other_and_custom_booking_line_items():
         assert res_hall_pub.status_code in (200, 201), res_hall_pub.text
         active_hall_id = res_hall_pub.json()["id"]
 
-        res_hall_draft = await client.post(
-            "/api/v1/venue/halls",
-            headers=admin_hdr,
-            json={
-                "name": "Secret Draft Hall",
-                "name_ar": "قاعة مسودة",
-                "capacity_banquet": 100,
-                "capacity_theater": 150,
-                "base_price": 500,
-                "cleaning_buffer_minutes": 90,
-                "lifecycle": "DRAFT",
-            },
-        )
-        assert res_hall_draft.status_code in (200, 201)
-        draft_hall_id = res_hall_draft.json()["id"]
-
         pub_tenant = await client.get(f"/api/v1/public/tenants/{slug}")
         assert pub_tenant.status_code == 200
         pub_hall_ids = [h["id"] for h in pub_tenant.json()["halls"]]
         assert active_hall_id in pub_hall_ids
-        assert draft_hall_id not in pub_hall_ids
 
         pub_cal = await client.get(f"/api/v1/public/calendar/three-month?tenant_slug={slug}")
         assert pub_cal.status_code == 200
         cal_hall_ids = [h["id"] for h in pub_cal.json()["tenants"][0]["halls"]]
         assert active_hall_id in cal_hall_ids
-        assert draft_hall_id not in cal_hall_ids
-
-        # Unused draft hall deletes cleanly
-        res_del_draft = await client.delete(f"/api/v1/venue/halls/{draft_hall_id}", headers=admin_hdr)
-        assert res_del_draft.status_code == 200
-        assert res_del_draft.json()["status"] == "DELETED"
 
         # 4. Catering, Inventory, PricingRule CRUD
         res_cat = await client.post(

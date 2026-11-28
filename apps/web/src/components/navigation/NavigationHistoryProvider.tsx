@@ -2,7 +2,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
-import { tenantPath } from '@/lib/api';
+import { getAccessToken, isProtectedAppPath, tenantPath } from '@/lib/api';
 import { useAuthSession } from '@/components/providers/auth-provider';
 
 const NAV_STACK_KEY = 'el_nav_stack';
@@ -120,6 +120,13 @@ export function NavigationHistoryProvider({ children }: { children: React.ReactN
     if (typeof window === 'undefined') return;
     const search = window.location.search || '';
     setCurrentSearch(search);
+    if (isProtectedAppPath(pathname) && !getAccessToken()) {
+      const sanitized = readStack().filter((entry) => !isProtectedAppPath(entry));
+      writeStack(sanitized);
+      setStack(sanitized);
+      setMobileDrawerOpen(false);
+      return;
+    }
     const full = `${pathname}${search}`;
     const existing = readStack();
     if (existing[existing.length - 1] !== full) {
@@ -139,11 +146,21 @@ export function NavigationHistoryProvider({ children }: { children: React.ReactN
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onUrlChange = () => syncRouteEntry();
+    const onLogout = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ target?: string }>)?.detail;
+      const cleanTarget = detail?.target && !isProtectedAppPath(detail.target) ? [detail.target] : [];
+      writeStack(cleanTarget);
+      setStack(cleanTarget);
+      setDirty(false);
+      setMobileDrawerOpen(false);
+    };
     window.addEventListener('popstate', onUrlChange);
     window.addEventListener('el:navchange', onUrlChange);
+    window.addEventListener('el:logout', onLogout);
     return () => {
       window.removeEventListener('popstate', onUrlChange);
       window.removeEventListener('el:navchange', onUrlChange);
+      window.removeEventListener('el:logout', onLogout);
     };
   }, [syncRouteEntry]);
 
@@ -171,7 +188,13 @@ export function NavigationHistoryProvider({ children }: { children: React.ReactN
       if (rel.startsWith('/portal/dashboard') || rel.startsWith('/portal/login') || rel.startsWith('/staff-login')) {
         return pathSlug ? tenantPath(locale, pathSlug, '/venue') : `/${locale}`;
       }
-      if (rel.startsWith('/venue') || rel.startsWith('/admin') || rel.startsWith('/saas-portal') || rel.startsWith('/login')) {
+      if (
+        rel.startsWith('/venue') ||
+        rel.startsWith('/admin') ||
+        rel.startsWith('/saas-portal') ||
+        rel.startsWith('/onboarding') ||
+        rel.startsWith('/login')
+      ) {
         return `/${locale}`;
       }
       return `/${locale}`;
@@ -191,7 +214,8 @@ export function NavigationHistoryProvider({ children }: { children: React.ReactN
         setDirty(false);
       }
 
-      const existing = readStack();
+      const hasToken = Boolean(getAccessToken());
+      const existing = hasToken ? readStack() : readStack().filter((entry) => !isProtectedAppPath(entry));
       const fullCurrent = `${pathname}${typeof window !== 'undefined' ? window.location.search : ''}`;
       if (existing.length > 1) {
         const trimmed = existing[existing.length - 1] === fullCurrent ? existing.slice(0, -1) : existing;
@@ -204,10 +228,14 @@ export function NavigationHistoryProvider({ children }: { children: React.ReactN
         }
       }
 
-      const parent = fallbackHref || computeParentFallback(pathname);
+      let parent = fallbackHref || computeParentFallback(pathname);
+      if (!hasToken && isProtectedAppPath(parent)) {
+        const pathSlug = pathname.match(/^\/(?:ar|en)\/t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() || tenantSlug;
+        parent = pathSlug ? tenantPath(locale, pathSlug, '/venue') : `/${locale}`;
+      }
       router.push(parent);
     },
-    [computeParentFallback, isDirty, pathname, router]
+    [computeParentFallback, isDirty, pathname, router, tenantSlug]
   );
 
   const previousPath = stack.length > 1 ? stack[stack.length - 2] : null;

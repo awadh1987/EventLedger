@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Download,
   Image as ImageIcon,
+  Loader2,
   Palette,
   Plus,
   RotateCcw,
@@ -21,9 +22,12 @@ import {
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
 import { useDirtyFormGuard } from '@/components/navigation/NavigationHistoryProvider';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { BRAND_THEME_PRESETS, useTenantBranding } from '@/components/providers/theme-branding-provider';
 import { BackButton } from '@/components/ui/BackButton';
+import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, getAccessToken, tenantPath } from '@/lib/api';
 import type { HallInfo, TenantBrandingInfo } from '@/lib/types';
@@ -68,6 +72,10 @@ export default function TenantBrandingSettingsPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isDirty, setIsDirty] = useState(false);
   const [uploadingField, setUploadingField] = useState<string | null>(null);
+  const { busy, isBusy, runLocked } = useActionLock();
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+
+  useAutoDismiss(savedMsg, () => setSavedMsg(null), 4000, Boolean(savedMsg) && !uploadingField);
 
   useDirtyFormGuard(isDirty);
 
@@ -243,71 +251,75 @@ export default function TenantBrandingSettingsPage() {
     });
   };
 
-  const saveBrandingPayload = async (andApplyTheme = false) => {
-    setSavedMsg(null);
-    setErrorMsg(null);
-    try {
-      const updated = await apiFetch<TenantBrandingInfo>('/api/v1/tenant/branding', {
-        method: 'PUT',
-        body: {
-          primary_color: primaryColor,
-          accent_color: accentColor,
-          spotlight_color: spotlightColor,
-          default_theme: defaultTheme,
-          enable_spotlight: enableSpotlight,
-          theme_preset: themePreset,
-          surface_light: surfaceLight,
-          surface_dark: surfaceDark,
-          card_light: cardLight,
-          card_dark: cardDark,
-          border_light: borderLight,
-          border_dark: borderDark,
-          button_text_color: buttonTextColor,
-          card_radius: cardRadius,
-          logo_light_url: logoLightUrl.trim() || null,
-          logo_dark_url: logoDarkUrl.trim() || null,
-          favicon_url: faviconUrl.trim() || null,
-          owner_avatar_url: ownerAvatarUrl.trim() || null,
-          invoice_footer_ar: footerAr,
-          invoice_footer_en: footerEn,
-        },
-      });
-      hydrateFromBranding(updated);
-      applyLiveContext();
-      if (andApplyTheme && defaultTheme !== 'SYSTEM') {
-        setTheme(defaultTheme.toLowerCase());
+  const saveBrandingPayload = (andApplyTheme = false) =>
+    runLocked('save-branding', async () => {
+      setSavedMsg(null);
+      setErrorMsg(null);
+      try {
+        const updated = await apiFetch<TenantBrandingInfo>('/api/v1/tenant/branding', {
+          method: 'PUT',
+          body: {
+            primary_color: primaryColor,
+            accent_color: accentColor,
+            spotlight_color: spotlightColor,
+            default_theme: defaultTheme,
+            enable_spotlight: enableSpotlight,
+            theme_preset: themePreset,
+            surface_light: surfaceLight,
+            surface_dark: surfaceDark,
+            card_light: cardLight,
+            card_dark: cardDark,
+            border_light: borderLight,
+            border_dark: borderDark,
+            button_text_color: buttonTextColor,
+            card_radius: cardRadius,
+            logo_light_url: logoLightUrl.trim() || null,
+            logo_dark_url: logoDarkUrl.trim() || null,
+            favicon_url: faviconUrl.trim() || null,
+            owner_avatar_url: ownerAvatarUrl.trim() || null,
+            invoice_footer_ar: footerAr,
+            invoice_footer_en: footerEn,
+          },
+        });
+        hydrateFromBranding(updated);
+        applyLiveContext();
+        if (andApplyTheme && defaultTheme !== 'SYSTEM') {
+          setTheme(defaultTheme.toLowerCase());
+        }
+        await refreshBranding();
+        setIsDirty(false);
+        setSavedMsg(
+          andApplyTheme
+            ? tr('تم نشر وتطبيق الثيم بنجاح عبر كل الواجهات', 'Theme published and applied live')
+            : tr('تم حفظ إعدادات الهوية البصرية بنجاح', 'Branding settings saved')
+        );
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Save failed');
       }
-      await refreshBranding();
-      setIsDirty(false);
-      setSavedMsg(
-        andApplyTheme
-          ? tr('تم نشر وتطبيق الثيم بنجاح عبر كل الواجهات', 'Theme published and applied live')
-          : tr('تم حفظ إعدادات الهوية البصرية بنجاح', 'Branding settings saved')
-      );
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Save failed');
-    }
-  };
+    });
 
   const handleSaveBranding = async (e: React.FormEvent) => {
     e.preventDefault();
     await saveBrandingPayload(true);
   };
 
-  const handleResetDefaults = async () => {
-    setSavedMsg(null);
-    setErrorMsg(null);
-    try {
-      const resetRes = await apiFetch<TenantBrandingInfo>('/api/v1/tenant/branding/reset', { method: 'POST' });
-      hydrateFromBranding(resetRes);
-      applyLiveContext();
-      await refreshBranding();
-      setIsDirty(false);
-      setSavedMsg(tr('تمت استعادة الإعدادات الافتراضية للهوية البصرية', 'Reset to default Obsidian Gold preset'));
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Reset failed');
-    }
-  };
+  const handleResetDefaults = () =>
+    runLocked('reset-branding', async () => {
+      setSavedMsg(null);
+      setErrorMsg(null);
+      try {
+        const resetRes = await apiFetch<TenantBrandingInfo>('/api/v1/tenant/branding/reset', { method: 'POST' });
+        hydrateFromBranding(resetRes);
+        applyLiveContext();
+        await refreshBranding();
+        setIsDirty(false);
+        setSavedMsg(tr('تمت استعادة الإعدادات الافتراضية للهوية البصرية', 'Reset to default Obsidian Gold preset'));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Reset failed');
+      } finally {
+        setConfirmResetOpen(false);
+      }
+    });
 
   const handleExportJson = () => {
     const payload = {
@@ -482,9 +494,9 @@ export default function TenantBrandingSettingsPage() {
   ];
 
   return (
-    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen bg-[var(--surface-bg)] pb-24 md:pb-12">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-[var(--surface-bg)] pb-24 md:pb-12">
       <AppHeader locale={locale} />
-      <main className="mx-auto max-w-6xl space-y-6 px-4 py-6">
+      <main className="mx-auto max-w-6xl min-w-0 space-y-6 px-4 py-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <BackButton locale={locale} dirty={isDirty} />
@@ -516,24 +528,27 @@ export default function TenantBrandingSettingsPage() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              disabled={busy}
               onClick={() => saveBrandingPayload(false)}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 px-3 text-xs font-bold hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 px-3 text-xs font-bold hover:border-[var(--brand-primary,#D4AF37)] disabled:opacity-50 dark:border-slate-700"
             >
-              <Save className="h-3.5 w-3.5" />
+              {isBusy('save-branding') ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
               <span>{tr('حفظ المسودة', 'Save Branding')}</span>
             </button>
             <button
               type="button"
+              disabled={busy}
               onClick={() => saveBrandingPayload(true)}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3.5 text-xs font-bold text-slate-950"
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3.5 text-xs font-bold text-slate-950 disabled:opacity-50"
             >
-              <CheckCircle2 className="h-3.5 w-3.5" />
+              {isBusy('save-branding') ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
               <span>{tr('نشر وتطبيق الثيم', 'Publish & Apply Theme')}</span>
             </button>
             <button
               type="button"
-              onClick={handleResetDefaults}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-rose-500/40 px-3 text-xs font-semibold text-rose-500"
+              disabled={busy}
+              onClick={() => setConfirmResetOpen(true)}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-rose-500/40 px-3 text-xs font-semibold text-rose-500 disabled:opacity-50"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               <span>{tr('استعادة الافتراضي', 'Reset Defaults')}</span>
@@ -1081,6 +1096,16 @@ export default function TenantBrandingSettingsPage() {
           </SpotlightCard>
         )}
       </main>
+      <ConfirmActionModal
+        open={confirmResetOpen}
+        locale={locale}
+        tone="warning"
+        loading={isBusy('reset-branding')}
+        title={tr('استعادة الإعدادات الافتراضية للهوية البصرية', 'Reset Branding to Defaults')}
+        description={tr('سيتم استعادة الألوان والرموز إلى قالب السبج الذهبي الافتراضي.', 'Colors and design tokens will be reset to the default Obsidian Gold preset.')}
+        onCancel={() => setConfirmResetOpen(false)}
+        onConfirm={handleResetDefaults}
+      />
       <MobileBottomNav persona="ERP_STAFF" locale={locale} />
     </div>
   );

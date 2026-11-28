@@ -6,18 +6,70 @@ const USER_KEY = 'el_auth_user';
 const ALT_USER_KEY = 'eventledger_user';
 const NATIVE_WS_KEY = 'el_native_workspace';
 
+export function formatApiErrorDetail(detail: unknown, fallback = 'Request failed'): string {
+  if (typeof detail === 'string') {
+    const clean = detail.trim();
+    return clean || fallback;
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          const obj = item as { loc?: unknown[]; msg?: unknown; message?: unknown };
+          const msg = obj.msg ?? obj.message;
+          const locParts = Array.isArray(obj.loc)
+            ? obj.loc.filter((seg) => !['body', 'query', 'path'].includes(String(seg))).map(String)
+            : [];
+          if (msg) {
+            return locParts.length > 0 ? `${locParts.join('.')}: ${String(msg)}` : String(msg);
+          }
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join(' · ');
+    return fallback;
+  }
+  if (detail && typeof detail === 'object') {
+    const obj = detail as { message?: unknown; conflicts?: unknown[]; detail?: unknown };
+    if (obj.detail !== undefined && obj.detail !== detail) {
+      return formatApiErrorDetail(obj.detail, fallback);
+    }
+    const baseMsg = obj.message ? String(obj.message) : '';
+    if (Array.isArray(obj.conflicts) && obj.conflicts.length > 0) {
+      const conflictSummary = obj.conflicts
+        .slice(0, 3)
+        .map((c) => {
+          if (!c || typeof c !== 'object') return String(c);
+          const co = c as { event_code?: unknown; start_time?: unknown; end_time?: unknown };
+          if (co.event_code) {
+            return `${String(co.event_code)}${co.start_time ? ` (${String(co.start_time).slice(0, 16).replace('T', ' ')})` : ''}`;
+          }
+          return JSON.stringify(c);
+        })
+        .join(', ');
+      return baseMsg ? `${baseMsg}: ${conflictSummary}` : conflictSummary;
+    }
+    if (baseMsg) return baseMsg;
+    return JSON.stringify(detail);
+  }
+  return fallback;
+}
+
+export function createIdempotencyKey(prefix = 'idem'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export class ApiError extends Error {
   status: number;
   detail: unknown;
 
   constructor(status: number, detail: unknown) {
-    const message =
-      typeof detail === 'string'
-        ? detail
-        : detail && typeof detail === 'object' && 'message' in detail
-          ? String((detail as { message: unknown }).message)
-          : JSON.stringify(detail);
-    super(message);
+    super(formatApiErrorDetail(detail, `HTTP ${status}`));
     this.status = status;
     this.detail = detail;
   }
@@ -77,23 +129,67 @@ export function getApiBaseUrl(): string {
   return `${getApiOrigin()}/api/v1`;
 }
 
-export function getTenantSlug(): string | null {
-  if (typeof window === 'undefined') return process.env.NEXT_PUBLIC_DEFAULT_TENANT_SLUG || null;
+export function isApexOrLocalPlatformHost(): boolean {
+  if (typeof window === 'undefined') return true;
+  const host = window.location.hostname.split(':')[0].toLowerCase();
+  const rootDomain = (process.env.NEXT_PUBLIC_ROOT_DOMAIN || 'events-ye.services').split(':')[0].toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+    host === rootDomain ||
+    host === `www.${rootDomain}` ||
+    host === `admin.${rootDomain}`
+  ) {
+    return true;
+  }
+  return false;
+}
 
-  const pathMatch = window.location.pathname.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i);
+export function getExplicitTenantSlugFromLocation(pathnameOverride?: string): string | null {
+  const p = pathnameOverride ?? (typeof window !== 'undefined' ? window.location.pathname : '');
+  const pathMatch = p.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i);
   if (pathMatch?.[1]) return pathMatch[1].toLowerCase();
+
+  if (typeof window === 'undefined') return null;
 
   const native = getNativeWorkspace();
   if (native?.slug) return native.slug.toLowerCase();
 
-  const host = window.location.hostname.toLowerCase();
+  const host = window.location.hostname.split(':')[0].toLowerCase();
   const rootDomain = (process.env.NEXT_PUBLIC_ROOT_DOMAIN || 'events-ye.services').split(':')[0].toLowerCase();
-  const rootDomains = Array.from(new Set([rootDomain]));
+  if (host.endsWith(`.${rootDomain}`)) {
+    const sub = host.slice(0, -(rootDomain.length + 1));
+    if (sub && sub !== 'www' && sub !== 'admin' && sub !== 'api') return sub;
+  }
+  return null;
+}
 
-  for (const domain of rootDomains) {
-    if (host.endsWith(`.${domain}`)) {
-      const sub = host.slice(0, -(domain.length + 1));
-      if (sub && sub !== 'www' && sub !== 'admin' && sub !== 'api') return sub;
+export function getTenantSlug(): string | null {
+  if (typeof window === 'undefined') return process.env.NEXT_PUBLIC_DEFAULT_TENANT_SLUG || null;
+
+  const explicit = getExplicitTenantSlugFromLocation();
+  if (explicit) return explicit;
+
+  const pathname = window.location.pathname || '/';
+  if (isApexOrLocalPlatformHost()) {
+    if (/^\/(?:(?:ar|en)\/)?admin(?:\/|$)/i.test(pathname)) {
+      return null;
+    }
+    try {
+      const rawUser = localStorage.getItem(USER_KEY) || localStorage.getItem(ALT_USER_KEY);
+      if (rawUser) {
+        const parsed = JSON.parse(rawUser) as { user_type?: string };
+        if (parsed?.user_type === 'SUPER_ADMIN') {
+          return null;
+        }
+      }
+    } catch {
+      // ignore storage parse failure
+    }
+    if (/^\/(?:(?:ar|en)\/)?(?:saas-portal|onboarding)(?:\/|$)/i.test(pathname)) {
+      return localStorage.getItem(SLUG_KEY)?.toLowerCase() || localStorage.getItem(ALT_SLUG_KEY)?.toLowerCase() || null;
     }
   }
 
@@ -135,14 +231,61 @@ export function setAccessToken(token: string | null): void {
   }
 }
 
-export function clearAuthStorage(): void {
+const PROTECTED_APP_PATH_RE =
+  /^(?:\/(?:ar|en)(?:\/t\/[a-z0-9-]+)?)?\/(?:erp(?:\/|$)|gate(?:\/|$)|admin(?:\/|$)|portal\/dashboard(?:\/|$)|portal\/events(?:\/|$))/i;
+
+export function isProtectedAppPath(pathname: string): boolean {
+  const bare = (pathname || '').split('?')[0].split('#')[0];
+  return PROTECTED_APP_PATH_RE.test(bare);
+}
+
+export function clearAuthStorage(keepSlug?: string | null): void {
   if (typeof window === 'undefined') return;
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(ALT_TOKEN_KEY);
   localStorage.removeItem(USER_KEY);
   localStorage.removeItem(ALT_USER_KEY);
-  localStorage.removeItem(SLUG_KEY);
-  localStorage.removeItem(ALT_SLUG_KEY);
+  localStorage.removeItem('el_gate_offline_manifest');
+  localStorage.removeItem('el_gate_offline_queue');
+  localStorage.removeItem('el_client_avatar');
+  if (keepSlug && keepSlug.trim()) {
+    const clean = keepSlug.trim().toLowerCase();
+    localStorage.setItem(SLUG_KEY, clean);
+    localStorage.setItem(ALT_SLUG_KEY, clean);
+  } else {
+    localStorage.removeItem(SLUG_KEY);
+    localStorage.removeItem(ALT_SLUG_KEY);
+  }
+  try {
+    const rawStack = sessionStorage.getItem('el_nav_stack');
+    if (rawStack) {
+      const parsed = JSON.parse(rawStack);
+      if (Array.isArray(parsed)) {
+        const sanitized = parsed.filter((entry) => typeof entry === 'string' && !isProtectedAppPath(entry));
+        sessionStorage.setItem('el_nav_stack', JSON.stringify(sanitized));
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function notifyBackendLogoutBestEffort(): void {
+  if (typeof window === 'undefined') return;
+  const token = getAccessToken();
+  if (!token) return;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+  };
+  const slug = getTenantSlug();
+  if (slug) {
+    headers['X-Tenant-Slug'] = slug;
+  }
+  fetch(`${getApiBaseUrl()}/auth/logout`, {
+    method: 'POST',
+    headers,
+    keepalive: true,
+  }).catch(() => undefined);
 }
 
 export function isNativeBuild(): boolean {
@@ -174,6 +317,7 @@ export interface FetchOptions {
   body?: unknown;
   formData?: FormData;
   headers?: HeadersInit;
+  idempotencyKey?: string;
   slugOverride?: string;
   originOverride?: string;
   skipAuth?: boolean;
@@ -207,6 +351,10 @@ export async function apiFetch<T = any>(
 
   const headers = new Headers(opts.headers || {});
 
+  if (opts.idempotencyKey && !headers.has('X-Idempotency-Key')) {
+    headers.set('X-Idempotency-Key', opts.idempotencyKey);
+  }
+
   const slug = explicitSlug ?? opts.slugOverride ?? getTenantSlug();
   if (slug && !headers.has('X-Tenant-Slug')) {
     headers.set('X-Tenant-Slug', slug);
@@ -239,10 +387,22 @@ export async function apiFetch<T = any>(
   });
 
   if (!res.ok) {
+    if (
+      res.status === 401 &&
+      !opts.skipAuth &&
+      Boolean(token) &&
+      typeof window !== 'undefined' &&
+      !url.includes('/api/v1/auth/login') &&
+      !url.includes('/api/v1/auth/otp-') &&
+      !url.includes('/api/v1/auth/change-password') &&
+      !url.includes('/api/v1/auth/logout')
+    ) {
+      window.dispatchEvent(new CustomEvent('el:session-expired'));
+    }
     let detail: unknown = res.statusText;
     try {
       const json = await res.json();
-      detail = json?.detail?.message || json?.detail || json;
+      detail = json?.detail ?? json;
     } catch {
       // ignore json parse failure
     }
@@ -283,7 +443,16 @@ export async function downloadAuthorizedFile(path: string, filename: string): Pr
     cleanPath = `/api/v1${cleanPath}`;
   }
   const res = await fetch(`${origin}${cleanPath}`, { headers });
-  if (!res.ok) throw new ApiError(res.status, 'Download failed');
+  if (!res.ok) {
+    let detail: unknown = res.statusText || 'Download failed';
+    try {
+      const json = await res.json();
+      detail = json?.detail ?? json;
+    } catch {
+      // keep default error
+    }
+    throw new ApiError(res.status, detail);
+  }
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

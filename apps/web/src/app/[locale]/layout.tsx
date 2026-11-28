@@ -23,7 +23,7 @@ export default function LocaleLayout({
   const messages = locale === 'ar' ? arMessages : enMessages;
 
   return (
-    <div lang={locale} dir={locale === 'ar' ? 'rtl' : 'ltr'}>
+    <div lang={locale} dir={locale === 'ar' ? 'rtl' : 'ltr'} className="w-full max-w-full min-w-0 overflow-x-clip">
       <LocaleDirSync locale={locale} />
       <IntlProvider locale={locale} messages={messages}>
         <ThemeBrandingProvider>

@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FileSpreadsheet,
   FolderTree,
+  Loader2,
   Lock,
   Plus,
   Receipt,
@@ -20,9 +21,13 @@ import {
 } from 'lucide-react';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
+import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
+import { ModalOverlay } from '@/components/ui/ModalOverlay';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { apiFetch, downloadAuthorizedFile, getAccessToken } from '@/lib/api';
+import { apiFetch, createIdempotencyKey, downloadAuthorizedFile, getAccessToken } from '@/lib/api';
 
 type LedgerTab = 'LEDGER_TB' | 'STATEMENTS' | 'FISCAL_PERIODS' | 'COA';
 
@@ -188,6 +193,14 @@ export default function GeneralLedgerPage() {
   const [importFile, setImportFile] = useState<File | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const { busy, isBusy, runLocked } = useActionLock();
+
+  useAutoDismiss(notice, () => setNotice(null), 4000);
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: 'REVERSE'; entryId: string; entryNumber: string }
+    | { kind: 'CLOSE_PERIOD'; periodId: string; periodName: string }
+    | null
+  >(null);
 
   // Account Ledger Drawer State
   const [ledgerDrawer, setLedgerDrawer] = useState<AccountLedgerData | null>(null);
@@ -252,163 +265,185 @@ export default function GeneralLedgerPage() {
   const numericAmount = Number(amount) || 0;
   const canPost = numericAmount > 0 && debitAcc && creditAcc && debitAcc !== creditAcc;
 
-  const verifyMilestone = async (milestoneId: string, defaultDeposit = false) => {
-    setErrorMsg(null);
-    setNotice(null);
-    try {
-      const method = verifyMethods[milestoneId] || 'KURAIMI_BANK';
-      const isDeposit = verifyDeposits[milestoneId] ?? defaultDeposit;
-      const reference = verifyRefs[milestoneId] || 'Verified Transfer';
-      const res = await apiFetch<{ status: string; invoice_status: string; journal_entry_number: string }>(
-        `/api/v1/erp/finance/milestones/${milestoneId}/verify`,
-        {
-          method: 'PATCH',
-          body: { payment_method: method, is_security_deposit: isDeposit, reference },
-        }
-      );
-      setNotice(
-        tr(
-          `تم اعتماد الدفعة وترحيل القيد المزدوج ${res.journal_entry_number} (حالة الفاتورة: ${res.invoice_status})`,
-          `Verified receipt & posted Journal ${res.journal_entry_number} (Invoice: ${res.invoice_status})`
-        )
-      );
-      await load();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Verification failed');
-    }
-  };
+  const verifyMilestone = (milestoneId: string, defaultDeposit = false) =>
+    runLocked(`verify:${milestoneId}`, async () => {
+      setErrorMsg(null);
+      setNotice(null);
+      try {
+        const method = verifyMethods[milestoneId] || 'KURAIMI_BANK';
+        const isDeposit = verifyDeposits[milestoneId] ?? defaultDeposit;
+        const reference = verifyRefs[milestoneId] || 'Verified Transfer';
+        const res = await apiFetch<{ status: string; invoice_status: string; journal_entry_number: string }>(
+          `/api/v1/erp/finance/milestones/${milestoneId}/verify`,
+          {
+            method: 'PATCH',
+            idempotencyKey: createIdempotencyKey('verify'),
+            body: { payment_method: method, is_security_deposit: isDeposit, reference },
+          }
+        );
+        setNotice(
+          tr(
+            `تم اعتماد الدفعة وترحيل القيد المزدوج ${res.journal_entry_number} (حالة الفاتورة: ${res.invoice_status})`,
+            `Verified receipt & posted Journal ${res.journal_entry_number} (Invoice: ${res.invoice_status})`
+          )
+        );
+        await load();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Verification failed');
+      }
+    });
 
-  const returnMilestone = async (milestoneId: string) => {
+  const returnMilestone = (milestoneId: string) => {
     if (returnRemarks.trim().length < 2) {
       setErrorMsg(tr('أدخل ملاحظات سبب الإرجاع للعميل', 'Provide return remarks for client'));
       return;
     }
-    setErrorMsg(null);
-    try {
-      await apiFetch(`/api/v1/erp/finance/milestones/${milestoneId}/return`, {
-        method: 'PATCH',
-        body: { remarks: returnRemarks.trim() },
-      });
-      setReturnTargetId(null);
-      setReturnRemarks('');
-      setNotice(tr('تم إرجاع الإيصال للعميل للتعديل وإرسال التنبيه.', 'Milestone receipt returned for amendment.'));
-      await load();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Return failed');
-    }
+    return runLocked(`return:${milestoneId}`, async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch(`/api/v1/erp/finance/milestones/${milestoneId}/return`, {
+          method: 'PATCH',
+          body: { remarks: returnRemarks.trim() },
+        });
+        setReturnTargetId(null);
+        setReturnRemarks('');
+        setNotice(tr('تم إرجاع الإيصال للعميل للتعديل وإرسال التنبيه.', 'Milestone receipt returned for amendment.'));
+        await load();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Return failed');
+      }
+    });
   };
 
-  const handleSaveEditAccount = async (e: React.FormEvent) => {
+  const handleSaveEditAccount = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editAccount) return;
-    setErrorMsg(null);
-    try {
-      await apiFetch(`/api/v1/finance/accounts/${editAccount.id}`, {
-        method: 'PATCH',
-        body: editAccForm,
-      });
-      setEditAccount(null);
-      setNotice(tr('تم تحديث بيانات الحساب المحاسبي بنجاح', 'Account updated'));
-      await load();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update account');
-    }
+    return runLocked(`edit-acc:${editAccount.id}`, async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch(`/api/v1/finance/accounts/${editAccount.id}`, {
+          method: 'PATCH',
+          body: editAccForm,
+        });
+        setEditAccount(null);
+        setNotice(tr('تم تحديث بيانات الحساب المحاسبي بنجاح', 'Account updated'));
+        await load();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to update account');
+      }
+    });
   };
 
-  const postEntry = async (e: React.FormEvent) => {
+  const postEntry = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canPost) return;
-    setErrorMsg(null);
-    setNotice(null);
-    try {
-      await apiFetch('/api/v1/finance/journal-entries', {
-        method: 'POST',
-        body: {
-          reference: refCode || 'MANUAL',
-          description: desc || 'Manual journal entry',
-          lines: [
-            { account_id: debitAcc, debit: numericAmount, credit: 0 },
-            { account_id: creditAcc, debit: 0, credit: numericAmount },
-          ],
-        },
-      });
-      setRefCode('');
-      setDesc('');
-      setAmount('0');
-      setNotice(tr('تم ترحيل القيد المحاسبي المتوازن بنجاح', 'Balanced journal entry posted'));
-      await load();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to post entry');
-    }
+    return runLocked('post-je', async () => {
+      setErrorMsg(null);
+      setNotice(null);
+      const idempotencyKey = createIdempotencyKey('je');
+      try {
+        await apiFetch('/api/v1/finance/journal-entries', {
+          method: 'POST',
+          idempotencyKey,
+          body: {
+            reference: refCode || 'MANUAL',
+            description: desc || 'Manual journal entry',
+            idempotency_key: idempotencyKey,
+            lines: [
+              { account_id: debitAcc, debit: numericAmount, credit: 0 },
+              { account_id: creditAcc, debit: 0, credit: numericAmount },
+            ],
+          },
+        });
+        setRefCode('');
+        setDesc('');
+        setAmount('0');
+        setNotice(tr('تم ترحيل القيد المحاسبي المتوازن بنجاح', 'Balanced journal entry posted'));
+        await load();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to post entry');
+      }
+    });
   };
 
-  const reverseEntry = async (entryId: string, entryNumber: string) => {
-    setErrorMsg(null);
-    setNotice(null);
-    try {
-      const res = await apiFetch<{ reversal_entry_number: string }>(
-        `/api/v1/finance/journal-entries/${entryId}/reverse`,
-        { method: 'POST', body: { reason: `Manual reversal of ${entryNumber}` } }
-      );
-      setNotice(
-        tr(
-          `تم عكس القيد ${entryNumber} عبر القيد العكسي ${res.reversal_entry_number}`,
-          `Reversed ${entryNumber} via ${res.reversal_entry_number}`
-        )
-      );
-      await load();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Reversal failed');
-    }
-  };
+  const reverseEntry = (entryId: string, entryNumber: string) =>
+    runLocked(`rev:${entryId}`, async () => {
+      setErrorMsg(null);
+      setNotice(null);
+      try {
+        const res = await apiFetch<{ reversal_entry_number: string }>(
+          `/api/v1/finance/journal-entries/${entryId}/reverse`,
+          {
+            method: 'POST',
+            idempotencyKey: createIdempotencyKey('rev-je'),
+            body: { reason: `Manual reversal of ${entryNumber}` },
+          }
+        );
+        setNotice(
+          tr(
+            `تم عكس القيد ${entryNumber} عبر القيد العكسي ${res.reversal_entry_number}`,
+            `Reversed ${entryNumber} via ${res.reversal_entry_number}`
+          )
+        );
+        await load();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Reversal failed');
+      }
+    });
 
-  const openAccountLedger = async (accountId: string) => {
-    setErrorMsg(null);
-    try {
-      const dq = buildDateQuery();
-      const data = await apiFetch<AccountLedgerData>(`/api/v1/finance/accounts/${accountId}/ledger${dq}`);
-      setLedgerDrawer(data);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load account ledger');
-    }
-  };
+  const openAccountLedger = (accountId: string) =>
+    runLocked(`drill:${accountId}`, async () => {
+      setErrorMsg(null);
+      try {
+        const dq = buildDateQuery();
+        const data = await apiFetch<AccountLedgerData>(`/api/v1/finance/accounts/${accountId}/ledger${dq}`);
+        setLedgerDrawer(data);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to load account ledger');
+      }
+    });
 
-  const handleCreateAccount = async (e: React.FormEvent) => {
+  const handleCreateAccount = (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMsg(null);
-    try {
-      await apiFetch('/api/v1/finance/accounts', { method: 'POST', body: newAcc });
-      setShowCreateAccount(false);
-      setNewAcc({ code: '', name_ar: '', name_en: '', account_type: 'EXPENSE', is_control_account: false });
-      setNotice(tr('تم إنشاء الحساب المحاسبي بنجاح', 'Account created'));
-      await load();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create account');
-    }
+    return runLocked('create-acc', async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch('/api/v1/finance/accounts', { method: 'POST', body: newAcc });
+        setShowCreateAccount(false);
+        setNewAcc({ code: '', name_ar: '', name_en: '', account_type: 'EXPENSE', is_control_account: false });
+        setNotice(tr('تم إنشاء الحساب المحاسبي بنجاح', 'Account created'));
+        await load();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to create account');
+      }
+    });
   };
 
-  const togglePeriodStatus = async (periodId: string, nextStatus: 'OPEN' | 'LOCKED' | 'CLOSED') => {
-    setErrorMsg(null);
-    try {
-      await apiFetch(`/api/v1/finance/periods/${periodId}`, { method: 'PATCH', body: { status: nextStatus } });
-      setNotice(tr(`تم تحديث حالة الفترة إلى ${nextStatus}`, `Period updated to ${nextStatus}`));
-      await load();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update period');
-    }
-  };
+  const togglePeriodStatus = (periodId: string, nextStatus: 'OPEN' | 'LOCKED' | 'CLOSED') =>
+    runLocked(`period:${periodId}`, async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch(`/api/v1/finance/periods/${periodId}`, { method: 'PATCH', body: { status: nextStatus } });
+        setNotice(tr(`تم تحديث حالة الفترة إلى ${nextStatus}`, `Period updated to ${nextStatus}`));
+        await load();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to update period');
+      }
+    });
 
-  const createFiscalYear = async () => {
+  const createFiscalYear = () => {
     const yr = Number(newYearInput);
     if (!yr) return;
-    setErrorMsg(null);
-    try {
-      await apiFetch('/api/v1/finance/fiscal-years', { method: 'POST', body: { year: yr } });
-      setNotice(tr(`تم إنشاء السنة المالية ${yr}`, `Created fiscal year ${yr}`));
-      await load();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to create fiscal year');
-    }
+    return runLocked('create-fy', async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch('/api/v1/finance/fiscal-years', { method: 'POST', body: { year: yr } });
+        setNotice(tr(`تم إنشاء السنة المالية ${yr}`, `Created fiscal year ${yr}`));
+        await load();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to create fiscal year');
+      }
+    });
   };
 
   const handleFileSelect = async (f: File) => {
@@ -418,24 +453,32 @@ export default function GeneralLedgerPage() {
     setImportPreview(clean.split(/\r?\n/).filter(Boolean).slice(0, 5));
   };
 
-  const runCsvImport = async () => {
+  const runCsvImport = () => {
     if (!importFile) return;
-    const fd = new FormData();
-    fd.append('file', importFile);
-    if (importEntity === 'guests' && importEventId) fd.append('event_id', importEventId);
-    const res = await apiFetch<{ imported_rows: number; skipped_rows: number }>(`/api/v1/import/${importEntity}`, {
-      method: 'POST',
-      formData: fd,
+    return runLocked('csv-import', async () => {
+      setErrorMsg(null);
+      setNotice(null);
+      try {
+        const fd = new FormData();
+        fd.append('file', importFile);
+        if (importEntity === 'guests' && importEventId) fd.append('event_id', importEventId);
+        const res = await apiFetch<{ imported_rows: number; skipped_rows: number }>(`/api/v1/import/${importEntity}`, {
+          method: 'POST',
+          formData: fd,
+        });
+        setNotice(
+          tr(
+            `تم استيراد ${res.imported_rows} صف (تخطي ${res.skipped_rows})`,
+            `Imported ${res.imported_rows} rows (${res.skipped_rows} skipped)`
+          )
+        );
+        setImportFile(null);
+        setImportPreview([]);
+        await load();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل استيراد ملف CSV', 'CSV import failed'));
+      }
     });
-    setNotice(
-      tr(
-        `تم استيراد ${res.imported_rows} صف (تخطي ${res.skipped_rows})`,
-        `Imported ${res.imported_rows} rows (${res.skipped_rows} skipped)`
-      )
-    );
-    setImportFile(null);
-    setImportPreview([]);
-    await load();
   };
 
   const pendingMilestones = invoices.flatMap((inv) =>
@@ -457,10 +500,10 @@ export default function GeneralLedgerPage() {
   ];
 
   return (
-    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
       <AppHeader locale={locale} />
 
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+      <main className="mx-auto max-w-7xl min-w-0 space-y-6 px-4 py-6 sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-3 text-start">
           <SpotlightHeading as="h1" className="text-start text-2xl">
             {tr('دفتر الأستاذ وميزان المراجعة المزدوج', 'Double-Entry Ledger & Trial Balance')}
@@ -511,12 +554,22 @@ export default function GeneralLedgerPage() {
 
         {notice && (
           <SpotlightCard className="border-emerald-500/40 bg-emerald-500/10 py-3 text-start text-xs text-emerald-600 dark:text-emerald-300">
-            {notice}
+            <div className="flex items-start justify-between gap-2">
+              <span className="min-w-0 flex-1 break-words">{notice}</span>
+              <button type="button" onClick={() => setNotice(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5 opacity-70 hover:opacity-100">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </SpotlightCard>
         )}
         {errorMsg && (
-          <SpotlightCard className="border-rose-500/40 bg-rose-500/10 py-3 text-start text-xs text-rose-500">
-            {errorMsg}
+          <SpotlightCard role="alert" className="border-rose-500/40 bg-rose-500/10 py-3 text-start text-xs text-rose-500">
+            <div className="flex items-start justify-between gap-2">
+              <span className="min-w-0 flex-1 break-words">{errorMsg}</span>
+              <button type="button" onClick={() => setErrorMsg(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5 opacity-70 hover:opacity-100">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </SpotlightCard>
         )}
 
@@ -607,10 +660,11 @@ export default function GeneralLedgerPage() {
 
                         <button
                           type="button"
+                          disabled={busy}
                           onClick={() => verifyMilestone(m.id, Boolean(m.is_security_deposit))}
-                          className="flex min-h-[38px] items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 font-bold text-white"
+                          className="flex min-h-[38px] items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 font-bold text-white disabled:opacity-50"
                         >
-                          <CheckCircle2 className="h-4 w-4" />
+                          {isBusy(`verify:${m.id}`) ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
                           <span>{tr('اعتماد وترحيل القيد', 'Verify & Post Journal')}</span>
                         </button>
                         <button
@@ -702,10 +756,11 @@ export default function GeneralLedgerPage() {
                   </div>
                   <button
                     type="submit"
-                    disabled={!canPost}
-                    className="min-h-[44px] w-full rounded-lg bg-[var(--brand-primary,#D4AF37)] text-xs font-bold text-slate-950 disabled:opacity-40"
+                    disabled={!canPost || busy}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] text-xs font-bold text-slate-950 disabled:opacity-40"
                   >
-                    {tr('ترحيل القيد (مدين = دائن)', 'Post Balanced Entry')}
+                    {isBusy('post-je') && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>{tr('ترحيل القيد (مدين = دائن)', 'Post Balanced Entry')}</span>
                   </button>
                 </form>
               </SpotlightCard>
@@ -751,11 +806,12 @@ export default function GeneralLedgerPage() {
                 )}
                 <button
                   type="button"
-                  disabled={!importFile}
+                  disabled={!importFile || busy}
                   onClick={runCsvImport}
-                  className="min-h-[44px] w-full rounded-lg border border-[var(--brand-primary,#D4AF37)] text-xs font-bold text-[var(--brand-primary,#D4AF37)] disabled:opacity-40"
+                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--brand-primary,#D4AF37)] text-xs font-bold text-[var(--brand-primary,#D4AF37)] disabled:opacity-40"
                 >
-                  {tr('تنفيذ الاستيراد', 'Run CSV Import')}
+                  {isBusy('csv-import') && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>{tr('تنفيذ الاستيراد', 'Run CSV Import')}</span>
                 </button>
               </SpotlightCard>
             </div>
@@ -873,8 +929,9 @@ export default function GeneralLedgerPage() {
                         {r.status === 'POSTED' && !r.reversed_entry_id && (
                           <button
                             type="button"
-                            onClick={() => reverseEntry(r.id, r.entry_number)}
-                            className="inline-flex items-center gap-1 rounded border border-amber-500/40 px-2 py-1 text-[11px] font-semibold text-amber-500"
+                            disabled={busy}
+                            onClick={() => setConfirmAction({ kind: 'REVERSE', entryId: r.id, entryNumber: r.entry_number })}
+                            className="inline-flex items-center gap-1 rounded border border-amber-500/40 px-2 py-1 text-[11px] font-semibold text-amber-500 disabled:opacity-50"
                           >
                             <RotateCcw className="h-3 w-3" />
                             <span>{tr('عكس', 'Reverse')}</span>
@@ -1048,8 +1105,9 @@ export default function GeneralLedgerPage() {
                         {p.status !== 'CLOSED' && (
                           <button
                             type="button"
-                            onClick={() => togglePeriodStatus(p.id, 'CLOSED')}
-                            className="rounded bg-rose-500/15 px-2 py-1 text-[10px] font-bold text-rose-500"
+                            disabled={busy}
+                            onClick={() => setConfirmAction({ kind: 'CLOSE_PERIOD', periodId: p.id, periodName: p.name })}
+                            className="rounded bg-rose-500/15 px-2 py-1 text-[10px] font-bold text-rose-500 disabled:opacity-50"
                           >
                             {tr('إغلاق', 'Close')}
                           </button>
@@ -1122,76 +1180,86 @@ export default function GeneralLedgerPage() {
       </main>
 
       {/* Edit Account Modal */}
-      {editAccount && (
-        <div dir={isRtl ? 'rtl' : 'ltr'} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-          <SpotlightCard className="w-full max-w-md space-y-4 text-start">
-            <div className="flex items-center justify-between">
-              <SpotlightHeading as="h3" className="text-base">
-                {tr(`تعديل الحساب (${editAccount.code})`, `Edit GL Account (${editAccount.code})`)}
-              </SpotlightHeading>
-              <button type="button" onClick={() => setEditAccount(null)} className="p-1 text-slate-400 hover:text-white">
-                <X className="h-5 w-5" />
+      <ModalOverlay
+        open={Boolean(editAccount)}
+        onClose={() => setEditAccount(null)}
+        onBack={() => setEditAccount(null)}
+        busy={busy}
+        locale={locale}
+        maxWidthClass="max-w-md"
+        title={editAccount ? tr(`تعديل الحساب (${editAccount.code})`, `Edit GL Account (${editAccount.code})`) : ''}
+      >
+        {editAccount && (
+          <form onSubmit={handleSaveEditAccount} className="space-y-3 text-xs">
+            <input
+              required
+              disabled={busy}
+              value={editAccForm.name_ar}
+              onChange={(e) => setEditAccForm({ ...editAccForm, name_ar: e.target.value })}
+              placeholder={tr('الاسم بالعربية', 'Arabic Name')}
+              className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
+            />
+            <input
+              required
+              disabled={busy}
+              value={editAccForm.name_en}
+              onChange={(e) => setEditAccForm({ ...editAccForm, name_en: e.target.value })}
+              placeholder={tr('الاسم بالإنجليزية', 'English Name')}
+              className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
+            />
+            <select
+              disabled={busy}
+              value={editAccForm.lifecycle}
+              onChange={(e) => setEditAccForm({ ...editAccForm, lifecycle: e.target.value })}
+              className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
+            >
+              <option value="ACTIVE">ACTIVE</option>
+              <option value="ARCHIVED">ARCHIVED</option>
+            </select>
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <button type="button" disabled={busy} onClick={() => setEditAccount(null)} className="min-h-[40px] rounded-lg border border-slate-300 px-4 disabled:opacity-50 dark:border-slate-700">
+                {tr('إلغاء', 'Cancel')}
+              </button>
+              <button type="submit" disabled={busy} className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950 disabled:opacity-50">
+                {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{tr('حفظ التعديلات', 'Save Changes')}</span>
               </button>
             </div>
-            <form onSubmit={handleSaveEditAccount} className="space-y-3 text-xs">
-              <input
-                required
-                value={editAccForm.name_ar}
-                onChange={(e) => setEditAccForm({ ...editAccForm, name_ar: e.target.value })}
-                placeholder={tr('الاسم بالعربية', 'Arabic Name')}
-                className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
-              />
-              <input
-                required
-                value={editAccForm.name_en}
-                onChange={(e) => setEditAccForm({ ...editAccForm, name_en: e.target.value })}
-                placeholder={tr('الاسم بالإنجليزية', 'English Name')}
-                className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
-              />
-              <select
-                value={editAccForm.lifecycle}
-                onChange={(e) => setEditAccForm({ ...editAccForm, lifecycle: e.target.value })}
-                className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
-              >
-                <option value="ACTIVE">ACTIVE</option>
-                <option value="ARCHIVED">ARCHIVED</option>
-              </select>
-              <button type="submit" className="min-h-[40px] w-full rounded-lg bg-[var(--brand-primary,#D4AF37)] font-bold text-slate-950">
-                {tr('حفظ التعديلات', 'Save Changes')}
-              </button>
-            </form>
-          </SpotlightCard>
-        </div>
-      )}
+          </form>
+        )}
+      </ModalOverlay>
 
-      {/* Account Ledger Drill-Down Modal */}
-      {ledgerDrawer && (
-        <div dir={isRtl ? 'rtl' : 'ltr'} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-          <SpotlightCard className="max-h-[85vh] w-full max-w-4xl space-y-4 overflow-y-auto text-start">
-            <div className="flex items-center justify-between">
-              <SpotlightHeading as="h3" className="text-lg">
-                {ledgerDrawer.account.code} — {isRtl ? ledgerDrawer.account.name_ar : ledgerDrawer.account.name_en}
-              </SpotlightHeading>
-              <button type="button" onClick={() => setLedgerDrawer(null)} className="p-1 text-slate-400 hover:text-white">
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <div className="flex flex-wrap gap-4 text-xs">
+      {/* Account Ledger Drill-Down Drawer */}
+      <ModalOverlay
+        open={Boolean(ledgerDrawer)}
+        onClose={() => setLedgerDrawer(null)}
+        onBack={() => setLedgerDrawer(null)}
+        variant="drawer"
+        locale={locale}
+        title={
+          ledgerDrawer
+            ? `${ledgerDrawer.account.code} — ${isRtl ? ledgerDrawer.account.name_ar : ledgerDrawer.account.name_en}`
+            : ''
+        }
+      >
+        {ledgerDrawer && (
+          <div className="space-y-4 text-xs">
+            <div className="flex flex-wrap gap-4">
               <span>{tr('الرصيد الافتتاحي:', 'Opening:')} <strong className="font-mono">{ledgerDrawer.opening_balance.toLocaleString()}</strong></span>
               <span>{tr('الرصيد الختامي:', 'Closing:')} <strong className="font-mono text-[var(--brand-primary,#D4AF37)]">{ledgerDrawer.closing_balance.toLocaleString()}</strong></span>
             </div>
-            <div className="space-y-2 text-xs">
+            <div className="space-y-2">
               {ledgerDrawer.transactions.length === 0 ? (
                 <p className="text-slate-500">{tr('لا توجد حركات مسجلة.', 'No posted transactions.')}</p>
               ) : (
                 ledgerDrawer.transactions.map((tx, i) => (
-                  <div key={`${tx.journal_entry_id}-${i}`} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-2.5 dark:border-slate-800">
-                    <div>
+                  <div key={`${tx.journal_entry_id}-${i}`} className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-2.5 dark:border-slate-800">
+                    <div className="min-w-0 flex-1 break-words">
                       <span className="me-2 font-mono font-bold text-amber-500">{tx.entry_number}</span>
                       <span>{tx.description}</span>
                       <div className="text-[11px] text-slate-500">{tx.entry_date.slice(0, 10)} · {tx.reference || '-'}</div>
                     </div>
-                    <div className="flex gap-4 font-mono">
+                    <div dir="ltr" className="flex flex-wrap gap-3 font-mono">
                       <span className="text-emerald-500">+{tx.debit.toLocaleString()} Dr</span>
                       <span className="text-rose-500">-{tx.credit.toLocaleString()} Cr</span>
                       <span className="font-bold">{tx.running_balance.toLocaleString()}</span>
@@ -1200,43 +1268,70 @@ export default function GeneralLedgerPage() {
                 ))
               )}
             </div>
-          </SpotlightCard>
-        </div>
-      )}
+          </div>
+        )}
+      </ModalOverlay>
 
       {/* Create Account Modal */}
-      {showCreateAccount && (
-        <div dir={isRtl ? 'rtl' : 'ltr'} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-          <SpotlightCard className="w-full max-w-md space-y-4 text-start">
-            <div className="flex items-center justify-between">
-              <SpotlightHeading as="h3" className="text-base">{tr('إضافة حساب جديد', 'Create GL Account')}</SpotlightHeading>
-              <button type="button" onClick={() => setShowCreateAccount(false)} className="p-1 text-slate-400 hover:text-white">
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <form onSubmit={handleCreateAccount} className="space-y-3 text-xs">
-              <input required placeholder={tr('رمز الحساب (مثل 5200)', 'Code (e.g. 5200)')} value={newAcc.code} onChange={(e) => setNewAcc({ ...newAcc, code: e.target.value })} className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono dark:border-slate-700 dark:bg-slate-950" />
-              <input required placeholder={tr('الاسم بالعربية', 'Arabic Name')} value={newAcc.name_ar} onChange={(e) => setNewAcc({ ...newAcc, name_ar: e.target.value })} className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
-              <input required placeholder={tr('الاسم بالإنجليزية', 'English Name')} value={newAcc.name_en} onChange={(e) => setNewAcc({ ...newAcc, name_en: e.target.value })} className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
-              <select value={newAcc.account_type} onChange={(e) => setNewAcc({ ...newAcc, account_type: e.target.value })} className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950">
-                <option value="ASSET">ASSET</option>
-                <option value="LIABILITY">LIABILITY</option>
-                <option value="EQUITY">EQUITY</option>
-                <option value="REVENUE">REVENUE</option>
-                <option value="EXPENSE">EXPENSE</option>
-              </select>
-              <label className="flex items-center gap-2 font-semibold">
-                <input type="checkbox" checked={newAcc.is_control_account} onChange={(e) => setNewAcc({ ...newAcc, is_control_account: e.target.checked })} />
-                <span>{tr('حساب رقابي (يمنع الترحيل اليدوي المباشر)', 'Control Account (system postings only)')}</span>
-              </label>
-              <button type="submit" className="min-h-[40px] w-full rounded-lg bg-[var(--brand-primary,#D4AF37)] font-bold text-slate-950">
-                {tr('حفظ الحساب', 'Create Account')}
-              </button>
-            </form>
-          </SpotlightCard>
-        </div>
-      )}
+      <ModalOverlay
+        open={showCreateAccount}
+        onClose={() => setShowCreateAccount(false)}
+        onBack={() => setShowCreateAccount(false)}
+        busy={busy}
+        locale={locale}
+        maxWidthClass="max-w-md"
+        title={tr('إضافة حساب جديد', 'Create GL Account')}
+      >
+        <form onSubmit={handleCreateAccount} className="space-y-3 text-xs">
+          <input required disabled={busy} placeholder={tr('رمز الحساب (مثل 5200)', 'Code (e.g. 5200)')} value={newAcc.code} onChange={(e) => setNewAcc({ ...newAcc, code: e.target.value })} className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono dark:border-slate-700 dark:bg-slate-950" />
+          <input required disabled={busy} placeholder={tr('الاسم بالعربية', 'Arabic Name')} value={newAcc.name_ar} onChange={(e) => setNewAcc({ ...newAcc, name_ar: e.target.value })} className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
+          <input required disabled={busy} placeholder={tr('الاسم بالإنجليزية', 'English Name')} value={newAcc.name_en} onChange={(e) => setNewAcc({ ...newAcc, name_en: e.target.value })} className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
+          <select disabled={busy} value={newAcc.account_type} onChange={(e) => setNewAcc({ ...newAcc, account_type: e.target.value })} className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950">
+            <option value="ASSET">ASSET</option>
+            <option value="LIABILITY">LIABILITY</option>
+            <option value="EQUITY">EQUITY</option>
+            <option value="REVENUE">REVENUE</option>
+            <option value="EXPENSE">EXPENSE</option>
+          </select>
+          <label className="flex items-center gap-2 font-semibold">
+            <input type="checkbox" disabled={busy} checked={newAcc.is_control_account} onChange={(e) => setNewAcc({ ...newAcc, is_control_account: e.target.checked })} />
+            <span>{tr('حساب رقابي (يمنع الترحيل اليدوي المباشر)', 'Control Account (system postings only)')}</span>
+          </label>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <button type="button" disabled={busy} onClick={() => setShowCreateAccount(false)} className="min-h-[40px] rounded-lg border border-slate-300 px-4 disabled:opacity-50 dark:border-slate-700">
+              {tr('إلغاء', 'Cancel')}
+            </button>
+            <button type="submit" disabled={busy} className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950 disabled:opacity-50">
+              {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>{tr('حفظ الحساب', 'Create Account')}</span>
+            </button>
+          </div>
+        </form>
+      </ModalOverlay>
 
+      <ConfirmActionModal
+        open={Boolean(confirmAction)}
+        locale={locale}
+        tone={confirmAction?.kind === 'CLOSE_PERIOD' ? 'danger' : 'warning'}
+        loading={busy}
+        title={
+          confirmAction?.kind === 'REVERSE'
+            ? tr(`تأكيد عكس القيد (${confirmAction.entryNumber})`, `Confirm Journal Reversal (${confirmAction.entryNumber})`)
+            : tr(`تأكيد إغلاق الفترة (${confirmAction?.kind === 'CLOSE_PERIOD' ? confirmAction.periodName : ''})`, `Close Accounting Period (${confirmAction?.kind === 'CLOSE_PERIOD' ? confirmAction.periodName : ''})`)
+        }
+        description={
+          confirmAction?.kind === 'REVERSE'
+            ? tr('سيتم إنشاء قيد عكسي متوازن وإغلاق القيد الأصلي بحالة REVERSED في الأستاذ العام.', 'A balanced reversal journal entry will be posted and the original entry marked REVERSED.')
+            : tr('سيمنع إغلاق الفترة المالية أي ترحيل قيود جديدة ضمن نطاق هذه الفترة.', 'Closing this period prevents any future journal postings in this date range.')
+        }
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={async () => {
+          if (!confirmAction) return;
+          if (confirmAction.kind === 'REVERSE') await reverseEntry(confirmAction.entryId, confirmAction.entryNumber);
+          else await togglePeriodStatus(confirmAction.periodId, 'CLOSED');
+          setConfirmAction(null);
+        }}
+      />
       <MobileBottomNav persona="ERP_STAFF" locale={locale} />
     </div>
   );

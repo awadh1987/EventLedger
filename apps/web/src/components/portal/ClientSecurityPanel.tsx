@@ -1,8 +1,10 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Loader2, Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { SelectOrOther } from '@/components/ui/SelectOrOther';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import type { PortalEvent } from '@/lib/types';
@@ -57,7 +59,9 @@ export function ClientSecurityPanel({ locale, event, onChanged }: Props) {
   const [inspClientRemarks, setInspClientRemarks] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, runLocked } = useActionLock();
+
+  useAutoDismiss(notice, () => setNotice(null), 4000);
 
   const loadSec = useCallback(async () => {
     try {
@@ -74,101 +78,96 @@ export function ClientSecurityPanel({ locale, event, onChanged }: Props) {
     loadSec();
   }, [loadSec]);
 
-  const saveSecurityRemarks = async (resubmit: boolean) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/v1/security/events/${event.id}/client-remarks`, {
-        method: 'PATCH',
-        body: { client_remarks: clientSecRemarks.trim() || null, resubmit },
-      });
-      setNotice(
-        resubmit
-          ? tr('تم حفظ ملاحظاتك وإعادة إرسال الملف الأمني للمراجعة.', 'Remarks saved & security profile resubmitted.')
-          : tr('تم حفظ ملاحظاتك الأمنية.', 'Security remarks saved.')
-      );
-      await loadSec();
-      await onChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save remarks');
-    } finally {
-      setBusy(false);
-    }
-  };
+  const saveSecurityRemarks = (resubmit: boolean) =>
+    runLocked(`sec-remarks:${event.id}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/security/events/${event.id}/client-remarks`, {
+          method: 'PATCH',
+          body: { client_remarks: clientSecRemarks.trim() || null, resubmit },
+        });
+        setNotice(
+          resubmit
+            ? tr('تم حفظ ملاحظاتك وإعادة إرسال الملف الأمني للمراجعة.', 'Remarks saved & security profile resubmitted.')
+            : tr('تم حفظ ملاحظاتك الأمنية.', 'Security remarks saved.')
+        );
+        await loadSec();
+        await onChanged();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to save remarks');
+      }
+    });
 
-  const submitPassRequest = async (e: React.FormEvent) => {
+  const submitPassRequest = (e: React.FormEvent) => {
     e.preventDefault();
     if (!reqName.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      if (editPassId) {
-        await apiFetch(`/api/v1/security/passes/${editPassId}`, {
-          method: 'PATCH',
-          body: {
-            clearance_category: reqCat.trim().toUpperCase(),
-            holder_name: reqName.trim(),
-            holder_phone: reqPhone.trim() || null,
-            organization: reqOrg.trim() || null,
-            vehicle_plate: reqPlate.trim() || null,
-            remarks: reqRemarks.trim() || null,
-            resubmit: true,
-          },
-        });
-        setEditPassId(null);
-        setNotice(tr('تم تعديل وإعادة إرسال طلب التصريح.', 'Clearance request amended & resubmitted.'));
-      } else {
-        await apiFetch(`/api/v1/security/events/${event.id}/passes`, {
-          method: 'POST',
-          body: {
-            clearance_category: reqCat.trim().toUpperCase(),
-            holder_name: reqName.trim(),
-            holder_phone: reqPhone.trim() || null,
-            organization: reqOrg.trim() || null,
-            vehicle_plate: reqPlate.trim() || null,
-            remarks: reqRemarks.trim() || null,
-            require_approval: reqCat !== 'GUEST' && reqCat !== 'VIP',
-          },
-        });
-        setNotice(tr('تم إرسال طلب التصريح الأمني.', 'Clearance pass submitted.'));
+    return runLocked(`sec-pass:${event.id}`, async () => {
+      setError(null);
+      try {
+        if (editPassId) {
+          await apiFetch(`/api/v1/security/passes/${editPassId}`, {
+            method: 'PATCH',
+            body: {
+              clearance_category: reqCat.trim().toUpperCase(),
+              holder_name: reqName.trim(),
+              holder_phone: reqPhone.trim() || null,
+              organization: reqOrg.trim() || null,
+              vehicle_plate: reqPlate.trim() || null,
+              remarks: reqRemarks.trim() || null,
+              resubmit: true,
+            },
+          });
+          setEditPassId(null);
+          setNotice(tr('تم تعديل وإعادة إرسال طلب التصريح.', 'Clearance request amended & resubmitted.'));
+        } else {
+          await apiFetch(`/api/v1/security/events/${event.id}/passes`, {
+            method: 'POST',
+            body: {
+              clearance_category: reqCat.trim().toUpperCase(),
+              holder_name: reqName.trim(),
+              holder_phone: reqPhone.trim() || null,
+              organization: reqOrg.trim() || null,
+              vehicle_plate: reqPlate.trim() || null,
+              remarks: reqRemarks.trim() || null,
+              require_approval: reqCat !== 'GUEST' && reqCat !== 'VIP',
+            },
+          });
+          setNotice(tr('تم إرسال طلب التصريح الأمني.', 'Clearance pass submitted.'));
+        }
+        setReqName('');
+        setReqPhone('');
+        setReqOrg('');
+        setReqPlate('');
+        setReqRemarks('');
+        await loadSec();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to submit clearance pass');
       }
-      setReqName('');
-      setReqPhone('');
-      setReqOrg('');
-      setReqPlate('');
-      setReqRemarks('');
-      await loadSec();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to submit clearance pass');
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
-  const respondInspection = async (decision: 'ACCEPT' | 'RETURN_FOR_AMENDMENT') => {
-    setBusy(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/v1/portal/events/${event.id}/inspection/respond`, {
-        method: 'POST',
-        body: {
-          decision,
-          client_remarks: inspClientRemarks.trim() || null,
-          amendment_remarks: decision === 'RETURN_FOR_AMENDMENT' ? inspClientRemarks.trim() || null : null,
-        },
-      });
-      setNotice(
-        decision === 'ACCEPT'
-          ? tr('تم قبول نتيجة فحص التأمين المسترد.', 'Deposit inspection settlement accepted.')
-          : tr('تمت إعادة الفحص لإدارة القاعة للتعديل مع الملاحظات.', 'Deposit inspection returned for amendment.')
-      );
-      await onChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to respond to inspection');
-    } finally {
-      setBusy(false);
-    }
-  };
+  const respondInspection = (decision: 'ACCEPT' | 'RETURN_FOR_AMENDMENT') =>
+    runLocked(`sec-insp:${event.id}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/portal/events/${event.id}/inspection/respond`, {
+          method: 'POST',
+          body: {
+            decision,
+            client_remarks: inspClientRemarks.trim() || null,
+            amendment_remarks: decision === 'RETURN_FOR_AMENDMENT' ? inspClientRemarks.trim() || null : null,
+          },
+        });
+        setNotice(
+          decision === 'ACCEPT'
+            ? tr('تم قبول نتيجة فحص التأمين المسترد.', 'Deposit inspection settlement accepted.')
+            : tr('تمت إعادة الفحص لإدارة القاعة للتعديل مع الملاحظات.', 'Deposit inspection returned for amendment.')
+        );
+        await onChanged();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to respond to inspection');
+      }
+    });
 
   return (
     <div className="space-y-4">
@@ -304,8 +303,8 @@ export function ClientSecurityPanel({ locale, event, onChanged }: Props) {
           <input dir="ltr" value={reqPhone} onChange={(e) => setReqPhone(e.target.value)} placeholder={tr('الجوال', 'Phone')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 dark:border-slate-700 dark:bg-slate-950" />
           <input value={reqOrg} onChange={(e) => setReqOrg(e.target.value)} placeholder={tr('الشركة / الجهة', 'Company / Org')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 dark:border-slate-700 dark:bg-slate-950" />
           <input value={reqRemarks} onChange={(e) => setReqRemarks(e.target.value)} placeholder={tr('ملاحظات الدخول...', 'Entry remarks...')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 dark:border-slate-700 dark:bg-slate-950" />
-          <button type="submit" disabled={busy} className="inline-flex min-h-[38px] items-center justify-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 font-bold text-slate-950">
-            <Plus className="h-3.5 w-3.5" />
+          <button type="submit" disabled={busy} className="inline-flex min-h-[38px] items-center justify-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 font-bold text-slate-950 disabled:opacity-50">
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
             <span>{editPassId ? tr('إعادة الإرسال', 'Resubmit') : tr('طلب تصريح', 'Request Pass')}</span>
           </button>
         </form>

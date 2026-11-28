@@ -2,10 +2,13 @@
 
 import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
-import { Plus, RotateCcw, Trash2 } from 'lucide-react';
-import { apiFetch } from '@/lib/api';
+import { Loader2, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { apiFetch, createIdempotencyKey } from '@/lib/api';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
+import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { LookupSelect } from '@/components/ui/LookupSelect';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 
@@ -44,12 +47,19 @@ function EventPnlInner() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  useAutoDismiss(notice, () => setNotice(null), 4000);
+
   const [expCategory, setExpCategory] = useState('STAFFING');
   const [expDesc, setExpDesc] = useState('');
   const [expAmount, setExpAmount] = useState('');
   const [expMethod, setExpMethod] = useState('CASH');
   const [refundMethod, setRefundMethod] = useState('KURAIMI_BANK');
-  const [busy, setBusy] = useState(false);
+  const { busy, isBusy, runLocked } = useActionLock();
+  const [confirmOp, setConfirmOp] = useState<
+    | { kind: 'REFUND' }
+    | { kind: 'DELETE_EXPENSE'; expenseId: string; description: string }
+    | null
+  >(null);
 
   const load = useCallback(() => {
     if (!eventId) return;
@@ -65,73 +75,75 @@ function EventPnlInner() {
     load();
   }, [load]);
 
-  const addExpense = async (e: React.FormEvent) => {
+  const addExpense = (e: React.FormEvent) => {
     e.preventDefault();
     if (!eventId || !expDesc.trim() || Number(expAmount) <= 0) return;
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await apiFetch<{ journal_entry_number: string }>(
-        `/api/v1/erp/finance/events/${eventId}/expenses`,
-        {
-          method: 'POST',
-          body: {
-            category: expCategory,
-            description: expDesc.trim(),
-            amount: Number(expAmount),
-            payment_method: expMethod,
-          },
-        }
-      );
-      setExpDesc('');
-      setExpAmount('');
-      setNotice(tr(`تم تسجيل المصروف وترحيل القيد ${res.journal_entry_number}`, `Expense recorded & posted (${res.journal_entry_number})`));
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add expense');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`add-exp:${eventId}`, async () => {
+      setError(null);
+      setNotice(null);
+      try {
+        const res = await apiFetch<{ journal_entry_number: string }>(
+          `/api/v1/erp/finance/events/${eventId}/expenses`,
+          {
+            method: 'POST',
+            idempotencyKey: createIdempotencyKey('exp'),
+            body: {
+              category: expCategory,
+              description: expDesc.trim(),
+              amount: Number(expAmount),
+              payment_method: expMethod,
+            },
+          }
+        );
+        setExpDesc('');
+        setExpAmount('');
+        setNotice(tr(`تم تسجيل المصروف وترحيل القيد ${res.journal_entry_number}`, `Expense recorded & posted (${res.journal_entry_number})`));
+        load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to add expense');
+      }
+    });
   };
 
-  const deleteExpense = async (expenseId: string) => {
+  const deleteExpense = (expenseId: string) => {
     if (!eventId) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/v1/erp/finance/events/${eventId}/expenses/${expenseId}`, { method: 'DELETE' });
-      setNotice(tr('تم حذف المصروف وعكس قيده في الأستاذ العام', 'Expense deleted & GL entry reversed'));
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete expense');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`del-exp:${expenseId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/erp/finance/events/${eventId}/expenses/${expenseId}`, { method: 'DELETE' });
+        setNotice(tr('تم حذف المصروف وعكس قيده في الأستاذ العام', 'Expense deleted & GL entry reversed'));
+        load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to delete expense');
+      }
+    });
   };
 
-  const refundDeposit = async () => {
+  const refundDeposit = () => {
     if (!eventId) return;
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await apiFetch<{ refund_amount: number; journal_entry_number: string | null }>(
-        `/api/v1/erp/finance/events/${eventId}/refund-deposit`,
-        { method: 'POST', body: { payment_method: refundMethod } }
-      );
-      setNotice(
-        tr(
-          `تم رد مبلغ التأمين (${res.refund_amount.toLocaleString()}) ${res.journal_entry_number ? `— قيد ${res.journal_entry_number}` : ''}`,
-          `Deposit refunded (${res.refund_amount.toLocaleString()}) ${res.journal_entry_number ? `— JE ${res.journal_entry_number}` : ''}`
-        )
-      );
-      load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to refund deposit');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`refund:${eventId}`, async () => {
+      setError(null);
+      setNotice(null);
+      try {
+        const res = await apiFetch<{ refund_amount: number; journal_entry_number: string | null }>(
+          `/api/v1/erp/finance/events/${eventId}/refund-deposit`,
+          {
+            method: 'POST',
+            idempotencyKey: createIdempotencyKey('refund'),
+            body: { payment_method: refundMethod },
+          }
+        );
+        setNotice(
+          tr(
+            `تم رد مبلغ التأمين (${res.refund_amount.toLocaleString()}) ${res.journal_entry_number ? `— قيد ${res.journal_entry_number}` : ''}`,
+            `Deposit refunded (${res.refund_amount.toLocaleString()}) ${res.journal_entry_number ? `— JE ${res.journal_entry_number}` : ''}`
+          )
+        );
+        load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to refund deposit');
+      }
+    });
   };
 
   return (
@@ -198,10 +210,10 @@ function EventPnlInner() {
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={refundDeposit}
-                      className="inline-flex items-center gap-1 rounded bg-amber-500 px-2.5 py-1.5 text-[11px] font-bold text-slate-950"
+                      onClick={() => setConfirmOp({ kind: 'REFUND' })}
+                      className="inline-flex items-center gap-1 rounded bg-amber-500 px-2.5 py-1.5 text-[11px] font-bold text-slate-950 disabled:opacity-50"
                     >
-                      <RotateCcw className="h-3 w-3" />
+                      {isBusy(`refund:${eventId}`) ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />}
                       <span>{tr('رد التأمين', 'Refund')}</span>
                     </button>
                   </div>
@@ -297,8 +309,8 @@ function EventPnlInner() {
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => deleteExpense(exp.id!)}
-                            className="rounded border border-rose-500/40 p-1.5 text-rose-500 hover:bg-rose-500/10"
+                            onClick={() => setConfirmOp({ kind: 'DELETE_EXPENSE', expenseId: exp.id!, description: exp.description })}
+                            className="rounded border border-rose-500/40 p-1.5 text-rose-500 hover:bg-rose-500/10 disabled:opacity-50"
                             title={tr('حذف وعكس القيد', 'Delete & Reverse')}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -313,6 +325,32 @@ function EventPnlInner() {
           </>
         )}
       </main>
+      <ConfirmActionModal
+        open={Boolean(confirmOp)}
+        locale={locale}
+        tone={confirmOp?.kind === 'DELETE_EXPENSE' ? 'danger' : 'warning'}
+        loading={busy}
+        title={
+          confirmOp?.kind === 'DELETE_EXPENSE'
+            ? tr('تأكيد حذف المصروف وعكس القيد', 'Confirm Expense Deletion & GL Reversal')
+            : tr('تأكيد رد أمانة التأمين المسترد (2100)', 'Confirm Refundable Deposit Settlement')
+        }
+        description={
+          confirmOp?.kind === 'DELETE_EXPENSE'
+            ? tr(
+                `سيتم حذف "${confirmOp.description}" وترحيل قيد عكسي له في دفتر الأستاذ العام.`,
+                `Expense "${confirmOp.description}" will be removed and its GL entry reversed.`
+              )
+            : tr('سيتم صرف المتبقي من أمانة التأمين وترحيل قيد التسوية في الأستاذ العام.', 'Remaining security deposit will be refunded and posted to the General Ledger.')
+        }
+        onCancel={() => setConfirmOp(null)}
+        onConfirm={async () => {
+          if (!confirmOp) return;
+          if (confirmOp.kind === 'DELETE_EXPENSE') await deleteExpense(confirmOp.expenseId);
+          else await refundDeposit();
+          setConfirmOp(null);
+        }}
+      />
       <MobileBottomNav persona="ERP_STAFF" locale={locale} />
     </div>
   );

@@ -3,12 +3,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.idempotency import IdempotencyGuard, extract_idempotency_key
 from app.core.security import AuthContext, require_roles
 from app.models.accounting import (
     AccountingConfig,
@@ -102,16 +103,16 @@ class ReturnMilestoneBody(BaseModel):
 
 
 class AdjustInvoiceDiscountBody(BaseModel):
-    discount_percent: Decimal = Field(..., ge=0, le=100)
-    remarks: Optional[str] = Field(default=None, max_length=500)
+    discount_percent: Decimal = Field(..., ge=0, le=100, allow_inf_nan=False)
+    remarks: Optional[str] = Field(default=None, max_length=2000)
 
 
 class CreateEventExpenseBody(BaseModel):
     category: str = Field(..., min_length=2, max_length=80)
-    description: str = Field(..., min_length=2)
-    amount: Decimal = Field(..., gt=0)
+    description: str = Field(..., min_length=2, max_length=2000)
+    amount: Decimal = Field(..., gt=0, allow_inf_nan=False)
     account_id: Optional[uuid.UUID] = None
-    payment_method: str = "CASH"
+    payment_method: str = Field(default="CASH", max_length=60)
 
 
 @router.get("/finance/accounts")
@@ -423,11 +424,24 @@ async def list_journal_entries(
 @router.post("/finance/journal-entries")
 async def post_journal_entry(
     body: PostJournalRequest,
+    request: Request,
     auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_WRITE_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    idem_key = body.idempotency_key or extract_idempotency_key(request)
+    if idem_key:
+        existing = (
+            await db.execute(
+                select(JournalEntry).where(
+                    JournalEntry.tenant_id == auth.tenant_id,
+                    JournalEntry.idempotency_key == idem_key,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing:
+            return {"id": str(existing.id), "entry_number": existing.entry_number, "status": existing.status, "idempotent": True}
     entry = await DoubleEntryService.post_balanced_entry(
         db=db,
         tenant_id=auth.tenant_id,
@@ -437,7 +451,7 @@ async def post_journal_entry(
         event_id=body.event_id,
         entry_date=body.entry_date,
         is_system_posting=False,
-        idempotency_key=body.idempotency_key,
+        idempotency_key=idem_key,
         lines=[l.model_dump() for l in body.lines],
     )
     db.add(
@@ -457,13 +471,19 @@ async def post_journal_entry(
 @router.post("/finance/journal-entries/{entry_id}/reverse")
 async def reverse_journal_entry(
     entry_id: uuid.UUID,
+    request: Request,
     body: ReverseJournalBody = ReverseJournalBody(),
     auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_WRITE_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    return await DoubleEntryService.reverse_entry(db, auth.tenant_id, auth.user.id, entry_id, body.reason)
+    idem_key = extract_idempotency_key(request)
+    async with IdempotencyGuard(f"gl.reverse:{auth.tenant_id}:{entry_id}", idem_key) as guard:
+        if guard.replayed:
+            return guard.cached_response
+        res = await DoubleEntryService.reverse_entry(db, auth.tenant_id, auth.user.id, entry_id, body.reason)
+        return await guard.save(res)
 
 
 @router.get("/finance/trial-balance")
@@ -604,16 +624,26 @@ async def return_milestone_for_amendment(
         raise HTTPException(status_code=400, detail="Tenant context required")
     ms = (
         await db.execute(
-            select(PaymentMilestone).where(
+            select(PaymentMilestone)
+            .where(
                 PaymentMilestone.id == milestone_id,
                 PaymentMilestone.tenant_id == auth.tenant_id,
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if not ms:
         raise HTTPException(status_code=404, detail="Milestone not found")
     if ms.status == "PAID":
-        raise HTTPException(status_code=400, detail="Verified PAID milestones cannot be returned for amendment")
+        raise HTTPException(status_code=409, detail="Cannot return a milestone that is already verified as PAID.")
+    clean_remarks = body.remarks.strip()
+    if ms.status == "RETURNED_FOR_AMENDMENT" and (ms.reviewer_remarks or "").strip() == clean_remarks:
+        return {
+            "status": ms.status,
+            "idempotent": True,
+            "milestone_id": str(ms.id),
+            "reviewer_remarks": ms.reviewer_remarks,
+        }
 
     inv = (
         await db.execute(select(Invoice).where(Invoice.id == ms.invoice_id, Invoice.tenant_id == auth.tenant_id))
@@ -648,10 +678,15 @@ async def return_milestone_for_amendment(
             title=f"إيصال دفعة يحتاج تعديل · {ev.event_code if ev else ''}",
             content=f"يرجى إعادة رفع إيصال ({ms.title}): {ms.reviewer_remarks}",
             category="AMENDMENT_REQUEST",
+            template_key="PAYMENT_RETURNED",
             event_id=ev.id if ev else None,
             recipient_user_id=client.id,
             recipient_phone=client.phone,
+            recipient_email=client.email,
             send_whatsapp=True,
+            send_sms=True,
+            send_email=bool(client.email),
+            locale=client.preferred_lang or "ar",
         )
     await db.commit()
     return {
@@ -745,6 +780,18 @@ async def adjust_invoice_discount_percent(
         )
 
     total_delta = (new_total - old_total).quantize(Decimal("0.01"))
+    old_pct = Decimal(str(inv.discount_percent or 0)).quantize(Decimal("0.01"))
+    if abs(total_delta) < Decimal("0.01") and pct == old_pct:
+        return {
+            "status": "UPDATED",
+            "idempotent": True,
+            "invoice_id": str(inv.id),
+            "discount_percent": float(inv.discount_percent or 0),
+            "discount_amount": float(inv.discount_amount),
+            "tax_amount": float(inv.tax_amount),
+            "total_amount": float(inv.total_amount),
+            "journal_entry_number": None,
+        }
     tax_delta = (new_tax - old_tax).quantize(Decimal("0.01"))
     net_delta = (total_delta - tax_delta).quantize(Decimal("0.01"))
 
@@ -855,12 +902,28 @@ async def get_event_pnl(
 @router.post("/erp/finance/events/{event_id}/refund-deposit")
 async def refund_security_deposit(
     event_id: uuid.UUID,
+    request: Request,
     body: RefundDepositBody = RefundDepositBody(),
     auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.FINANCE})),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    idem_key = extract_idempotency_key(request)
+    async with IdempotencyGuard(f"finance.refund:{auth.tenant_id}:{event_id}", idem_key) as guard:
+        if guard.replayed:
+            return guard.cached_response
+        res = await _execute_refund_security_deposit(event_id, body, auth, db)
+        return await guard.save(res)
+
+
+async def _execute_refund_security_deposit(
+    event_id: uuid.UUID,
+    body: RefundDepositBody,
+    auth: AuthContext,
+    db: AsyncSession,
+) -> dict:
+    assert auth.tenant_id is not None
     inv = (
         await db.execute(
             select(Invoice)
@@ -963,12 +1026,20 @@ async def refund_security_deposit(
             db,
             auth.tenant_id,
             title=f"تم رد وتسوية التأمين · {voucher_no}",
-            content=f"تم إصدار سند تسوية ورد مبلغ التأمين {voucher_no} بمبلغ {refund_amt:,.2f} عبر {body.payment_method} للفعالية {ev.event_code if ev else ''}.",
+            content=(
+                f"تم إصدار سند تسوية ورد مبلغ التأمين {voucher_no} بمبلغ {refund_amt:,.2f} عبر {body.payment_method} "
+                f"للفعالية {ev.event_code if ev else ''}.\nرابط السند: /api/v1/exports/events/{event_id}/deposit-settlement.pdf"
+            ),
             category="DEPOSIT_SETTLEMENT",
+            template_key="DEPOSIT_REFUNDED",
             event_id=event_id,
             recipient_user_id=client.id,
             recipient_phone=client.phone,
+            recipient_email=client.email,
             send_whatsapp=True,
+            send_sms=True,
+            send_email=bool(client.email),
+            locale=client.preferred_lang or "ar",
         )
     await db.commit()
     return {
@@ -1021,6 +1092,7 @@ async def list_event_expenses(
 @router.post("/erp/finance/events/{event_id}/expenses")
 async def create_event_expense(
     event_id: uuid.UUID,
+    request: Request,
     body: CreateEventExpenseBody,
     auth: AuthContext = Depends(
         require_roles({UserType.INTERNAL_STAFF}, FINANCE_WRITE_ROLES | {StaffRole.OPS_MANAGER})
@@ -1029,6 +1101,21 @@ async def create_event_expense(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    idem_key = extract_idempotency_key(request)
+    async with IdempotencyGuard(f"finance.expense:{auth.tenant_id}:{event_id}", idem_key) as guard:
+        if guard.replayed:
+            return guard.cached_response
+        res = await _execute_create_event_expense(event_id, body, auth, db)
+        return await guard.save(res)
+
+
+async def _execute_create_event_expense(
+    event_id: uuid.UUID,
+    body: CreateEventExpenseBody,
+    auth: AuthContext,
+    db: AsyncSession,
+) -> dict:
+    assert auth.tenant_id is not None
     ev = (
         await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id))
     ).scalar_one_or_none()
@@ -1111,11 +1198,13 @@ async def delete_event_expense(
         raise HTTPException(status_code=400, detail="Tenant context required")
     expense = (
         await db.execute(
-            select(EventExpense).where(
+            select(EventExpense)
+            .where(
                 EventExpense.id == expense_id,
                 EventExpense.event_id == event_id,
                 EventExpense.tenant_id == auth.tenant_id,
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if not expense:

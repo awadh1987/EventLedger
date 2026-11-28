@@ -89,7 +89,7 @@ async def _seed_two_tenants():
             tenant_id=None,
             user_type=UserType.SUPER_ADMIN,
             full_name="Platform Super Admin",
-            phone=f"+9677700{u_sfx}",
+            phone=f"+9677700{int(u_sfx, 16) % 1000000:06d}",
             email=f"superadmin-{u_sfx}@events-ye.services",
             password_hash=hash_password("SuperPass123!"),
             is_active=True,

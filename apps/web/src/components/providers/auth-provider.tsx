@@ -8,8 +8,11 @@ import {
   getAccessToken,
   getActiveTenantSlug,
   isNativeBuild,
+  isProtectedAppPath,
+  notifyBackendLogoutBestEffort,
   setAccessToken,
   setTenantSlug,
+  tenantPath,
 } from '@/lib/api';
 import type { AuthUser } from '@/lib/types';
 
@@ -159,22 +162,99 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(
     (redirectLocale?: string) => {
       const currentPath = typeof window !== 'undefined' ? window.location.pathname : pathname;
-      const detectedLocale = redirectLocale || currentPath.match(/^\/(ar|en)(?=\/|$)/)?.[1] || 'ar';
-      const pathSlug = currentPath.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() || '';
-      const wasStaff = user?.user_type === 'INTERNAL_STAFF';
-      clearAuthStorage();
+      const detectedLocale = (redirectLocale || currentPath.match(/^\/(ar|en)(?=\/|$)/)?.[1] || 'ar') as
+        | 'ar'
+        | 'en';
+      const isAdminPath = /^\/(?:ar|en)\/admin(?:\/|$)/i.test(currentPath);
+      const pathSlug =
+        currentPath.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() ||
+        (!isAdminPath ? tenantSlug : '') ||
+        '';
+      const wasStaffOrSuper =
+        user?.user_type === 'INTERNAL_STAFF' || user?.user_type === 'SUPER_ADMIN';
+
+      notifyBackendLogoutBestEffort();
+      clearAuthStorage(!isAdminPath && pathSlug ? pathSlug : null);
       setUser(null);
-      if (pathSlug) {
-        setTenantSlug(pathSlug);
+      setLoading(false);
+
+      let target: string;
+      if (!isAdminPath && pathSlug) {
         setTenantSlugState(pathSlug);
-        router.push(`/${detectedLocale}/t/${pathSlug}/${wasStaff ? 'staff-login' : 'portal/login'}`);
-        return;
+        target = tenantPath(detectedLocale, pathSlug, '/venue');
+      } else if (isAdminPath || wasStaffOrSuper) {
+        setTenantSlugState('');
+        target = `/${detectedLocale}/staff-login`;
+      } else {
+        setTenantSlugState('');
+        target = `/${detectedLocale}/login`;
       }
-      setTenantSlugState('');
-      router.push(`/${detectedLocale}/login`);
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('el:logout', { detail: { target } }));
+        try {
+          window.history.replaceState(null, '', target);
+        } catch {
+          // ignore history replace restrictions
+        }
+      }
+      router.replace(target);
     },
-    [pathname, router, user?.user_type]
+    [pathname, router, tenantSlug, user?.user_type]
   );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const resolveLoginForPath = (p: string): string => {
+      const loc = p.match(/^\/(ar|en)(?=\/|$)/)?.[1] || 'ar';
+      const slugMatch = p.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() || '';
+      const rel = p.replace(/^\/(?:ar|en)(?:\/t\/[a-z0-9-]+)?/i, '') || '/';
+      if (rel.startsWith('/admin')) return `/${loc}/staff-login`;
+      if (rel.startsWith('/erp') || rel.startsWith('/gate')) return tenantPath(loc, slugMatch, '/staff-login');
+      return tenantPath(loc, slugMatch, '/portal/login');
+    };
+
+    const handleExpired = () => {
+      const p = window.location.pathname || pathname;
+      const slugMatch = p.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() || null;
+      clearAuthStorage(slugMatch);
+      setUser(null);
+      setLoading(false);
+      if (isProtectedAppPath(p)) {
+        const dest = resolveLoginForPath(p);
+        window.dispatchEvent(new CustomEvent('el:logout', { detail: { target: dest } }));
+        router.replace(dest);
+      }
+    };
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === 'el_access_token' && !e.newValue) {
+        setUser(null);
+        setLoading(false);
+        const p = window.location.pathname || pathname;
+        if (isProtectedAppPath(p)) {
+          router.replace(resolveLoginForPath(p));
+        }
+      }
+    };
+
+    const handlePageShow = (e: PageTransitionEvent) => {
+      const p = window.location.pathname || pathname;
+      if (e.persisted && !getAccessToken() && isProtectedAppPath(p)) {
+        window.location.replace(resolveLoginForPath(p));
+      }
+    };
+
+    window.addEventListener('el:session-expired', handleExpired);
+    window.addEventListener('storage', handleStorage);
+    window.addEventListener('pageshow', handlePageShow);
+    return () => {
+      window.removeEventListener('el:session-expired', handleExpired);
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('pageshow', handlePageShow);
+    };
+  }, [pathname, router]);
 
   return (
     <AuthContext.Provider

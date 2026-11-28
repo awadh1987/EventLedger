@@ -14,9 +14,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiFetch, getAccessToken, tenantPath } from '@/lib/api';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
 import { BackButton } from '@/components/ui/BackButton';
+import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { SelectOrOther } from '@/components/ui/SelectOrOther';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
@@ -105,7 +108,10 @@ export default function SystemLookupsPage() {
 
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, isBusy, runLocked } = useActionLock();
+
+  useAutoDismiss(notice, () => setNotice(null), 4000);
+  const [deleteTarget, setDeleteTarget] = useState<SystemLookupItem | null>(null);
 
   const load = useCallback(async () => {
     if (!getAccessToken()) return;
@@ -131,47 +137,46 @@ export default function SystemLookupsPage() {
     setLifecycle('ACTIVE');
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!category.trim() || !code.trim() || !labelAr.trim() || !labelEn.trim()) return;
-    setBusy(true);
-    setNotice(null);
-    setError(null);
-    try {
-      if (editingId) {
-        await apiFetch(`/api/v1/lookups/${editingId}`, {
-          method: 'PATCH',
-          body: {
-            category: category.trim().toUpperCase(),
-            code: code.trim().toUpperCase(),
-            label_ar: labelAr.trim(),
-            label_en: labelEn.trim(),
-            sort_order: Number(sortOrder) || 0,
-            lifecycle,
-          },
-        });
-        setNotice(tr('تم تحديث العنصر المرجعي بنجاح.', 'Lookup entry updated.'));
-      } else {
-        await apiFetch('/api/v1/lookups', {
-          method: 'POST',
-          body: {
-            category: category.trim().toUpperCase(),
-            code: code.trim().toUpperCase(),
-            label_ar: labelAr.trim(),
-            label_en: labelEn.trim(),
-            sort_order: Number(sortOrder) || items.length + 1,
-            lifecycle,
-          },
-        });
-        setNotice(tr('تمت إضافة العنصر إلى القائمة المرجعية.', 'Lookup entry created.'));
+    return runLocked('save-lookup', async () => {
+      setNotice(null);
+      setError(null);
+      try {
+        if (editingId) {
+          await apiFetch(`/api/v1/lookups/${editingId}`, {
+            method: 'PATCH',
+            body: {
+              category: category.trim().toUpperCase(),
+              code: code.trim().toUpperCase(),
+              label_ar: labelAr.trim(),
+              label_en: labelEn.trim(),
+              sort_order: Number(sortOrder) || 0,
+              lifecycle,
+            },
+          });
+          setNotice(tr('تم تحديث العنصر المرجعي بنجاح.', 'Lookup entry updated.'));
+        } else {
+          await apiFetch('/api/v1/lookups', {
+            method: 'POST',
+            body: {
+              category: category.trim().toUpperCase(),
+              code: code.trim().toUpperCase(),
+              label_ar: labelAr.trim(),
+              label_en: labelEn.trim(),
+              sort_order: Number(sortOrder) || items.length + 1,
+              lifecycle,
+            },
+          });
+          setNotice(tr('تمت إضافة العنصر إلى القائمة المرجعية.', 'Lookup entry created.'));
+        }
+        resetForm();
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل حفظ العنصر', 'Failed to save lookup'));
       }
-      resetForm();
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل حفظ العنصر', 'Failed to save lookup'));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
   const startEdit = (row: SystemLookupItem) => {
@@ -196,79 +201,78 @@ export default function SystemLookupsPage() {
     setNotice(tr('تم تجهيز نسخة للتعديل والحفظ كعنصر جديد.', 'Prepared a duplicate draft—adjust code & save.'));
   };
 
-  const updateLifecycle = async (id: string, nextLifecycle: RecordLifecycle) => {
-    setBusy(true);
-    try {
-      await apiFetch(`/api/v1/lookups/${id}`, { method: 'PATCH', body: { lifecycle: nextLifecycle } });
-      setNotice(tr('تم تحديث حالة السجل.', 'Lifecycle updated.'));
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('تعذر تحديث الحالة', 'Lifecycle update failed'));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const updateLifecycle = (id: string, nextLifecycle: RecordLifecycle) =>
+    runLocked(`life:${id}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/lookups/${id}`, { method: 'PATCH', body: { lifecycle: nextLifecycle } });
+        setNotice(tr('تم تحديث حالة السجل.', 'Lifecycle updated.'));
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('تعذر تحديث الحالة', 'Lifecycle update failed'));
+      }
+    });
 
-  const moveOrder = async (row: SystemLookupItem, delta: number) => {
-    try {
-      await apiFetch(`/api/v1/lookups/${row.id}`, {
-        method: 'PATCH',
-        body: { sort_order: Math.max(0, (row.sort_order || 0) + delta) },
-      });
-      await load();
-    } catch {
-      // ignore
-    }
-  };
+  const moveOrder = (row: SystemLookupItem, delta: number) =>
+    runLocked(`order:${row.id}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/lookups/${row.id}`, {
+          method: 'PATCH',
+          body: { sort_order: Math.max(0, (row.sort_order || 0) + delta) },
+        });
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('تعذر تغيير الترتيب', 'Reorder failed'));
+      }
+    });
 
-  const safeDelete = async (row: SystemLookupItem) => {
-    setBusy(true);
-    setNotice(null);
-    setError(null);
-    try {
-      const res = await apiFetch<{ status: string; usage_count: number }>(`/api/v1/lookups/${row.id}`, {
-        method: 'DELETE',
-      });
-      if (res.status === 'ARCHIVED_IN_USE') {
+  const safeDelete = (row: SystemLookupItem) =>
+    runLocked(`del:${row.id}`, async () => {
+      setNotice(null);
+      setError(null);
+      try {
+        const res = await apiFetch<{ status: string; usage_count: number }>(`/api/v1/lookups/${row.id}`, {
+          method: 'DELETE',
+        });
+        if (res.status === 'ARCHIVED_IN_USE') {
+          setNotice(
+            tr(
+              `العنصر مستخدم في (${res.usage_count}) سجل — تم تحويله إلى مؤرشف للحفاظ على سلامة البيانات.`,
+              `In use by ${res.usage_count} record(s) — archived safely instead of hard deletion.`
+            )
+          );
+        } else {
+          setNotice(tr('تم حذف العنصر غير المستخدم نهائياً.', 'Unused lookup entry permanently deleted.'));
+        }
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('تعذر حذف العنصر', 'Delete failed'));
+      } finally {
+        setDeleteTarget(null);
+      }
+    });
+
+  const seedDefaults = () =>
+    runLocked('seed-lookups', async () => {
+      setNotice(null);
+      setError(null);
+      try {
+        const res = await apiFetch<{ added?: { lookups?: number; catering?: number; inventory?: number } }>(
+          '/api/v1/venue/catalog/seed-defaults',
+          { method: 'POST' }
+        );
         setNotice(
           tr(
-            `العنصر مستخدم في (${res.usage_count}) سجل — تم تحويله إلى مؤرشف للحفاظ على سلامة البيانات.`,
-            `In use by ${res.usage_count} record(s) — archived safely instead of hard deletion.`
+            `تم استكمال القوائم الافتراضية (${res.added?.lookups ?? 0} عنصر مضاف).`,
+            `Starter defaults applied (+${res.added?.lookups ?? 0} lookups).`
           )
         );
-      } else {
-        setNotice(tr('تم حذف العنصر غير المستخدم نهائياً.', 'Unused lookup entry permanently deleted.'));
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل تهيئة القوائم الافتراضية', 'Failed to seed defaults'));
       }
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('تعذر حذف العنصر', 'Delete failed'));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const seedDefaults = async () => {
-    setBusy(true);
-    setNotice(null);
-    setError(null);
-    try {
-      const res = await apiFetch<{ added?: { lookups?: number; catering?: number; inventory?: number } }>(
-        '/api/v1/venue/catalog/seed-defaults',
-        { method: 'POST' }
-      );
-      setNotice(
-        tr(
-          `تم استكمال القوائم الافتراضية (${res.added?.lookups ?? 0} عنصر مضاف).`,
-          `Starter defaults applied (+${res.added?.lookups ?? 0} lookups).`
-        )
-      );
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل تهيئة القوائم الافتراضية', 'Failed to seed defaults'));
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   const categoryCounts = useMemo(() => {
     const counts = new Map<string, { active: number; total: number }>();
@@ -319,9 +323,9 @@ export default function SystemLookupsPage() {
   const selectedGuide = LOOKUP_CATEGORIES.find((c) => c.value === (filterCat !== 'ALL' ? filterCat : category));
 
   return (
-    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
       <AppHeader locale={locale} />
-      <main className="mx-auto max-w-6xl space-y-6 px-4 py-6 text-start">
+      <main className="mx-auto max-w-6xl min-w-0 space-y-6 px-4 py-6 text-start">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <BackButton locale={locale} fallbackHref={tenantPath(locale, tenantSlug, '/erp/dashboard')} />
@@ -343,7 +347,7 @@ export default function SystemLookupsPage() {
             disabled={busy}
             className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-bold text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className={`h-3.5 w-3.5 ${isBusy('seed-lookups') ? 'animate-spin' : ''}`} />
             <span>{tr('استكمال القيم الافتراضية', 'Seed Default Lookups')}</span>
           </button>
         </div>
@@ -626,9 +630,10 @@ export default function SystemLookupsPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => safeDelete(r)}
+                    disabled={busy}
+                    onClick={() => setDeleteTarget(r)}
                     title={tr('حذف آمن / أرشفة', 'Safe Delete / Archive')}
-                    className="rounded border border-rose-500/30 p-1 text-rose-500 hover:bg-rose-500/10"
+                    className="rounded border border-rose-500/30 p-1 text-rose-500 hover:bg-rose-500/10 disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -638,6 +643,22 @@ export default function SystemLookupsPage() {
           ]}
         />
       </main>
+      <ConfirmActionModal
+        open={Boolean(deleteTarget)}
+        locale={locale}
+        tone="danger"
+        loading={busy}
+        title={tr(
+          `حذف / أرشفة (${deleteTarget?.code || ''})`,
+          `Safe Delete / Archive (${deleteTarget?.code || ''})`
+        )}
+        description={tr(
+          'سيتم حذف العنصر إذا لم يكن مستخدماً، أو أرشفته بأمان تلقائياً إذا كان مرتبطاً بسجلات حالية.',
+          'Unused entries will be deleted; entries referenced by existing records will be archived safely.'
+        )}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => (deleteTarget ? safeDelete(deleteTarget) : undefined)}
+      />
       <MobileBottomNav persona="ERP_STAFF" locale={locale} />
     </div>
   );

@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   FileDown,
+  Loader2,
   Lock,
   Plus,
   QrCode,
@@ -17,7 +18,11 @@ import {
   Unlock,
   XCircle,
 } from 'lucide-react';
-import { apiFetch, downloadAuthorizedFile, tenantPath } from '@/lib/api';
+import { apiFetch, createIdempotencyKey, downloadAuthorizedFile, tenantPath } from '@/lib/api';
+import { buildSanitizedWhatsAppUrl, sanitizePhoneInput } from '@/lib/validation';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
+import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { LookupSelect } from '@/components/ui/LookupSelect';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SelectOrOther } from '@/components/ui/SelectOrOther';
@@ -141,7 +146,17 @@ export function SecurityAndCloseControlPlane({
   const [depData, setDepData] = useState<DepositLifecyclePayload | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, isBusy, runLocked } = useActionLock();
+
+  useAutoDismiss(notice, () => setNotice(null), 4000);
+  const [confirmOp, setConfirmOp] = useState<
+    | { kind: 'REVOKE_PASS'; passId: string; holderName: string }
+    | { kind: 'FINALIZE_INSPECTION' }
+    | { kind: 'REFUND_DEPOSIT' }
+    | { kind: 'CLOSE_OPERATION' }
+    | { kind: 'REOPEN_OPERATION' }
+    | null
+  >(null);
 
   // Readiness state
   const [checklist, setChecklist] = useState<Record<string, boolean>>({});
@@ -238,203 +253,208 @@ export function SecurityAndCloseControlPlane({
     loadEventControlData();
   }, [loadEventControlData]);
 
-  const saveReadiness = async (overrideStatus?: typeof secStatus) => {
+  const saveReadiness = (overrideStatus?: typeof secStatus) => {
     if (!activeId) return;
     const nextStatus = overrideStatus || secStatus;
-    setBusy(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/v1/security/events/${activeId}/readiness`, {
-        method: 'PUT',
-        body: {
-          readiness_checklist_json: checklist,
-          guard_headcount: Number(guardCount) || 0,
-          security_lead_name: leadName.trim() || null,
-          security_status: nextStatus,
-          tenant_remarks: tenantRemarks.trim() || null,
-          amendment_reason: amendReason.trim() || null,
-        },
-      });
-      setNotice(tr(`تم حفظ جاهزية الأمن (${nextStatus}).`, `Security readiness saved (${nextStatus}).`));
-      await loadEventControlData();
-      await onRefreshDashboard();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save security readiness');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`readiness:${activeId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/security/events/${activeId}/readiness`, {
+          method: 'PUT',
+          body: {
+            readiness_checklist_json: checklist,
+            guard_headcount: Number(guardCount) || 0,
+            security_lead_name: leadName.trim() || null,
+            security_status: nextStatus,
+            tenant_remarks: tenantRemarks.trim() || null,
+            amendment_reason: amendReason.trim() || null,
+          },
+        });
+        setNotice(tr(`تم حفظ جاهزية الأمن (${nextStatus}).`, `Security readiness saved (${nextStatus}).`));
+        await loadEventControlData();
+        await onRefreshDashboard();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to save security readiness');
+      }
+    });
   };
 
-  const issuePass = async (e: React.FormEvent) => {
+  const issuePass = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeId || !newPass.holder_name.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/v1/security/events/${activeId}/passes`, {
-        method: 'POST',
-        body: {
-          clearance_category: newPass.clearance_category.trim().toUpperCase(),
-          holder_name: newPass.holder_name.trim(),
-          holder_phone: newPass.holder_phone.trim() || null,
-          holder_id_number: newPass.holder_id_number.trim() || null,
-          organization: newPass.organization.trim() || null,
-          vehicle_plate: newPass.vehicle_plate.trim() || null,
-          remarks: newPass.remarks.trim() || null,
-          clearance_status: 'APPROVED',
-        },
-      });
-      setNewPass({
-        clearance_category: 'VENDOR',
-        holder_name: '',
-        holder_phone: '',
-        holder_id_number: '',
-        organization: '',
-        vehicle_plate: '',
-        remarks: '',
-      });
-      setNotice(tr('تم إصدار تصريح الدخول بنجاح.', 'Security clearance pass issued.'));
-      await loadEventControlData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to issue clearance pass');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`issue-pass:${activeId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/security/events/${activeId}/passes`, {
+          method: 'POST',
+          body: {
+            clearance_category: newPass.clearance_category.trim().toUpperCase(),
+            holder_name: newPass.holder_name.trim(),
+            holder_phone: newPass.holder_phone.trim() || null,
+            holder_id_number: newPass.holder_id_number.trim() || null,
+            organization: newPass.organization.trim() || null,
+            vehicle_plate: newPass.vehicle_plate.trim() || null,
+            remarks: newPass.remarks.trim() || null,
+            clearance_status: 'APPROVED',
+          },
+        });
+        setNewPass({
+          clearance_category: 'VENDOR',
+          holder_name: '',
+          holder_phone: '',
+          holder_id_number: '',
+          organization: '',
+          vehicle_plate: '',
+          remarks: '',
+        });
+        setNotice(tr('تم إصدار تصريح الدخول بنجاح.', 'Security clearance pass issued.'));
+        await loadEventControlData();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to issue clearance pass');
+      }
+    });
   };
 
-  const actOnPass = async (
+  const actOnPass = (
     passId: string,
     clearanceStatus?: 'APPROVED' | 'RETURNED_FOR_AMENDMENT' | 'REVOKED' | 'PENDING_APPROVAL',
     checkIn?: boolean
-  ) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/v1/security/passes/${passId}`, {
-        method: 'PATCH',
-        body: {
-          ...(clearanceStatus ? { clearance_status: clearanceStatus } : {}),
-          ...(passRemarksMap[passId] !== undefined ? { remarks: passRemarksMap[passId] } : {}),
-          ...(checkIn !== undefined ? { is_checked_in: checkIn } : {}),
-        },
-      });
-      setNotice(tr('تم تحديث حالة التصريح.', 'Clearance pass updated.'));
-      await loadEventControlData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update clearance pass');
-    } finally {
-      setBusy(false);
-    }
-  };
+  ) =>
+    runLocked(`pass:${passId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/security/passes/${passId}`, {
+          method: 'PATCH',
+          body: {
+            ...(clearanceStatus ? { clearance_status: clearanceStatus } : {}),
+            ...(passRemarksMap[passId] !== undefined ? { remarks: passRemarksMap[passId] } : {}),
+            ...(checkIn !== undefined ? { is_checked_in: checkIn } : {}),
+          },
+        });
+        setNotice(tr('تم تحديث حالة التصريح.', 'Clearance pass updated.'));
+        await loadEventControlData();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to update clearance pass');
+      }
+    });
 
   const totalDeduction = deductionItems.reduce((s, d) => s + (Number(d.amount) || 0), 0);
 
-  const submitInspectionWorkflow = async (
+  const submitInspectionWorkflow = (
     workflowAction: 'DRAFT' | 'SUBMIT_FOR_CLIENT_REVIEW' | 'RETURN_FOR_AMENDMENT' | 'FINALIZE'
   ) => {
     if (!activeId) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const effectiveStatus = totalDeduction > 0 ? 'DAMAGE_CLAIMED' : inspStatus;
-      const res = await apiFetch<{ status: string; approval_status: string; deposit_status: string | null }>(
-        `/api/v1/erp/ops/events/${activeId}/inspection`,
-        {
-          method: 'POST',
-          body: {
-            status: effectiveStatus,
-            deduction_amount: effectiveStatus === 'DAMAGE_CLAIMED' ? totalDeduction : 0,
-            deduction_items: deductionItems,
-            notes: inspNotes.trim() || null,
-            amendment_remarks: inspAmendRemarks.trim() || null,
-            checklist_json: inspChecklist,
-            workflow_action: workflowAction,
-          },
-        }
-      );
-      setNotice(
-        tr(
-          `تم تحديث الفحص (${res.approval_status}) — التأمين: ${res.deposit_status || '-'}`,
-          `Inspection saved (${res.approval_status}) — Deposit: ${res.deposit_status || '-'}`
-        )
-      );
-      await loadEventControlData();
-      await onRefreshDashboard();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save inspection workflow');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`inspection:${activeId}:${workflowAction}`, async () => {
+      setError(null);
+      try {
+        const effectiveStatus = totalDeduction > 0 ? 'DAMAGE_CLAIMED' : inspStatus;
+        const res = await apiFetch<{ status: string; approval_status: string; deposit_status: string | null }>(
+          `/api/v1/erp/ops/events/${activeId}/inspection`,
+          {
+            method: 'POST',
+            body: {
+              status: effectiveStatus,
+              deduction_amount: effectiveStatus === 'DAMAGE_CLAIMED' ? totalDeduction : 0,
+              deduction_items: deductionItems,
+              notes: inspNotes.trim() || null,
+              amendment_remarks: inspAmendRemarks.trim() || null,
+              checklist_json: inspChecklist,
+              workflow_action: workflowAction,
+            },
+          }
+        );
+        setNotice(
+          tr(
+            `تم تحديث الفحص (${res.approval_status}) — التأمين: ${res.deposit_status || '-'}`,
+            `Inspection saved (${res.approval_status}) — Deposit: ${res.deposit_status || '-'}`
+          )
+        );
+        await loadEventControlData();
+        await onRefreshDashboard();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to save inspection workflow');
+      }
+    });
   };
 
-  const refundDeposit = async () => {
+  const refundDeposit = () => {
     if (!activeId) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await apiFetch<{ refund_amount: number; journal_entry_number: string | null }>(
-        `/api/v1/erp/finance/events/${activeId}/refund-deposit`,
-        {
-          method: 'POST',
-          body: {
-            payment_method: refundMethod,
-            reference: refundRemarks.trim() || 'Post-event deposit settlement',
-            remarks: refundRemarks.trim() || null,
-          },
-        }
-      );
-      setNotice(
-        tr(
-          `تم رد مبلغ التأمين (${res.refund_amount.toLocaleString()}) وترحيل القيد ${res.journal_entry_number || ''}`,
-          `Deposit refunded (${res.refund_amount.toLocaleString()}) · GL ${res.journal_entry_number || ''}`
-        )
-      );
-      await loadEventControlData();
-      await onRefreshDashboard();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Refund failed');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`refund:${activeId}`, async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ refund_amount: number; journal_entry_number: string | null }>(
+          `/api/v1/erp/finance/events/${activeId}/refund-deposit`,
+          {
+            method: 'POST',
+            idempotencyKey: createIdempotencyKey('refund'),
+            body: {
+              payment_method: refundMethod,
+              reference: refundRemarks.trim() || 'Post-event deposit settlement',
+              remarks: refundRemarks.trim() || null,
+            },
+          }
+        );
+        setNotice(
+          tr(
+            `تم رد مبلغ التأمين (${res.refund_amount.toLocaleString()}) وترحيل القيد ${res.journal_entry_number || ''}`,
+            `Deposit refunded (${res.refund_amount.toLocaleString()}) · GL ${res.journal_entry_number || ''}`
+          )
+        );
+        await loadEventControlData();
+        await onRefreshDashboard();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Refund failed');
+      }
+    });
   };
 
-  const closeOperation = async () => {
+  const closeOperation = () => {
     if (!activeId || !closingRemarks.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/v1/erp/ops/events/${activeId}/close-operation`, {
-        method: 'POST',
-        body: { closing_remarks: closingRemarks.trim(), force_close: forceClose },
-      });
-      setNotice(tr('تم إغلاق الفعالية وإقفال التشغيل بنجاح (CLOSED).', 'Operation closed and locked (CLOSED).'));
-      await loadEventControlData();
-      await onRefreshDashboard();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to close operation');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`close:${activeId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/erp/ops/events/${activeId}/close-operation`, {
+          method: 'POST',
+          idempotencyKey: createIdempotencyKey('close-op'),
+          body: { closing_remarks: closingRemarks.trim(), force_close: forceClose },
+        });
+        setNotice(tr('تم إغلاق الفعالية وإقفال التشغيل بنجاح (CLOSED).', 'Operation closed and locked (CLOSED).'));
+        await loadEventControlData();
+        await onRefreshDashboard();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to close operation');
+      }
+    });
   };
 
-  const reopenOperation = async () => {
+  const reopenOperation = () => {
     if (!activeId || !reopenReason.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/v1/erp/ops/events/${activeId}/reopen-operation`, {
-        method: 'POST',
-        body: { reason: reopenReason.trim() },
-      });
-      setReopenReason('');
-      setNotice(tr('تمت إعادة فتح الفعالية بنجاح.', 'Operation reopened cleanly.'));
-      await loadEventControlData();
-      await onRefreshDashboard();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to reopen operation');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`reopen:${activeId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/erp/ops/events/${activeId}/reopen-operation`, {
+          method: 'POST',
+          idempotencyKey: createIdempotencyKey('reopen-op'),
+          body: { reason: reopenReason.trim() },
+        });
+        setReopenReason('');
+        setNotice(tr('تمت إعادة فتح الفعالية بنجاح.', 'Operation reopened cleanly.'));
+        await loadEventControlData();
+        await onRefreshDashboard();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to reopen operation');
+      }
+    });
+  };
+
+  const executeConfirmedOp = async () => {
+    if (!confirmOp) return;
+    if (confirmOp.kind === 'REVOKE_PASS') await actOnPass(confirmOp.passId, 'REVOKED');
+    else if (confirmOp.kind === 'FINALIZE_INSPECTION') await submitInspectionWorkflow('FINALIZE');
+    else if (confirmOp.kind === 'REFUND_DEPOSIT') await refundDeposit();
+    else if (confirmOp.kind === 'CLOSE_OPERATION') await closeOperation();
+    else if (confirmOp.kind === 'REOPEN_OPERATION') await reopenOperation();
+    setConfirmOp(null);
   };
 
   const filteredPasses = (secData?.passes || []).filter(
@@ -714,8 +734,8 @@ export function SecurityAndCloseControlPlane({
               otherPlaceholderEn="Custom type (e.g. Media)..."
               className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
             />
-            <input required value={newPass.holder_name} onChange={(e) => setNewPass({ ...newPass, holder_name: e.target.value })} placeholder={tr('الاسم الكامل لحامل التصريح', 'Holder Full Name')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
-            <input dir="ltr" value={newPass.holder_phone} onChange={(e) => setNewPass({ ...newPass, holder_phone: e.target.value })} placeholder={tr('الجوال', 'Phone')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
+            <input required minLength={2} maxLength={120} value={newPass.holder_name} onChange={(e) => setNewPass({ ...newPass, holder_name: e.target.value })} placeholder={tr('الاسم الكامل لحامل التصريح', 'Holder Full Name')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
+            <input dir="ltr" type="tel" inputMode="tel" maxLength={16} value={newPass.holder_phone} onChange={(e) => setNewPass({ ...newPass, holder_phone: sanitizePhoneInput(e.target.value) })} placeholder={tr('الجوال', 'Phone')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
             <input dir="ltr" value={newPass.holder_id_number} onChange={(e) => setNewPass({ ...newPass, holder_id_number: e.target.value })} placeholder={tr('رقم الهوية / البادج', 'ID / Badge Number')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
             <input value={newPass.organization} onChange={(e) => setNewPass({ ...newPass, organization: e.target.value })} placeholder={tr('الجهة / الشركة الموردة', 'Organization / Vendor')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
             <input dir="ltr" value={newPass.vehicle_plate} onChange={(e) => setNewPass({ ...newPass, vehicle_plate: e.target.value })} placeholder={tr('لوحة المركبة', 'Vehicle Plate')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
@@ -781,7 +801,7 @@ export function SecurityAndCloseControlPlane({
                     <button type="button" onClick={() => actOnPass(p.id, 'RETURNED_FOR_AMENDMENT')} className="rounded bg-amber-500 px-2 py-1 text-[10px] font-bold text-slate-950">
                       {tr('إرجاع للتعديل', 'Return')}
                     </button>
-                    <button type="button" onClick={() => actOnPass(p.id, 'REVOKED')} className="rounded bg-rose-600 px-2 py-1 text-[10px] font-bold text-white">
+                    <button type="button" disabled={busy} onClick={() => setConfirmOp({ kind: 'REVOKE_PASS', passId: p.id, holderName: p.holder_name })} className="rounded bg-rose-600 px-2 py-1 text-[10px] font-bold text-white disabled:opacity-50">
                       {tr('إلغاء', 'Revoke')}
                     </button>
                     {!p.is_checked_in && p.clearance_status === 'APPROVED' && (
@@ -789,6 +809,19 @@ export function SecurityAndCloseControlPlane({
                         {tr('تسجيل دخول', 'Check In')}
                       </button>
                     )}
+                    <a
+                      href={buildSanitizedWhatsAppUrl(
+                        p.holder_phone,
+                        isRtl
+                          ? `تصريح دخول (${secData.event.event_code})\nالاسم: ${p.holder_name}\nالفئة: ${p.clearance_category}\nرمز QR: ${p.qr_token}`
+                          : `Gate Pass (${secData.event.event_code})\nHolder: ${p.holder_name}\nType: ${p.clearance_category}\nQR Token: ${p.qr_token}`
+                      )}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300"
+                    >
+                      {tr('واتساب', 'WhatsApp')}
+                    </a>
                   </div>
                 ),
               },
@@ -942,7 +975,7 @@ export function SecurityAndCloseControlPlane({
                 <button type="button" disabled={busy} onClick={() => submitInspectionWorkflow('RETURN_FOR_AMENDMENT')} className="rounded-lg bg-amber-500 px-3 py-1.5 font-bold text-slate-950">
                   {tr('إرجاع للتعديل', 'Return for Amendment')}
                 </button>
-                <button type="button" disabled={busy} onClick={() => submitInspectionWorkflow('FINALIZE')} className="rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 py-1.5 font-bold text-slate-950">
+                <button type="button" disabled={busy} onClick={() => setConfirmOp({ kind: 'FINALIZE_INSPECTION' })} className="rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 py-1.5 font-bold text-slate-950 disabled:opacity-50">
                   {tr('اعتماد نهائي وترحيل', 'Finalize Inspection & Post GL')}
                 </button>
               </div>
@@ -970,8 +1003,8 @@ export function SecurityAndCloseControlPlane({
                   />
                 </div>
                 <input value={refundRemarks} onChange={(e) => setRefundRemarks(e.target.value)} placeholder={tr('مرجع وملاحظات الاسترداد...', 'Transfer ref / refund remarks...')} className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
-                <button type="button" disabled={busy} onClick={refundDeposit} className="inline-flex min-h-[38px] items-center gap-1 rounded-lg bg-emerald-600 px-4 font-bold text-white">
-                  <RotateCcw className="h-3.5 w-3.5" />
+                <button type="button" disabled={busy} onClick={() => setConfirmOp({ kind: 'REFUND_DEPOSIT' })} className="inline-flex min-h-[38px] items-center gap-1 rounded-lg bg-emerald-600 px-4 font-bold text-white disabled:opacity-50">
+                  {isBusy(`refund:${activeId}`) ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
                   <span>{tr('تنفيذ رد التأمين', 'Execute Deposit Refund')}</span>
                 </button>
               </div>
@@ -1029,18 +1062,19 @@ export function SecurityAndCloseControlPlane({
             </div>
 
             {depData.event.status === 'CLOSED' ? (
-              <div className="space-y-2 rounded-lg border border-slate-700 bg-slate-900 p-3 text-slate-100">
-                <div className="flex items-center gap-2 font-bold text-emerald-400">
+              <div className="space-y-2 rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-3 text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
+                <div className="flex items-center gap-2 font-bold text-emerald-700 dark:text-emerald-400">
                   <CheckCircle2 className="h-4 w-4" />
                   <span>{tr('الفعالية مغلقة ومقفلة محاسبياً وأمنياً', 'Operation CLOSED & Locked')}</span>
                 </div>
-                <div className="text-[11px] text-slate-300">
+                <div className="text-[11px] text-slate-600 dark:text-slate-300">
                   {tr('ملاحظات الإغلاق:', 'Closing Remarks:')} {depData.event.closing_remarks}
                 </div>
-                <div className="flex gap-2 pt-2">
-                  <input value={reopenReason} onChange={(e) => setReopenReason(e.target.value)} placeholder={tr('سبب إعادة الفتح (للمدير/المالك فقط)...', 'Controlled reopen reason (Admin/Owner)...')} className="min-h-[36px] flex-1 rounded border border-slate-700 bg-slate-950 px-3 text-xs text-white" />
-                  <button type="button" disabled={busy || reopenReason.trim().length < 2} onClick={reopenOperation} className="rounded bg-amber-500 px-3 font-bold text-slate-950 disabled:opacity-40">
-                    {tr('إعادة فتح التشغيل', 'Reopen Operation')}
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <input value={reopenReason} onChange={(e) => setReopenReason(e.target.value)} placeholder={tr('سبب إعادة الفتح (للمدير/المالك فقط)...', 'Controlled reopen reason (Admin/Owner)...')} className="min-h-[36px] flex-1 rounded border border-slate-300 bg-white px-3 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white" />
+                  <button type="button" disabled={busy || reopenReason.trim().length < 2} onClick={() => setConfirmOp({ kind: 'REOPEN_OPERATION' })} className="inline-flex items-center gap-1 rounded bg-amber-500 px-3 py-1.5 font-bold text-slate-950 disabled:opacity-40">
+                    {isBusy(`reopen:${activeId}`) && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>{tr('إعادة فتح التشغيل', 'Reopen Operation')}</span>
                   </button>
                 </div>
               </div>
@@ -1058,8 +1092,8 @@ export function SecurityAndCloseControlPlane({
                     <input type="checkbox" checked={forceClose} onChange={(e) => setForceClose(e.target.checked)} />
                     <span>{tr('إغلاق استثنائي (Admin/Owner فقط حتى مع وجود تأمين HELD)', 'Force close (Admin/Owner override if deposit HELD)')}</span>
                   </label>
-                  <button type="button" disabled={busy || closingRemarks.trim().length < 2} onClick={closeOperation} className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-slate-900 px-5 font-bold text-white disabled:opacity-40 dark:bg-emerald-600">
-                    <Lock className="h-3.5 w-3.5" />
+                  <button type="button" disabled={busy || closingRemarks.trim().length < 2} onClick={() => setConfirmOp({ kind: 'CLOSE_OPERATION' })} className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-slate-900 px-5 font-bold text-white disabled:opacity-40 dark:bg-emerald-600">
+                    {isBusy(`close:${activeId}`) ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Lock className="h-3.5 w-3.5" />}
                     <span>{tr('إغلاق التشغيل نهائياً (CLOSED)', 'Close Operation')}</span>
                   </button>
                 </div>
@@ -1068,6 +1102,42 @@ export function SecurityAndCloseControlPlane({
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(confirmOp)}
+        locale={locale}
+        tone={confirmOp?.kind === 'REVOKE_PASS' || confirmOp?.kind === 'CLOSE_OPERATION' ? 'danger' : 'warning'}
+        loading={busy}
+        title={
+          confirmOp?.kind === 'REVOKE_PASS'
+            ? tr(`إلغاء تصريح الدخول (${confirmOp.holderName})`, `Revoke Gate Pass (${confirmOp.holderName})`)
+            : confirmOp?.kind === 'FINALIZE_INSPECTION'
+              ? tr('تأكيد الاعتماد النهائي لفحص التأمين', 'Finalize Deposit Inspection & Post GL')
+              : confirmOp?.kind === 'REFUND_DEPOSIT'
+                ? tr('تأكيد رد مبلغ التأمين المسترد (2100)', 'Execute Refundable Security Deposit Settlement')
+                : confirmOp?.kind === 'REOPEN_OPERATION'
+                  ? tr('تأكيد إعادة فتح التشغيل المغلق', 'Confirm Controlled Reopen Operation')
+                  : tr('تأكيد إغلاق التشغيل النهائي (CLOSED)', 'Confirm Final Close Operation')
+        }
+        description={
+          confirmOp?.kind === 'REVOKE_PASS'
+            ? tr('سيتم رفض دخول حامل التصريح فوراً عند البوابة الأمنية.', 'The pass holder will immediately be blocked at the security gate.')
+            : confirmOp?.kind === 'FINALIZE_INSPECTION'
+              ? tr(
+                  `سيتم تثبيت خصم الأضرار (${totalDeduction.toLocaleString()}) والترحيل إلى الأستاذ العام.`,
+                  `This finalizes the deduction (${totalDeduction.toLocaleString()}) and posts to the General Ledger.`
+                )
+              : confirmOp?.kind === 'REFUND_DEPOSIT'
+                ? tr('سيتم صرف المتبقي من أمانة التأمين وترحيل قيد الصرف في الأستاذ العام وإشعار العميل.', 'Remaining escrow deposit will be refunded, posted to the General Ledger, and the client notified.')
+                : confirmOp?.kind === 'REOPEN_OPERATION'
+                  ? tr('ستُسجّل عملية إعادة الفتح في سجل التدقيق غير القابل للتعديل.', 'Reopening this locked operation will be recorded in the immutable audit log.')
+                  : forceClose
+                    ? tr('تحذير: الإغلاق الاستثنائي مفعّل مع وجود تأمين محتجز (HELD). سيتم قفل الفعالية وإشعار العميل.', 'Warning: Admin Force Close is enabled while deposit is still HELD. Event will be locked and client notified.')
+                    : tr('سيتم قفل الفعالية أمنياً ومحاسبياً وإغلاق ملف التشغيل.', 'This locks the event operationally and notifies the client.')
+        }
+        onCancel={() => setConfirmOp(null)}
+        onConfirm={executeConfirmedOp}
+      />
     </SpotlightCard>
   );
 }

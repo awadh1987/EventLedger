@@ -1,47 +1,66 @@
 import re
+import secrets
 import uuid
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import AuthContext, hash_password, require_roles
 from app.core.tenant_middleware import resolve_active_tenant_by_slug
+from app.core.validators import validate_account_or_iban, validate_slug_strict
 from app.models.accounting import Invoice
-from app.models.base import RecordLifecycle
-from app.models.events import Event, GatePass
+from app.models.base import RecordLifecycle, utcnow
+from app.models.events import AuditLog, Event, GatePass
 from app.models.events_extensions import EventContract
-from app.models.tenant import SubscriptionStatus, SubscriptionTier, Tenant, TenantBranding
+from app.models.tenant import (
+    PlatformInvoice,
+    PlatformPaymentMethod,
+    SubscriptionStatus,
+    SubscriptionTier,
+    Tenant,
+    TenantBranding,
+)
 from app.models.users import StaffProfile, StaffRole, User, UserType
 from app.models.venue import CateringMenuItem, Hall, InventoryItem
-from app.routers.tenant_settings import resolve_branding_tokens
+from app.routers.tenant_settings import CreateHallBody, SINGLE_HALL_LIMIT_MSG, resolve_branding_tokens
 from app.services.availability_service import AvailabilityService
+from app.services.comms_service import CommsService
+from app.services.payment_methods_service import PaymentMethodsService
 
 router = APIRouter(prefix="/api/v1", tags=["Tier 1: SaaS Super-Admin & Tenant Directory"])
 
 
 class UpdateTenantAdminBody(BaseModel):
-    name: Optional[str] = None
-    slug: Optional[str] = None
-    currency: Optional[str] = None
-    tax_rate: Optional[Decimal] = None
+    name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    slug: Optional[str] = Field(default=None, min_length=3, max_length=40)
+    currency: Optional[str] = Field(default=None, max_length=10)
+    tax_rate: Optional[Decimal] = Field(default=None, ge=0, le=100, allow_inf_nan=False)
     is_active: Optional[bool] = None
     subscription_tier: Optional[SubscriptionTier] = None
     subscription_status: Optional[SubscriptionStatus] = None
-    custom_domain: Optional[str] = None
+    custom_domain: Optional[str] = Field(default=None, max_length=255)
     custom_domain_verified: Optional[bool] = None
-    max_halls: Optional[int] = None
-    monthly_whatsapp_quota: Optional[int] = None
-    whatsapp_monthly_quota: Optional[int] = None
-    whatsapp_used_this_month: Optional[int] = None
+    max_halls: Optional[int] = Field(default=None, ge=1, le=50)
+    monthly_whatsapp_quota: Optional[int] = Field(default=None, ge=0)
+    whatsapp_monthly_quota: Optional[int] = Field(default=None, ge=0)
+    whatsapp_used_this_month: Optional[int] = Field(default=None, ge=0)
+
+    @field_validator("slug")
+    @classmethod
+    def _check_slug(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return validate_slug_strict(v)
 
 
 class ResetOwnerPasswordBody(BaseModel):
-    new_password: str = Field(..., min_length=8)
+    new_password: str = Field(..., min_length=8, max_length=128)
 
 
 @router.get("/public/tenants")
@@ -165,6 +184,91 @@ async def _build_public_storefront(db: AsyncSession, tenant: Tenant) -> dict:
     offers = settings_dict.get("storefront_offers") or []
     tokens = resolve_branding_tokens(settings_dict)
     profile_media = settings_dict.get("profile_media") or {}
+    methods = await PaymentMethodsService.ensure_tenant_payment_methods(db, tenant)
+    await db.commit()
+    payment_accounts = [
+        PaymentMethodsService.serialize_tenant_method(m, tenant.name)
+        for m in methods
+        if m.is_active and m.supports_booking_payment
+    ]
+
+    def _collect_hall_media(hm: dict) -> dict:
+        items_out: list[dict] = []
+        seen_urls: set[str] = set()
+
+        def _push(url_val: Optional[str], mtype: str, cap_ar: Optional[str] = None, cap_en: Optional[str] = None):
+            u = (url_val or "").strip()
+            if not u or u in seen_urls:
+                return
+            seen_urls.add(u)
+            items_out.append(
+                {
+                    "url": u,
+                    "media_type": mtype if mtype in ("image", "video", "youtube") else "image",
+                    "caption_ar": cap_ar,
+                    "caption_en": cap_en,
+                }
+            )
+
+        _push(hm.get("cover_image_url"), "image")
+        for g_url in (hm.get("gallery_urls") or []):
+            if isinstance(g_url, str):
+                _push(g_url, "image")
+        for it in (hm.get("items") or []):
+            if isinstance(it, dict):
+                _push(
+                    it.get("url"),
+                    str(it.get("media_type") or "image").lower(),
+                    it.get("caption_ar"),
+                    it.get("caption_en"),
+                )
+        v_url = (hm.get("video_url") or "").strip()
+        if v_url:
+            is_yt = any(dom in v_url.lower() for dom in ("youtube.com", "youtu.be", "vimeo.com"))
+            _push(v_url, "youtube" if is_yt else "video")
+
+        gallery_urls = [it["url"] for it in items_out if it["media_type"] == "image"]
+        first_vid = next((it["url"] for it in items_out if it["media_type"] in ("video", "youtube")), None)
+        return {
+            "cover_image_url": hm.get("cover_image_url"),
+            "gallery_urls": gallery_urls,
+            "video_url": hm.get("video_url") or first_vid,
+            "amenities": hm.get("amenities") or [],
+            "media_items": items_out,
+        }
+
+    hall_entries = [
+        {
+            "id": str(h.id),
+            "name": h.name,
+            "name_ar": h.name_ar,
+            "capacity_banquet": h.capacity_banquet,
+            "capacity_theater": h.capacity_theater,
+            "base_price": float(h.base_price),
+            "morning_price": float(h.morning_price) if getattr(h, "morning_price", None) is not None else None,
+            "evening_price": float(h.evening_price) if getattr(h, "evening_price", None) is not None else None,
+            "full_day_price": float(h.full_day_price) if getattr(h, "full_day_price", None) is not None else None,
+            "combined_hall_rate_percent": float(getattr(h, "combined_hall_rate_percent", 85) or 85),
+            "cleaning_buffer_minutes": h.cleaning_buffer_minutes,
+            "combinable_with_hall_id": (
+                lambda pids: str(pids[0]) if pids else None
+            )(AvailabilityService.resolve_combinable_partner_ids(halls, h.id)),
+            **_collect_hall_media(hall_media.get(str(h.id)) or {}),
+        }
+        for h in halls
+    ]
+
+    media_gallery: list[dict] = []
+    seen_gallery_urls: set[str] = set()
+    for he in hall_entries:
+        for item in he.get("media_items") or []:
+            if item["url"] not in seen_gallery_urls:
+                seen_gallery_urls.add(item["url"])
+                media_gallery.append(item)
+    hero_vid = (meta.get("heroVideoUrl") or "").strip()
+    if hero_vid and hero_vid not in seen_gallery_urls:
+        is_yt = any(dom in hero_vid.lower() for dom in ("youtube.com", "youtu.be", "vimeo.com"))
+        media_gallery.append({"url": hero_vid, "media_type": "youtube" if is_yt else "video", "caption_ar": None, "caption_en": None})
 
     return {
         "id": str(tenant.id),
@@ -177,13 +281,9 @@ async def _build_public_storefront(db: AsyncSession, tenant: Tenant) -> dict:
         "default_security_deposit": float(settings_dict.get("defaultSecurityDeposit", 0)),
         "subscription_tier": tenant.subscription_tier.value,
         "subscription_status": tenant.subscription_status.value,
-        "payment_accounts": tenant.payment_accounts
-        or [
-            {"code": "KURAIMI_BANK", "labelAr": "بنك الكريمي", "labelEn": "Kuraimi Bank", "account": "301234567"},
-            {"code": "JAIB_WALLET", "labelAr": "محفظة جيب", "labelEn": "Jaib Wallet", "account": "770000001"},
-            {"code": "JAWALI_WALLET", "labelAr": "محفظة جوالي", "labelEn": "Jawali Wallet", "account": "770000002"},
-            {"code": "ONECASH_WALLET", "labelAr": "ون كاش", "labelEn": "OneCash", "account": "770000003"},
-        ],
+        "payment_accounts": payment_accounts,
+        "payment_instructions_ar": settings_dict.get("payment_general_instructions_ar") or "",
+        "payment_instructions_en": settings_dict.get("payment_general_instructions_en") or "",
         "branding": {
             "primaryColor": branding.primary_color if branding else "#D4AF37",
             "accentColor": branding.accent_color if branding else "#0F172A",
@@ -210,53 +310,14 @@ async def _build_public_storefront(db: AsyncSession, tenant: Tenant) -> dict:
             "addressEn": meta.get("addressEn"),
             "socialLinks": meta.get("socialLinks") or {},
         },
-        "halls": [
-            {
-                "id": str(h.id),
-                "name": h.name,
-                "name_ar": h.name_ar,
-                "capacity_banquet": h.capacity_banquet,
-                "capacity_theater": h.capacity_theater,
-                "base_price": float(h.base_price),
-                "cleaning_buffer_minutes": h.cleaning_buffer_minutes,
-                "combinable_with_hall_id": (
-                    lambda pids: str(pids[0]) if pids else None
-                )(AvailabilityService.resolve_combinable_partner_ids(halls, h.id)),
-                **(
-                    lambda hm: {
-                        "gallery_urls": list(
-                            dict.fromkeys(
-                                ([hm["cover_image_url"]] if hm.get("cover_image_url") else [])
-                                + (hm.get("gallery_urls") or [])
-                                + [
-                                    it.get("url")
-                                    for it in (hm.get("items") or [])
-                                    if isinstance(it, dict) and it.get("media_type") == "image" and it.get("url")
-                                ]
-                            )
-                        ),
-                        "video_url": hm.get("video_url")
-                        or next(
-                            (
-                                it.get("url")
-                                for it in (hm.get("items") or [])
-                                if isinstance(it, dict)
-                                and it.get("media_type") in ("video", "youtube")
-                                and it.get("url")
-                            ),
-                            None,
-                        ),
-                        "amenities": hm.get("amenities") or [],
-                    }
-                )(hall_media.get(str(h.id)) or {}),
-            }
-            for h in halls
-        ],
+        "halls": hall_entries,
+        "media_gallery": media_gallery,
         "offers": offers,
         "addon_items": [
             {
                 "id": str(a.id),
                 "name": a.name,
+                "name_ar": getattr(a, "name_ar", None),
                 "category": a.category,
                 "total_stock": a.total_stock,
                 "unit_addon_price": float(a.unit_addon_price),
@@ -401,10 +462,24 @@ async def update_tenant_admin(
         tenant.monthly_whatsapp_quota = int(wa_quota)
         tenant.settings = {**(tenant.settings or {}), "whatsapp_monthly_quota": int(wa_quota)}
 
+    old_sub_status = tenant.subscription_status.value
+    old_tier = tenant.subscription_tier.value
+    old_active = tenant.is_active
     for field, val in updates.items():
         if hasattr(tenant, field):
             setattr(tenant, field, val)
 
+    if (
+        tenant.subscription_status.value != old_sub_status
+        or tenant.subscription_tier.value != old_tier
+        or tenant.is_active != old_active
+    ):
+        await CommsService.send_platform_subscription_update(
+            db,
+            tenant,
+            f"Subscription tier={tenant.subscription_tier.value}, status={tenant.subscription_status.value}, active={tenant.is_active}",
+            status_label=tenant.subscription_status.value,
+        )
     await db.commit()
     return {"status": "UPDATED", "tenant_id": str(tenant.id), "is_active": tenant.is_active}
 
@@ -432,3 +507,397 @@ async def reset_tenant_owner_password(
     owner.password_hash = hash_password(body.new_password)
     await db.commit()
     return {"status": "OWNER_PASSWORD_RESET", "tenant_id": str(tenant.id), "owner_id": str(owner.id)}
+
+
+class CreatePlatformPaymentMethodBody(BaseModel):
+    code: str = Field(..., min_length=2, max_length=60)
+    provider_type: str = Field(default="BANK_ACCOUNT", max_length=30)
+    label_ar: str = Field(..., min_length=2, max_length=120)
+    label_en: str = Field(..., min_length=2, max_length=120)
+    account_holder_name: Optional[str] = Field(default=None, max_length=120)
+    account_number: Optional[str] = Field(default=None, max_length=34)
+    iban: Optional[str] = Field(default=None, max_length=34)
+    merchant_code: Optional[str] = Field(default=None, max_length=80)
+    currency: Optional[str] = Field(default="USD", max_length=10)
+    instructions_ar: Optional[str] = Field(default=None, max_length=2000)
+    instructions_en: Optional[str] = Field(default=None, max_length=2000)
+    is_active: bool = True
+    sort_order: int = 0
+
+    @field_validator("account_number", "iban")
+    @classmethod
+    def _check_account_iban(cls, v: Optional[str]) -> Optional[str]:
+        return validate_account_or_iban(v)
+
+
+class UpdatePlatformPaymentMethodBody(BaseModel):
+    provider_type: Optional[str] = Field(default=None, max_length=30)
+    label_ar: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    label_en: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    account_holder_name: Optional[str] = Field(default=None, max_length=120)
+    account_number: Optional[str] = Field(default=None, max_length=34)
+    iban: Optional[str] = Field(default=None, max_length=34)
+    merchant_code: Optional[str] = Field(default=None, max_length=80)
+    currency: Optional[str] = Field(default=None, max_length=10)
+    instructions_ar: Optional[str] = Field(default=None, max_length=2000)
+    instructions_en: Optional[str] = Field(default=None, max_length=2000)
+    is_active: Optional[bool] = None
+    sort_order: Optional[int] = None
+
+    @field_validator("account_number", "iban")
+    @classmethod
+    def _check_account_iban(cls, v: Optional[str]) -> Optional[str]:
+        return validate_account_or_iban(v)
+
+
+class CreatePlatformInvoiceBody(BaseModel):
+    tenant_id: uuid.UUID
+    subscription_tier: Optional[SubscriptionTier] = None
+    billing_cycle: str = Field(default="MONTHLY", max_length=20)
+    amount: Decimal = Field(..., gt=0)
+    currency: str = Field(default="USD", max_length=10)
+    payment_method_code: Optional[str] = Field(default=None, max_length=60)
+    notes: Optional[str] = None
+
+
+class UpdatePlatformInvoiceBody(BaseModel):
+    status: Optional[str] = Field(default=None, max_length=30)
+    payment_method_code: Optional[str] = Field(default=None, max_length=60)
+    transfer_reference: Optional[str] = Field(default=None, max_length=120)
+    notes: Optional[str] = None
+
+
+class TenantSubmitPlatformPaymentBody(BaseModel):
+    payment_method_code: str = Field(..., min_length=2, max_length=60)
+    transfer_reference: str = Field(..., min_length=2, max_length=120)
+    notes: Optional[str] = None
+
+
+def _serialize_platform_invoice(inv: PlatformInvoice, tenant: Optional[Tenant] = None) -> dict:
+    return {
+        "id": str(inv.id),
+        "tenant_id": str(inv.tenant_id),
+        "tenant_name": tenant.name if tenant else None,
+        "tenant_slug": tenant.slug if tenant else None,
+        "invoice_number": inv.invoice_number,
+        "subscription_tier": inv.subscription_tier,
+        "billing_cycle": inv.billing_cycle,
+        "amount": float(inv.amount),
+        "currency": inv.currency,
+        "status": inv.status,
+        "payment_method_code": inv.payment_method_code,
+        "transfer_reference": inv.transfer_reference,
+        "notes": inv.notes,
+        "issued_at": inv.issued_at.isoformat(),
+        "due_date": inv.due_date.isoformat() if inv.due_date else None,
+        "paid_at": inv.paid_at.isoformat() if inv.paid_at else None,
+    }
+
+
+@router.get("/admin/payment-methods")
+async def list_platform_payment_methods_admin(
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = await PaymentMethodsService.ensure_platform_payment_methods(db)
+    await db.commit()
+    return [PaymentMethodsService.serialize_platform_method(m) for m in rows]
+
+
+@router.post("/admin/payment-methods")
+async def create_platform_payment_method(
+    body: CreatePlatformPaymentMethodBody,
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    await PaymentMethodsService.ensure_platform_payment_methods(db)
+    code = PaymentMethodsService.normalize_method_code(body.code)
+    dup = (
+        await db.execute(select(PlatformPaymentMethod.id).where(PlatformPaymentMethod.code == code))
+    ).scalar_one_or_none()
+    if dup:
+        raise HTTPException(status_code=409, detail=f"Platform payment method code {code} already exists")
+    row = PlatformPaymentMethod(
+        code=code,
+        provider_type=(body.provider_type or "BANK_ACCOUNT").strip().upper(),
+        label_ar=body.label_ar.strip(),
+        label_en=body.label_en.strip(),
+        account_holder_name=(body.account_holder_name or "").strip() or "EventLedger Platform Services",
+        account_number=(body.account_number or "").strip() or None,
+        iban=(body.iban or "").strip() or None,
+        merchant_code=(body.merchant_code or "").strip() or None,
+        currency=(body.currency or "USD").strip().upper(),
+        instructions_ar=(body.instructions_ar or "").strip() or None,
+        instructions_en=(body.instructions_en or "").strip() or None,
+        is_active=body.is_active,
+        sort_order=body.sort_order,
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return PaymentMethodsService.serialize_platform_method(row)
+
+
+@router.patch("/admin/payment-methods/{method_id}")
+async def update_platform_payment_method(
+    method_id: uuid.UUID,
+    body: UpdatePlatformPaymentMethodBody,
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    row = (
+        await db.execute(select(PlatformPaymentMethod).where(PlatformPaymentMethod.id == method_id))
+    ).scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail="Platform payment method not found")
+    updates = body.model_dump(exclude_unset=True)
+    for field, val in updates.items():
+        if field == "provider_type" and isinstance(val, str):
+            val = val.strip().upper()
+        elif field == "currency" and isinstance(val, str):
+            val = val.strip().upper() or "USD"
+        elif isinstance(val, str):
+            val = val.strip() or None
+        setattr(row, field, val)
+    await db.commit()
+    await db.refresh(row)
+    return PaymentMethodsService.serialize_platform_method(row)
+
+
+@router.delete("/admin/payment-methods/{method_id}")
+async def delete_platform_payment_method(
+    method_id: uuid.UUID,
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    row = (
+        await db.execute(select(PlatformPaymentMethod).where(PlatformPaymentMethod.id == method_id))
+    ).scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail="Platform payment method not found")
+    await db.delete(row)
+    await db.commit()
+    return {"status": "DELETED"}
+
+
+@router.get("/admin/billing/invoices")
+async def list_platform_invoices_admin(
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    invs = (await db.execute(select(PlatformInvoice).order_by(PlatformInvoice.issued_at.desc()))).scalars().all()
+    tenants_map = {t.id: t for t in (await db.execute(select(Tenant))).scalars().all()}
+    return [_serialize_platform_invoice(inv, tenants_map.get(inv.tenant_id)) for inv in invs]
+
+
+@router.post("/admin/billing/invoices")
+async def create_platform_invoice_admin(
+    body: CreatePlatformInvoiceBody,
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == body.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    now = utcnow()
+    inv_no = f"SUB-{now.year}-{secrets.randbelow(9000) + 1000}"
+    inv = PlatformInvoice(
+        tenant_id=tenant.id,
+        invoice_number=inv_no,
+        subscription_tier=(body.subscription_tier.value if body.subscription_tier else tenant.subscription_tier.value),
+        billing_cycle=(body.billing_cycle or "MONTHLY").strip().upper(),
+        amount=body.amount,
+        currency=(body.currency or "USD").strip().upper(),
+        status="ISSUED",
+        payment_method_code=(body.payment_method_code or "").strip().upper() or None,
+        notes=(body.notes or "").strip() or None,
+        issued_at=now,
+        due_date=now + timedelta(days=14),
+    )
+    db.add(inv)
+    await db.flush()
+    await CommsService.send_platform_subscription_update(
+        db,
+        tenant,
+        f"تم إصدار فاتورة اشتراك المنصة {inv.invoice_number} بمبلغ {float(inv.amount):,.2f} {inv.currency} / Platform invoice {inv.invoice_number} issued ({float(inv.amount):,.2f} {inv.currency}).",
+        status_label=inv.status,
+    )
+    await db.commit()
+    await db.refresh(inv)
+    return _serialize_platform_invoice(inv, tenant)
+
+
+@router.patch("/admin/billing/invoices/{invoice_id}")
+async def update_platform_invoice_admin(
+    invoice_id: uuid.UUID,
+    body: UpdatePlatformInvoiceBody,
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    inv = (await db.execute(select(PlatformInvoice).where(PlatformInvoice.id == invoice_id))).scalar_one_or_none()
+    if not inv:
+        raise HTTPException(status_code=404, detail="Platform invoice not found")
+    updates = body.model_dump(exclude_unset=True)
+    if "status" in updates and updates["status"]:
+        st = updates["status"].strip().upper()
+        if st not in {"ISSUED", "UNDER_REVIEW", "PAID", "VOIDED"}:
+            raise HTTPException(status_code=400, detail="Unsupported platform invoice status")
+        inv.status = st
+        if st == "PAID":
+            inv.paid_at = inv.paid_at or utcnow()
+            tenant = (await db.execute(select(Tenant).where(Tenant.id == inv.tenant_id))).scalar_one_or_none()
+            if tenant:
+                tenant.subscription_status = SubscriptionStatus.ACTIVE
+    if "payment_method_code" in updates:
+        inv.payment_method_code = (updates["payment_method_code"] or "").strip().upper() or None
+    if "transfer_reference" in updates:
+        inv.transfer_reference = (updates["transfer_reference"] or "").strip() or None
+    if "notes" in updates:
+        inv.notes = (updates["notes"] or "").strip() or None
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == inv.tenant_id))).scalar_one_or_none()
+    if tenant and "status" in updates and updates["status"]:
+        await CommsService.send_platform_subscription_update(
+            db,
+            tenant,
+            f"تم تحديث حالة فاتورة المنصة {inv.invoice_number} إلى {inv.status} / Platform invoice {inv.invoice_number} updated to {inv.status}.",
+            status_label=inv.status,
+        )
+    await db.commit()
+    await db.refresh(inv)
+    return _serialize_platform_invoice(inv, tenant)
+
+
+@router.get("/tenant/platform-billing")
+async def get_tenant_platform_billing(
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    methods = await PaymentMethodsService.ensure_platform_payment_methods(db)
+    invs = (
+        await db.execute(
+            select(PlatformInvoice)
+            .where(PlatformInvoice.tenant_id == tenant.id)
+            .order_by(PlatformInvoice.issued_at.desc())
+        )
+    ).scalars().all()
+    await db.commit()
+    return {
+        "tenant_slug": tenant.slug,
+        "subscription_tier": tenant.subscription_tier.value,
+        "subscription_status": tenant.subscription_status.value,
+        "platform_payment_methods": [
+            PaymentMethodsService.serialize_platform_method(m) for m in methods if m.is_active
+        ],
+        "invoices": [_serialize_platform_invoice(inv, tenant) for inv in invs],
+    }
+
+
+@router.post("/tenant/platform-billing/invoices/{invoice_id}/submit-payment")
+async def submit_tenant_platform_payment(
+    invoice_id: uuid.UUID,
+    body: TenantSubmitPlatformPaymentBody,
+    auth: AuthContext = Depends(
+        require_roles({UserType.INTERNAL_STAFF}, {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.FINANCE})
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    inv = (
+        await db.execute(
+            select(PlatformInvoice).where(
+                PlatformInvoice.id == invoice_id,
+                PlatformInvoice.tenant_id == auth.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not inv:
+        raise HTTPException(status_code=404, detail="Platform invoice not found")
+    if inv.status == "PAID":
+        return {"status": "PAID", "invoice_number": inv.invoice_number, "idempotent": True}
+    inv.payment_method_code = body.payment_method_code.strip().upper()[:60]
+    inv.transfer_reference = body.transfer_reference.strip()[:120]
+    if body.notes:
+        inv.notes = body.notes.strip()
+    inv.status = "UNDER_REVIEW"
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    await CommsService.dispatch_and_log(
+        db,
+        channel="IN_APP",
+        title=f"إثبات سداد اشتراك منصة · {inv.invoice_number}",
+        content=f"أرسلت منشأة {tenant.name if tenant else auth.tenant_id} مرجع السداد ({inv.payment_method_code}: {inv.transfer_reference}) للفاتورة {inv.invoice_number}.",
+        category="PLATFORM_BILLING",
+        template_key="PLATFORM_PAYMENT_SUBMITTED",
+        tenant=tenant,
+        tenant_id=auth.tenant_id,
+        scope="PLATFORM",
+    )
+    await db.commit()
+    await db.refresh(inv)
+    return _serialize_platform_invoice(inv, tenant)
+
+
+@router.post("/admin/tenants/{tenant_id}/halls")
+async def admin_create_tenant_hall(
+    tenant_id: uuid.UUID,
+    body: CreateHallBody,
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    existing_hall_count = (
+        await db.execute(select(func.count(Hall.id)).where(Hall.tenant_id == tenant.id))
+    ).scalar() or 0
+    if existing_hall_count >= 1:
+        raise HTTPException(status_code=409, detail=SINGLE_HALL_LIMIT_MSG)
+
+    hall = Hall(
+        tenant_id=tenant.id,
+        name=body.name.strip(),
+        name_ar=body.name_ar.strip(),
+        capacity_banquet=body.capacity_banquet,
+        capacity_theater=body.capacity_theater,
+        base_price=body.base_price,
+        morning_price=body.morning_price,
+        evening_price=body.evening_price,
+        full_day_price=body.full_day_price,
+        combined_hall_rate_percent=body.combined_hall_rate_percent,
+        cleaning_buffer_minutes=body.cleaning_buffer_minutes,
+        combinable_with_hall_id=None,
+        lifecycle=body.lifecycle,
+    )
+    db.add(hall)
+    await db.flush()
+    db.add(
+        AuditLog(
+            tenant_id=tenant.id,
+            actor_id=auth.user.id,
+            action="ADMIN_HALL_CREATED",
+            new_value={"hall_id": str(hall.id), "name": hall.name},
+        )
+    )
+    await db.commit()
+    await db.refresh(hall)
+    return {
+        "id": str(hall.id),
+        "tenant_id": str(tenant.id),
+        "name": hall.name,
+        "name_ar": hall.name_ar,
+        "capacity_banquet": hall.capacity_banquet,
+        "capacity_theater": hall.capacity_theater,
+        "base_price": float(hall.base_price),
+        "morning_price": float(hall.morning_price) if hall.morning_price is not None else None,
+        "evening_price": float(hall.evening_price) if hall.evening_price is not None else None,
+        "full_day_price": float(hall.full_day_price) if hall.full_day_price is not None else None,
+        "combined_hall_rate_percent": float(hall.combined_hall_rate_percent or 85),
+        "cleaning_buffer_minutes": hall.cleaning_buffer_minutes,
+        "lifecycle": hall.lifecycle.value,
+    }

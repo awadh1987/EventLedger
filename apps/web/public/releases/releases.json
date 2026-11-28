@@ -1,0 +1,49 @@
+{
+  "product": "EventLedger",
+  "version": "3.0.0",
+  "built_at": "2026-11-28T16:51:29+00:00",
+  "artifacts": {
+    "windows": {
+      "platform": "windows",
+      "filename": "EventLedger-Setup-3.0.0-x64.exe",
+      "version": "3.0.0",
+      "format": "PE32+ / Tauri v2 Workspace Bundle (.exe)",
+      "identifier": "cloud.eventledger.desktop",
+      "size_bytes": 2970,
+      "sha256": "ec0bb3efeee61e475525bf5f95f061bc6b65670faa8af1bb97625929bfe61be2",
+      "url": "/releases/EventLedger-Setup-3.0.0-x64.exe",
+      "download_url": "/api/v1/public/releases/download/windows",
+      "built_at": "2026-11-28T16:51:29+00:00",
+      "packaging_note": "PE32+ header with embedded Tauri v2 configuration bundle (full NSIS compiler requires Windows/cargo runner)."
+    },
+    "android": {
+      "platform": "android",
+      "filename": "EventLedger-Mobile-3.0.0.apk",
+      "version": "3.0.0",
+      "format": "Capacitor 6 Signed APK Bundle (.apk)",
+      "identifier": "cloud.eventledger.mobile",
+      "signed_with": "jarsigner-SHA256withRSA",
+      "size_bytes": 4953,
+      "sha256": "fb16f32e24616209d11cd390af42c8d1fdb5bb502d31a25613eeb64eaf05a60a",
+      "url": "/releases/EventLedger-Mobile-3.0.0.apk",
+      "download_url": "/api/v1/public/releases/download/android",
+      "built_at": "2026-11-28T16:51:29+00:00",
+      "packaging_note": "Signed APK container with Capacitor 6 manifest/config (full Gradle DEX compilation requires Android SDK)."
+    }
+  },
+  "windows": {
+    "filename": "EventLedger-Setup-3.0.0-x64.exe",
+    "url": "/releases/EventLedger-Setup-3.0.0-x64.exe",
+    "sha256": "ec0bb3efeee61e475525bf5f95f061bc6b65670faa8af1bb97625929bfe61be2",
+    "size_bytes": 2970,
+    "updated_at": "2026-11-28T17:55:00.218992+00:00"
+  },
+  "android": {
+    "filename": "EventLedger-Mobile-3.0.0.apk",
+    "url": "/releases/EventLedger-Mobile-3.0.0.apk",
+    "sha256": "fb16f32e24616209d11cd390af42c8d1fdb5bb502d31a25613eeb64eaf05a60a",
+    "size_bytes": 4953,
+    "updated_at": "2026-11-28T17:55:00.219140+00:00"
+  },
+  "updated_at": "2026-11-28T17:55:00.219147+00:00"
+}

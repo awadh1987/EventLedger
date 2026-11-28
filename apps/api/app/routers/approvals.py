@@ -133,6 +133,8 @@ async def list_approvals(
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
+        if auth.user.user_type == UserType.SUPER_ADMIN:
+            return []
         raise HTTPException(status_code=400, detail="Tenant context required")
     query = (
         select(ApprovalRequest, Event, EventDraft, User.full_name)
@@ -141,7 +143,7 @@ async def list_approvals(
         .join(User, ApprovalRequest.requested_by_id == User.id)
         .where(ApprovalRequest.tenant_id == auth.tenant_id, ApprovalRequest.status == status)
     )
-    if auth.user.user_type != UserType.INTERNAL_STAFF:
+    if auth.user.user_type not in (UserType.INTERNAL_STAFF, UserType.SUPER_ADMIN):
         query = query.where(
             Event.primary_client_id == auth.user.id,
             ApprovalRequest.required_approver_role == "CLIENT_PRIMARY",

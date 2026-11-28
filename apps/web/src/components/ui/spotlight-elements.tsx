@@ -24,7 +24,7 @@ export function SpotlightCard({ children, className = '', style, ...props }: Rea
       onMouseLeave={() => setActive(false)}
       onPointerDown={(e) => update(e.clientX, e.clientY)}
       onTouchStart={(e) => e.touches[0] && update(e.touches[0].clientX, e.touches[0].clientY)}
-      className={`relative overflow-hidden border p-5 shadow-sm transition-all duration-300 ${
+      className={`relative w-full max-w-full min-w-0 overflow-hidden border p-4 shadow-sm transition-all duration-300 sm:p-5 ${
         active && branding.enableSpotlight ? 'shadow-md' : ''
       } ${className}`}
       style={{
@@ -45,7 +45,7 @@ export function SpotlightCard({ children, className = '', style, ...props }: Rea
           }}
         />
       )}
-      <div className="relative z-10">{children}</div>
+      <div className="relative z-10 min-w-0">{children}</div>
     </div>
   );
 }
@@ -76,7 +76,7 @@ export function SpotlightHeading({
       onMouseLeave={() => setActive(false)}
       onPointerDown={(e) => update(e.clientX, e.clientY)}
       onTouchStart={(e) => e.touches[0] && update(e.touches[0].clientX, e.touches[0].clientY)}
-      className={`font-bold tracking-tight text-slate-900 transition-colors duration-200 dark:text-slate-100 ${
+      className={`min-w-0 break-words font-bold tracking-tight text-slate-900 transition-colors duration-200 dark:text-slate-100 ${
         active && branding.enableSpotlight ? 'text-[var(--brand-primary,#D4AF37)]' : ''
       } ${className}`}
       style={

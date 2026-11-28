@@ -5,19 +5,34 @@ import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import AuthContext, get_current_auth, hash_password, require_roles
+from app.core.validators import (
+    validate_account_or_iban,
+    validate_email_strict,
+    validate_optional_strict_phone,
+    validate_strict_phone,
+)
 from app.models.accounting import DepositStatus, EventExpense, Invoice, InvoiceStatus, PaymentMilestone
 from app.models.base import utcnow
 from app.models.events import AuditLog, Event, EventStatus, GatePass
 from app.models.events_extensions import EventContract
-from app.models.tenant import RecordLifecycle, SystemLookup, Tenant, TenantBranding
+from app.models.tenant import (
+    PlatformPaymentMethod,
+    RecordLifecycle,
+    SystemLookup,
+    Tenant,
+    TenantBranding,
+    TenantPaymentMethod,
+)
 from app.models.users import ClientCategory, ClientProfile, EventDelegate, StaffProfile, StaffRole, User, UserType
 from app.models.venue import CateringMenuItem, EventInventoryAllocation, Hall, InventoryItem, PricingRule
+from app.services.comms_service import CommsService
+from app.services.payment_methods_service import PaymentMethodsService
 
 router = APIRouter(prefix="/api/v1", tags=["Tenant Settings, Lookups, Venue & Super Admin"])
 
@@ -175,6 +190,10 @@ class UpdateBrandingBody(BaseModel):
 
 
 CATALOG_EDIT_ROLES = {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SALES_MANAGER}
+SINGLE_HALL_LIMIT_MSG = (
+    "كل منشأة تضم قاعة رئيسية واحدة فقط (الحد الأقصى قاعة واحدة لكل مستأجر). يمكنك تعديل بيانات وتسعير القاعة الحالية. | "
+    "Each tenant workspace is limited to a maximum of 1 hall. Please edit your existing hall's details and slot pricing instead."
+)
 
 
 class CreateLookupBody(BaseModel):
@@ -204,37 +223,42 @@ class PatchLookupBody(BaseModel):
 
 class StorefrontOfferBody(BaseModel):
     id: Optional[str] = None
-    title_ar: str
-    title_en: str
-    description_ar: Optional[str] = None
-    description_en: Optional[str] = None
-    discount_percent: Optional[float] = None
-    package_price: Optional[float] = None
-    valid_until: Optional[str] = None
-    badge_text: Optional[str] = None
-    banner_image_url: Optional[str] = None
+    title_ar: str = Field(..., min_length=2, max_length=120)
+    title_en: str = Field(..., min_length=2, max_length=120)
+    description_ar: Optional[str] = Field(default=None, max_length=2000)
+    description_en: Optional[str] = Field(default=None, max_length=2000)
+    discount_percent: Optional[float] = Field(default=None, ge=0, le=100, allow_inf_nan=False)
+    package_price: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    valid_until: Optional[str] = Field(default=None, max_length=40)
+    badge_text: Optional[str] = Field(default=None, max_length=60)
+    banner_image_url: Optional[str] = Field(default=None, max_length=500)
 
 
 class HallMediaBody(BaseModel):
     gallery_urls: list[str] = Field(default_factory=list)
-    video_url: Optional[str] = None
+    video_url: Optional[str] = Field(default=None, max_length=500)
     amenities: list[str] = Field(default_factory=list)
 
 
 class UpdateStorefrontBody(BaseModel):
-    heroTitleAr: Optional[str] = None
-    heroTitleEn: Optional[str] = None
-    heroSubtitleAr: Optional[str] = None
-    heroSubtitleEn: Optional[str] = None
-    heroVideoUrl: Optional[str] = None
-    heroBannerUrl: Optional[str] = None
-    contactPhone: Optional[str] = None
-    whatsappNumber: Optional[str] = None
-    addressAr: Optional[str] = None
-    addressEn: Optional[str] = None
+    heroTitleAr: Optional[str] = Field(default=None, max_length=255)
+    heroTitleEn: Optional[str] = Field(default=None, max_length=255)
+    heroSubtitleAr: Optional[str] = Field(default=None, max_length=500)
+    heroSubtitleEn: Optional[str] = Field(default=None, max_length=500)
+    heroVideoUrl: Optional[str] = Field(default=None, max_length=500)
+    heroBannerUrl: Optional[str] = Field(default=None, max_length=500)
+    contactPhone: Optional[str] = Field(default=None, max_length=32)
+    whatsappNumber: Optional[str] = Field(default=None, max_length=32)
+    addressAr: Optional[str] = Field(default=None, max_length=500)
+    addressEn: Optional[str] = Field(default=None, max_length=500)
     socialLinks: Optional[dict[str, str]] = None
     hall_media: Optional[dict[str, HallMediaBody]] = None
     offers: Optional[list[StorefrontOfferBody]] = None
+
+    @field_validator("contactPhone", "whatsappNumber")
+    @classmethod
+    def _check_storefront_phones(cls, v: Optional[str]) -> Optional[str]:
+        return validate_optional_strict_phone(v)
 
 
 @router.get("/erp/settings/storefront")
@@ -799,69 +823,133 @@ async def delete_lookup(
 
 
 class CreateHallBody(BaseModel):
-    name: str = Field(..., min_length=2, max_length=255)
-    name_ar: str = Field(..., min_length=2, max_length=255)
-    capacity_banquet: int = Field(default=300, ge=10)
-    capacity_theater: int = Field(default=500, ge=10)
-    base_price: Decimal = Field(default=Decimal("500000.00"), ge=0)
-    cleaning_buffer_minutes: int = Field(default=120, ge=0)
+    name: str = Field(..., min_length=2, max_length=120)
+    name_ar: str = Field(..., min_length=2, max_length=120)
+    capacity_banquet: int = Field(default=300, ge=1, le=50000)
+    capacity_theater: int = Field(default=500, ge=1, le=50000)
+    base_price: Decimal = Field(default=Decimal("500000.00"), ge=0, allow_inf_nan=False)
+    morning_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    evening_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    full_day_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    combined_hall_rate_percent: Decimal = Field(default=Decimal("85.00"), ge=0, le=200, allow_inf_nan=False)
+    cleaning_buffer_minutes: int = Field(default=120, ge=0, le=1440)
     combinable_with_hall_id: Optional[uuid.UUID] = None
     lifecycle: RecordLifecycle = RecordLifecycle.ACTIVE
 
 
 class UpdateHallBody(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=2, max_length=255)
-    name_ar: Optional[str] = Field(default=None, min_length=2, max_length=255)
-    capacity_banquet: Optional[int] = Field(default=None, ge=10)
-    capacity_theater: Optional[int] = Field(default=None, ge=10)
-    base_price: Optional[Decimal] = Field(default=None, ge=0)
-    cleaning_buffer_minutes: Optional[int] = Field(default=None, ge=0)
+    name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    name_ar: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    capacity_banquet: Optional[int] = Field(default=None, ge=1, le=50000)
+    capacity_theater: Optional[int] = Field(default=None, ge=1, le=50000)
+    base_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    morning_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    evening_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    full_day_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    combined_hall_rate_percent: Optional[Decimal] = Field(default=None, ge=0, le=200, allow_inf_nan=False)
+    cleaning_buffer_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
     combinable_with_hall_id: Optional[uuid.UUID] = None
     lifecycle: Optional[RecordLifecycle] = None
 
 
 class CreateInventoryBody(BaseModel):
-    name: str = Field(..., min_length=2, max_length=255)
+    name: str = Field(..., min_length=2, max_length=120)
+    name_ar: Optional[str] = Field(default=None, max_length=120)
     category: str = Field(default="DECOR", min_length=2, max_length=80)
-    total_stock: int = Field(default=10, ge=0)
-    unit_addon_price: Decimal = Field(default=Decimal("0.00"), ge=0)
+    total_stock: int = Field(default=10, ge=0, le=1000000)
+    unit_addon_price: Decimal = Field(default=Decimal("0.00"), ge=0, allow_inf_nan=False)
     lifecycle: RecordLifecycle = RecordLifecycle.ACTIVE
 
 
 class UpdateInventoryBody(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=2, max_length=255)
+    name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    name_ar: Optional[str] = Field(default=None, max_length=120)
     category: Optional[str] = Field(default=None, min_length=2, max_length=80)
-    total_stock: Optional[int] = Field(default=None, ge=0)
-    unit_addon_price: Optional[Decimal] = Field(default=None, ge=0)
+    total_stock: Optional[int] = Field(default=None, ge=0, le=1000000)
+    unit_addon_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
     lifecycle: Optional[RecordLifecycle] = None
 
 
 class CreateCateringBody(BaseModel):
-    name_ar: str = Field(..., min_length=2, max_length=255)
-    name_en: str = Field(..., min_length=2, max_length=255)
-    price_per_guest: Decimal = Field(..., ge=0)
-    cost_per_guest: Decimal = Field(default=Decimal("0.00"), ge=0)
+    name_ar: str = Field(..., min_length=2, max_length=120)
+    name_en: str = Field(..., min_length=2, max_length=120)
+    price_per_guest: Decimal = Field(..., ge=0, allow_inf_nan=False)
+    cost_per_guest: Decimal = Field(default=Decimal("0.00"), ge=0, allow_inf_nan=False)
     recipe_bom: Optional[list] = None
     lifecycle: RecordLifecycle = RecordLifecycle.ACTIVE
 
 
 class UpdateCateringBody(BaseModel):
-    name_ar: Optional[str] = Field(default=None, min_length=2, max_length=255)
-    name_en: Optional[str] = Field(default=None, min_length=2, max_length=255)
-    price_per_guest: Optional[Decimal] = Field(default=None, ge=0)
-    cost_per_guest: Optional[Decimal] = Field(default=None, ge=0)
+    name_ar: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    name_en: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    price_per_guest: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    cost_per_guest: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
     recipe_bom: Optional[list] = None
     lifecycle: Optional[RecordLifecycle] = None
 
 
 class CreatePricingRuleBody(BaseModel):
     hall_id: Optional[uuid.UUID] = None
-    name: str = Field(..., min_length=2, max_length=255)
-    days_of_week: list[int] = Field(default_factory=list)
+    name: str = Field(..., min_length=2, max_length=120)
+    days_of_week: Optional[list[int]] = Field(default_factory=list)
     start_date: Optional[datetime] = None
     end_date: Optional[datetime] = None
-    multiplier: Decimal = Field(default=Decimal("1.00"), ge=Decimal("0.10"), le=Decimal("9.99"))
+    multiplier: Decimal = Field(default=Decimal("1.00"), ge=Decimal("0.10"), le=Decimal("9.99"), allow_inf_nan=False)
     is_active: bool = True
+
+
+PAYMENT_SETTINGS_ROLES = {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.FINANCE}
+
+
+class CreateTenantPaymentMethodBody(BaseModel):
+    code: str = Field(..., min_length=2, max_length=60)
+    provider_type: str = Field(default="BANK_ACCOUNT", max_length=30)
+    label_ar: str = Field(..., min_length=2, max_length=120)
+    label_en: str = Field(..., min_length=2, max_length=120)
+    account_holder_name: Optional[str] = Field(default=None, max_length=120)
+    account_number: Optional[str] = Field(default=None, max_length=34)
+    iban: Optional[str] = Field(default=None, max_length=34)
+    merchant_code: Optional[str] = Field(default=None, max_length=80)
+    currency: Optional[str] = Field(default=None, max_length=10)
+    instructions_ar: Optional[str] = Field(default=None, max_length=2000)
+    instructions_en: Optional[str] = Field(default=None, max_length=2000)
+    supports_booking_payment: bool = True
+    supports_refund: bool = True
+    is_active: bool = True
+    sort_order: int = 0
+
+    @field_validator("account_number", "iban")
+    @classmethod
+    def _check_account_iban(cls, v: Optional[str]) -> Optional[str]:
+        return validate_account_or_iban(v)
+
+
+class UpdateTenantPaymentMethodBody(BaseModel):
+    provider_type: Optional[str] = Field(default=None, max_length=30)
+    label_ar: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    label_en: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    account_holder_name: Optional[str] = Field(default=None, max_length=120)
+    account_number: Optional[str] = Field(default=None, max_length=34)
+    iban: Optional[str] = Field(default=None, max_length=34)
+    merchant_code: Optional[str] = Field(default=None, max_length=80)
+    currency: Optional[str] = Field(default=None, max_length=10)
+    instructions_ar: Optional[str] = Field(default=None, max_length=2000)
+    instructions_en: Optional[str] = Field(default=None, max_length=2000)
+    supports_booking_payment: Optional[bool] = None
+    supports_refund: Optional[bool] = None
+    is_active: Optional[bool] = None
+    sort_order: Optional[int] = None
+
+    @field_validator("account_number", "iban")
+    @classmethod
+    def _check_account_iban(cls, v: Optional[str]) -> Optional[str]:
+        return validate_account_or_iban(v)
+
+
+class UpdatePaymentInstructionsBody(BaseModel):
+    general_instructions_ar: Optional[str] = Field(default=None, max_length=2000)
+    general_instructions_en: Optional[str] = Field(default=None, max_length=2000)
+    default_security_deposit: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class UpdatePricingRuleBody(BaseModel):
@@ -890,6 +978,8 @@ async def get_tenant_overview(
         "name": tenant.name,
         "slug": tenant.slug,
         "currency": tenant.currency,
+        "tax_rate": float(tenant.tax_rate),
+        "default_security_deposit": float((tenant.settings or {}).get("defaultSecurityDeposit", 0)),
         "subscription_tier": tenant.subscription_tier.value,
         "subscription_status": tenant.subscription_status.value,
         "max_halls": tenant.max_halls,
@@ -899,7 +989,222 @@ async def get_tenant_overview(
     }
 
 
+@router.get("/erp/settings/payment-methods")
+async def list_tenant_payment_methods(
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    methods = await PaymentMethodsService.ensure_tenant_payment_methods(db, tenant)
+    await db.commit()
+    s = tenant.settings or {}
+    return {
+        "methods": [PaymentMethodsService.serialize_tenant_method(m, tenant.name) for m in methods],
+        "general_instructions_ar": s.get("payment_general_instructions_ar") or "",
+        "general_instructions_en": s.get("payment_general_instructions_en") or "",
+        "default_security_deposit": float(s.get("defaultSecurityDeposit", 0)),
+        "currency": tenant.currency,
+    }
+
+
+@router.put("/erp/settings/payment-instructions")
+async def update_tenant_payment_instructions(
+    body: UpdatePaymentInstructionsBody,
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, PAYMENT_SETTINGS_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    s = dict(tenant.settings or {})
+    if body.general_instructions_ar is not None:
+        s["payment_general_instructions_ar"] = body.general_instructions_ar.strip()
+    if body.general_instructions_en is not None:
+        s["payment_general_instructions_en"] = body.general_instructions_en.strip()
+    if body.default_security_deposit is not None:
+        s["defaultSecurityDeposit"] = float(body.default_security_deposit)
+    tenant.settings = s
+    db.add(
+        AuditLog(
+            tenant_id=auth.tenant_id,
+            actor_id=auth.user.id,
+            action="TENANT_PAYMENT_INSTRUCTIONS_UPDATED",
+            new_value={
+                "general_instructions_ar": s.get("payment_general_instructions_ar"),
+                "general_instructions_en": s.get("payment_general_instructions_en"),
+                "defaultSecurityDeposit": s.get("defaultSecurityDeposit"),
+            },
+        )
+    )
+    await db.commit()
+    return {
+        "status": "UPDATED",
+        "general_instructions_ar": s.get("payment_general_instructions_ar") or "",
+        "general_instructions_en": s.get("payment_general_instructions_en") or "",
+        "default_security_deposit": float(s.get("defaultSecurityDeposit", 0)),
+    }
+
+
+@router.post("/erp/settings/payment-methods")
+async def create_tenant_payment_method(
+    body: CreateTenantPaymentMethodBody,
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, PAYMENT_SETTINGS_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    await PaymentMethodsService.ensure_tenant_payment_methods(db, tenant)
+    code = PaymentMethodsService.normalize_method_code(body.code)
+    dup = (
+        await db.execute(
+            select(TenantPaymentMethod.id).where(
+                TenantPaymentMethod.tenant_id == tenant.id,
+                TenantPaymentMethod.code == code,
+            )
+        )
+    ).scalar_one_or_none()
+    if dup:
+        raise HTTPException(status_code=409, detail=f"Payment method code {code} already exists")
+    row = TenantPaymentMethod(
+        tenant_id=tenant.id,
+        code=code,
+        provider_type=(body.provider_type or "BANK_ACCOUNT").strip().upper(),
+        label_ar=body.label_ar.strip(),
+        label_en=body.label_en.strip(),
+        account_holder_name=(body.account_holder_name or "").strip() or tenant.name,
+        account_number=(body.account_number or "").strip() or None,
+        iban=(body.iban or "").strip() or None,
+        merchant_code=(body.merchant_code or "").strip() or None,
+        currency=(body.currency or "").strip().upper() or tenant.currency,
+        instructions_ar=(body.instructions_ar or "").strip() or None,
+        instructions_en=(body.instructions_en or "").strip() or None,
+        supports_booking_payment=body.supports_booking_payment,
+        supports_refund=body.supports_refund,
+        is_active=body.is_active,
+        sort_order=body.sort_order,
+    )
+    db.add(row)
+    await db.flush()
+    await PaymentMethodsService.sync_tenant_lookups_and_cache(db, tenant)
+    db.add(
+        AuditLog(
+            tenant_id=tenant.id,
+            actor_id=auth.user.id,
+            action="TENANT_PAYMENT_METHOD_CREATED",
+            new_value={"method_id": str(row.id), "code": row.code},
+        )
+    )
+    await db.commit()
+    await db.refresh(row)
+    return PaymentMethodsService.serialize_tenant_method(row, tenant.name)
+
+
+@router.patch("/erp/settings/payment-methods/{method_id}")
+async def update_tenant_payment_method(
+    method_id: uuid.UUID,
+    body: UpdateTenantPaymentMethodBody,
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, PAYMENT_SETTINGS_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    row = (
+        await db.execute(
+            select(TenantPaymentMethod).where(
+                TenantPaymentMethod.id == method_id,
+                TenantPaymentMethod.tenant_id == tenant.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail="Payment method not found")
+    updates = body.model_dump(exclude_unset=True)
+    for field, val in updates.items():
+        if field == "provider_type" and isinstance(val, str):
+            val = val.strip().upper()
+        elif field == "currency" and isinstance(val, str):
+            val = val.strip().upper() or tenant.currency
+        elif isinstance(val, str):
+            val = val.strip() or None
+        setattr(row, field, val)
+    await db.flush()
+    await PaymentMethodsService.sync_tenant_lookups_and_cache(db, tenant)
+    db.add(
+        AuditLog(
+            tenant_id=tenant.id,
+            actor_id=auth.user.id,
+            action="TENANT_PAYMENT_METHOD_UPDATED",
+            new_value={"method_id": str(row.id), "code": row.code, "is_active": row.is_active},
+        )
+    )
+    await db.commit()
+    await db.refresh(row)
+    return PaymentMethodsService.serialize_tenant_method(row, tenant.name)
+
+
+@router.delete("/erp/settings/payment-methods/{method_id}")
+async def delete_tenant_payment_method(
+    method_id: uuid.UUID,
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, PAYMENT_SETTINGS_ROLES)),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    row = (
+        await db.execute(
+            select(TenantPaymentMethod).where(
+                TenantPaymentMethod.id == method_id,
+                TenantPaymentMethod.tenant_id == tenant.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail="Payment method not found")
+    code = row.code
+    await db.delete(row)
+    await db.flush()
+    # Mark related lookups ARCHIVED when removed
+    related_lookups = (
+        await db.execute(
+            select(SystemLookup).where(
+                SystemLookup.tenant_id == tenant.id,
+                SystemLookup.category.in_(["PAYMENT_METHOD", "REFUND_METHOD"]),
+                SystemLookup.code == code,
+            )
+        )
+    ).scalars().all()
+    for lk in related_lookups:
+        lk.lifecycle = RecordLifecycle.ARCHIVED
+    await PaymentMethodsService.sync_tenant_lookups_and_cache(db, tenant)
+    db.add(
+        AuditLog(
+            tenant_id=tenant.id,
+            actor_id=auth.user.id,
+            action="TENANT_PAYMENT_METHOD_DELETED",
+            old_value={"method_id": str(method_id), "code": code},
+        )
+    )
+    await db.commit()
+    return {"status": "DELETED", "code": code}
+
+
 @router.get("/venue/halls")
+@router.get("/erp/halls")
 async def list_venue_halls(
     include_inactive: bool = Query(default=True),
     auth: AuthContext = Depends(get_current_auth),
@@ -928,6 +1233,10 @@ async def list_venue_halls(
             "capacity_banquet": h.capacity_banquet,
             "capacity_theater": h.capacity_theater,
             "base_price": float(h.base_price),
+            "morning_price": float(h.morning_price) if h.morning_price is not None else None,
+            "evening_price": float(h.evening_price) if h.evening_price is not None else None,
+            "full_day_price": float(h.full_day_price) if h.full_day_price is not None else None,
+            "combined_hall_rate_percent": float(getattr(h, "combined_hall_rate_percent", 85) or 85),
             "cleaning_buffer_minutes": h.cleaning_buffer_minutes,
             "combinable_with_hall_id": str(h.combinable_with_hall_id) if h.combinable_with_hall_id else None,
             "lifecycle": h.lifecycle.value,
@@ -938,6 +1247,7 @@ async def list_venue_halls(
 
 
 @router.post("/venue/halls")
+@router.post("/erp/halls")
 async def create_venue_hall(
     body: CreateHallBody,
     auth: AuthContext = Depends(
@@ -947,6 +1257,11 @@ async def create_venue_hall(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    existing_hall_count = (
+        await db.execute(select(func.count(Hall.id)).where(Hall.tenant_id == auth.tenant_id))
+    ).scalar() or 0
+    if existing_hall_count >= 1:
+        raise HTTPException(status_code=409, detail=SINGLE_HALL_LIMIT_MSG)
     partner_hall: Optional[Hall] = None
     if body.combinable_with_hall_id:
         partner_hall = (
@@ -967,6 +1282,10 @@ async def create_venue_hall(
         capacity_banquet=body.capacity_banquet,
         capacity_theater=body.capacity_theater,
         base_price=body.base_price,
+        morning_price=body.morning_price,
+        evening_price=body.evening_price,
+        full_day_price=body.full_day_price,
+        combined_hall_rate_percent=body.combined_hall_rate_percent,
         cleaning_buffer_minutes=body.cleaning_buffer_minutes,
         combinable_with_hall_id=body.combinable_with_hall_id,
         lifecycle=body.lifecycle,
@@ -992,6 +1311,10 @@ async def create_venue_hall(
         "capacity_banquet": hall.capacity_banquet,
         "capacity_theater": hall.capacity_theater,
         "base_price": float(hall.base_price),
+        "morning_price": float(hall.morning_price) if hall.morning_price is not None else None,
+        "evening_price": float(hall.evening_price) if hall.evening_price is not None else None,
+        "full_day_price": float(hall.full_day_price) if hall.full_day_price is not None else None,
+        "combined_hall_rate_percent": float(hall.combined_hall_rate_percent or 85),
         "cleaning_buffer_minutes": hall.cleaning_buffer_minutes,
         "combinable_with_hall_id": str(hall.combinable_with_hall_id) if hall.combinable_with_hall_id else None,
         "lifecycle": hall.lifecycle.value,
@@ -1000,6 +1323,7 @@ async def create_venue_hall(
 
 
 @router.patch("/venue/halls/{hall_id}")
+@router.patch("/erp/halls/{hall_id}")
 async def update_venue_hall(
     hall_id: uuid.UUID,
     body: UpdateHallBody,
@@ -1067,6 +1391,7 @@ async def update_venue_hall(
 
 
 @router.delete("/venue/halls/{hall_id}")
+@router.delete("/erp/halls/{hall_id}")
 async def delete_venue_hall(
     hall_id: uuid.UUID,
     auth: AuthContext = Depends(
@@ -1142,6 +1467,7 @@ async def list_venue_inventory(
         {
             "id": str(i.id),
             "name": i.name,
+            "name_ar": getattr(i, "name_ar", None),
             "category": i.category,
             "total_stock": i.total_stock,
             "unit_addon_price": float(i.unit_addon_price),
@@ -1165,6 +1491,7 @@ async def create_venue_inventory(
     item = InventoryItem(
         tenant_id=auth.tenant_id,
         name=body.name.strip(),
+        name_ar=(body.name_ar or "").strip() or None,
         category=body.category.strip().upper(),
         total_stock=body.total_stock,
         unit_addon_price=body.unit_addon_price,
@@ -1185,6 +1512,7 @@ async def create_venue_inventory(
     return {
         "id": str(item.id),
         "name": item.name,
+        "name_ar": item.name_ar,
         "category": item.category,
         "total_stock": item.total_stock,
         "unit_addon_price": float(item.unit_addon_price),
@@ -1213,7 +1541,10 @@ async def update_venue_inventory(
     if "category" in updates and updates["category"]:
         updates["category"] = updates["category"].strip().upper()
     for field, val in updates.items():
-        setattr(item, field, val.strip() if isinstance(val, str) else val)
+        if field == "name_ar" and isinstance(val, str):
+            setattr(item, field, val.strip() or None)
+        else:
+            setattr(item, field, val.strip() if isinstance(val, str) else val)
     db.add(
         AuditLog(
             tenant_id=auth.tenant_id,
@@ -1470,7 +1801,7 @@ async def create_pricing_rule(
         tenant_id=auth.tenant_id,
         hall_id=body.hall_id,
         name=body.name.strip(),
-        days_of_week=[d for d in body.days_of_week if 0 <= d <= 6],
+        days_of_week=[d for d in (body.days_of_week or []) if 0 <= d <= 6],
         start_date=body.start_date.replace(tzinfo=None) if body.start_date and body.start_date.tzinfo else body.start_date,
         end_date=body.end_date.replace(tzinfo=None) if body.end_date and body.end_date.tzinfo else body.end_date,
         multiplier=body.multiplier,
@@ -1598,41 +1929,101 @@ async def seed_starter_catalog_endpoint(
 
 
 class CreateTenantClientBody(BaseModel):
-    full_name: str = Field(..., min_length=2, max_length=255)
-    phone: str = Field(..., min_length=7, max_length=40)
-    email: Optional[str] = Field(default=None, max_length=255)
-    password: Optional[str] = Field(default=None, min_length=8)
+    full_name: str = Field(..., min_length=2, max_length=120)
+    phone: str = Field(..., min_length=7, max_length=32)
+    email: Optional[str] = Field(default=None, max_length=160)
+    password: Optional[str] = Field(default=None, min_length=8, max_length=128)
     user_type: UserType = UserType.CLIENT_PRIMARY
     client_category: ClientCategory = ClientCategory.INDIVIDUAL_B2C
     custom_category_label: Optional[str] = Field(default=None, max_length=100)
     vip_tier: str = Field(default="STANDARD", max_length=30)
-    company_name: Optional[str] = Field(default=None, max_length=255)
-    tax_id: Optional[str] = Field(default=None, max_length=100)
-    national_id_or_cr: Optional[str] = Field(default=None, max_length=100)
-    billing_address: Optional[str] = None
-    notes: Optional[str] = None
+    company_name: Optional[str] = Field(default=None, max_length=120)
+    tax_id: Optional[str] = Field(default=None, max_length=60)
+    national_id_or_cr: Optional[str] = Field(default=None, max_length=60)
+    billing_address: Optional[str] = Field(default=None, max_length=500)
+    notes: Optional[str] = Field(default=None, max_length=2000)
     refund_bank_details: Optional[dict] = None
     is_active: bool = True
 
+    @field_validator("full_name")
+    @classmethod
+    def _clean_full_name(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
+
+    @field_validator("phone")
+    @classmethod
+    def _check_phone(cls, v: str) -> str:
+        return validate_strict_phone(v)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, v: Optional[str]) -> Optional[str]:
+        return validate_email_strict(v)
+
+    @field_validator("refund_bank_details")
+    @classmethod
+    def _check_refund_bank(cls, v: Optional[dict]) -> Optional[dict]:
+        if not v:
+            return v
+        cleaned = dict(v)
+        for key in ("account_number", "iban"):
+            if key in cleaned and cleaned[key] is not None and str(cleaned[key]).strip():
+                cleaned[key] = validate_account_or_iban(str(cleaned[key]))
+        return cleaned
+
 
 class UpdateTenantClientBody(BaseModel):
-    full_name: Optional[str] = Field(default=None, min_length=2, max_length=255)
-    phone: Optional[str] = Field(default=None, min_length=7, max_length=40)
-    email: Optional[str] = Field(default=None, max_length=255)
+    full_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    phone: Optional[str] = Field(default=None, min_length=7, max_length=32)
+    email: Optional[str] = Field(default=None, max_length=160)
     is_active: Optional[bool] = None
     vip_tier: Optional[str] = Field(default=None, max_length=30)
     client_category: Optional[ClientCategory] = None
     custom_category_label: Optional[str] = Field(default=None, max_length=100)
-    company_name: Optional[str] = Field(default=None, max_length=255)
-    tax_id: Optional[str] = Field(default=None, max_length=100)
-    national_id_or_cr: Optional[str] = Field(default=None, max_length=100)
-    billing_address: Optional[str] = None
-    notes: Optional[str] = None
+    company_name: Optional[str] = Field(default=None, max_length=120)
+    tax_id: Optional[str] = Field(default=None, max_length=60)
+    national_id_or_cr: Optional[str] = Field(default=None, max_length=60)
+    billing_address: Optional[str] = Field(default=None, max_length=500)
+    notes: Optional[str] = Field(default=None, max_length=2000)
     refund_bank_details: Optional[dict] = None
+
+    @field_validator("full_name")
+    @classmethod
+    def _clean_full_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
+
+    @field_validator("phone")
+    @classmethod
+    def _check_phone(cls, v: Optional[str]) -> Optional[str]:
+        return validate_optional_strict_phone(v)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, v: Optional[str]) -> Optional[str]:
+        return validate_email_strict(v)
+
+    @field_validator("refund_bank_details")
+    @classmethod
+    def _check_refund_bank(cls, v: Optional[dict]) -> Optional[dict]:
+        if not v:
+            return v
+        cleaned = dict(v)
+        for key in ("account_number", "iban"):
+            if key in cleaned and cleaned[key] is not None and str(cleaned[key]).strip():
+                cleaned[key] = validate_account_or_iban(str(cleaned[key]))
+        return cleaned
 
 
 class ResetClientPasswordBody(BaseModel):
-    new_password: str = Field(..., min_length=8)
+    new_password: str = Field(..., min_length=8, max_length=128)
 
 
 class ArchiveClientBody(BaseModel):
@@ -1791,6 +2182,9 @@ async def create_tenant_client(
             new_value={"client_id": str(user.id), "full_name": user.full_name, "phone": clean_phone},
         )
     )
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if tenant:
+        await CommsService.send_client_welcome(db, tenant, user, locale=user.preferred_lang or "ar")
     await db.commit()
     await db.refresh(user)
     return _serialize_client_row(user, cp)
@@ -2014,11 +2408,13 @@ async def update_tenant_client(
         raise HTTPException(status_code=400, detail="Tenant context required")
     user = (
         await db.execute(
-            select(User).where(
+            select(User)
+            .where(
                 User.id == client_id,
                 User.tenant_id == auth.tenant_id,
                 User.user_type.in_(CLIENT_USER_TYPES),
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if not user:
@@ -2099,11 +2495,13 @@ async def reset_tenant_client_password(
         raise HTTPException(status_code=400, detail="Tenant context required")
     user = (
         await db.execute(
-            select(User).where(
+            select(User)
+            .where(
                 User.id == client_id,
                 User.tenant_id == auth.tenant_id,
                 User.user_type.in_(CLIENT_USER_TYPES),
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if not user:
@@ -2134,15 +2532,29 @@ async def archive_one_time_client(
         raise HTTPException(status_code=400, detail="Tenant context required")
     user = (
         await db.execute(
-            select(User).where(
+            select(User)
+            .where(
                 User.id == client_id,
                 User.tenant_id == auth.tenant_id,
                 User.user_type.in_(CLIENT_USER_TYPES),
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="Client not found")
+
+    existing_cp = (
+        await db.execute(select(ClientProfile).where(ClientProfile.user_id == user.id).with_for_update())
+    ).scalar_one_or_none()
+    if existing_cp and existing_cp.is_archived:
+        return {
+            "status": "ARCHIVED",
+            "idempotent": True,
+            "client_id": str(user.id),
+            "archived_at": existing_cp.archived_at.isoformat() if existing_cp.archived_at else None,
+            "archive_reason": existing_cp.archive_reason,
+        }
 
     events = (
         await db.execute(
@@ -2222,20 +2634,24 @@ async def unarchive_client(
         raise HTTPException(status_code=400, detail="Tenant context required")
     user = (
         await db.execute(
-            select(User).where(
+            select(User)
+            .where(
                 User.id == client_id,
                 User.tenant_id == auth.tenant_id,
                 User.user_type.in_(CLIENT_USER_TYPES),
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="Client not found")
-    cp = (await db.execute(select(ClientProfile).where(ClientProfile.user_id == user.id))).scalar_one_or_none()
-    if cp:
-        cp.is_archived = False
-        cp.archived_at = None
-        cp.archived_by_id = None
+
+    cp = (await db.execute(select(ClientProfile).where(ClientProfile.user_id == user.id).with_for_update())).scalar_one_or_none()
+    if not cp or not cp.is_archived:
+        return {"status": "ACTIVE", "idempotent": True, "client_id": str(user.id)}
+    cp.is_archived = False
+    cp.archived_at = None
+    cp.archived_by_id = None
     db.add(
         AuditLog(
             tenant_id=auth.tenant_id,

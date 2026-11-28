@@ -4,16 +4,18 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import AuthContext, get_current_auth, require_roles, verify_event_access
+from app.core.validators import validate_optional_strict_phone
 from app.models.accounting import AccountingConfig, DepositStatus, Invoice, JournalEntry
 from app.models.base import utcnow
 from app.models.events import AuditLog, Event, EventStatus, GatePass
 from app.models.events_extensions import DamageInspection, EventContract, EventGuest, InspectionStatus, RsvpStatus
+from app.models.tenant import Tenant
 from app.models.users import StaffRole, User, UserType
 from app.services.accounting_service import DoubleEntryService
 from app.services.comms_service import CommsService
@@ -22,31 +24,53 @@ router = APIRouter(prefix="/api/v1", tags=["Tier 2: Contracts, Guests, Receipt V
 
 
 class SignContractBody(BaseModel):
-    signature_name: str
+    signature_name: str = Field(..., min_length=2, max_length=120)
 
 
 class AddGuestBody(BaseModel):
-    full_name: str
-    phone: Optional[str] = None
-    vip_tier: str = "STANDARD"
-    dietary_notes: Optional[str] = None
-    table_label: Optional[str] = None
+    full_name: str = Field(..., min_length=2, max_length=120)
+    phone: Optional[str] = Field(default=None, max_length=32)
+    vip_tier: str = Field(default="STANDARD", max_length=40)
+    dietary_notes: Optional[str] = Field(default=None, max_length=2000)
+    table_label: Optional[str] = Field(default=None, max_length=80)
+
+    @field_validator("full_name")
+    @classmethod
+    def _clean_full_name(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
+
+    @field_validator("phone")
+    @classmethod
+    def _check_phone(cls, v: Optional[str]) -> Optional[str]:
+        return validate_optional_strict_phone(v)
 
 
 class VerifyMilestoneBody(BaseModel):
-    payment_method: str = "KURAIMI_BANK"
+    payment_method: str = Field(default="KURAIMI_BANK", max_length=60)
     is_security_deposit: bool = False
-    reference: str = "Verified Transfer"
+    reference: str = Field(default="Verified Transfer", max_length=120)
 
 
 class DamageInspectionBody(BaseModel):
     status: InspectionStatus
-    deduction_amount: Decimal = Decimal("0.00")
+    deduction_amount: Decimal = Field(default=Decimal("0.00"), ge=0, allow_inf_nan=False)
     deduction_items: list[dict] = []
-    notes: Optional[str] = None
-    amendment_remarks: Optional[str] = None
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    amendment_remarks: Optional[str] = Field(default=None, max_length=2000)
     checklist_json: dict = {}
-    workflow_action: str = "FINALIZE"
+    workflow_action: str = Field(default="FINALIZE", max_length=40)
+
+    @field_validator("deduction_items")
+    @classmethod
+    def _check_deduction_items(cls, items: list[dict]) -> list[dict]:
+        for item in items:
+            amt = Decimal(str(item.get("amount", 0)))
+            if not amt.is_finite() or amt < 0:
+                raise ValueError("مبلغ الخصم يجب أن يكون أكبر من أو يساوي 0 | Deduction amount must be >= 0")
+        return items
 
 
 @router.get("/portal/events/{event_id}/contract")
@@ -61,14 +85,23 @@ async def get_event_contract(
 
     contract = (
         await db.execute(
-            select(EventContract).where(
+            select(EventContract)
+            .where(
                 EventContract.event_id == event_id,
                 EventContract.tenant_id == auth.tenant_id,
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
+    if contract.client_signed_at is not None:
+        return {
+            "status": "SIGNED",
+            "idempotent": True,
+            "contract_number": contract.contract_number,
+            "signed_at": contract.client_signed_at.isoformat(),
+        }
 
     return {
         "id": str(contract.id),
@@ -101,14 +134,23 @@ async def sign_event_contract(
 
     contract = (
         await db.execute(
-            select(EventContract).where(
+            select(EventContract)
+            .where(
                 EventContract.event_id == event_id,
                 EventContract.tenant_id == auth.tenant_id,
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
+    if contract.client_signed_at is not None:
+        return {
+            "status": "SIGNED",
+            "idempotent": True,
+            "contract_number": contract.contract_number,
+            "signed_at": contract.client_signed_at.isoformat(),
+        }
 
     contract.client_signed_at = utcnow()
     contract.client_signature_name = body.signature_name.strip()
@@ -124,16 +166,53 @@ async def sign_event_contract(
             new_value={"contract_number": contract.contract_number, "signed_by": contract.client_signature_name},
         )
     )
-    await CommsService.notify_and_whatsapp(
-        db,
-        auth.tenant_id,
-        title=f"تم توقيع العقد إلكترونياً · {contract.contract_number}",
-        content=f"وقّع العميل {contract.client_signature_name} العقد {contract.contract_number}.",
-        category="STATUS_UPDATE",
-        event_id=event_id,
-        recipient_user_id=None,
-        send_whatsapp=False,
+    tenant_row = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    ev_row = (await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id))).scalar_one_or_none()
+    if tenant_row:
+        await CommsService.notify_tenant_staff(
+            db,
+            tenant_row,
+            title=f"تم توقيع العقد إلكترونياً · {contract.contract_number}",
+            content=f"وقّع العميل {contract.client_signature_name} العقد {contract.contract_number} للفعالية {ev_row.event_code if ev_row else ''}.",
+            category="STATUS_UPDATE",
+            template_key="CONTRACT_SIGNED",
+            event_id=event_id,
+            send_whatsapp_alert=True,
+            send_email_alert=True,
+        )
+    else:
+        await CommsService.notify_and_whatsapp(
+            db,
+            auth.tenant_id,
+            title=f"تم توقيع العقد إلكترونياً · {contract.contract_number}",
+            content=f"وقّع العميل {contract.client_signature_name} العقد {contract.contract_number}.",
+            category="STATUS_UPDATE",
+            template_key="CONTRACT_SIGNED",
+            event_id=event_id,
+            recipient_user_id=None,
+            send_whatsapp=False,
+        )
+    client_row = (
+        (await db.execute(select(User).where(User.id == ev_row.primary_client_id))).scalar_one_or_none()
+        if ev_row
+        else None
     )
+    if client_row:
+        await CommsService.notify_and_whatsapp(
+            db,
+            auth.tenant_id,
+            title=f"تأكيد استلام توقيعك على العقد · {contract.contract_number}",
+            content=f"تم تسجيل توقيعك الإلكتروني على العقد {contract.contract_number}. رابط العقد PDF: /api/v1/exports/contracts/{event_id}/pdf",
+            category="STATUS_UPDATE",
+            template_key="CONTRACT_SIGNED",
+            event_id=event_id,
+            recipient_user_id=client_row.id,
+            recipient_phone=client_row.phone,
+            recipient_email=client_row.email,
+            send_whatsapp=True,
+            send_email=bool(client_row.email),
+            locale=client_row.preferred_lang or "ar",
+        )
     await db.commit()
     return {
         "status": "SIGNED",
@@ -213,6 +292,19 @@ async def add_guest_with_qr_pass(
         gate_pass_id=gate_pass.id,
     )
     db.add(guest)
+    if body.phone and body.phone.strip():
+        await CommsService.notify_and_whatsapp(
+            db,
+            auth.tenant_id,
+            title=f"تصريح دخول البوابة · {ev.event_code}",
+            content=f"مرحباً {guest.full_name}، تم إصدار تصريح الدخول ({gate_pass.pass_type}) للفعالية {ev.event_code}. رمز QR: {qr_token}",
+            category="GATE_PASS",
+            template_key="GATE_PASS_ISSUED",
+            event_id=ev.id,
+            recipient_phone=body.phone.strip(),
+            send_whatsapp=True,
+            create_in_app=False,
+        )
     await db.commit()
     return {"guest_id": str(guest.id), "qr_token": qr_token, "pass_type": gate_pass.pass_type}
 
@@ -342,6 +434,24 @@ async def submit_damage_inspection(
                 },
             )
         )
+        if action_mode == "SUBMIT_FOR_CLIENT_REVIEW":
+            client_rev = (await db.execute(select(User).where(User.id == ev.primary_client_id))).scalar_one_or_none()
+            if client_rev:
+                await CommsService.notify_and_whatsapp(
+                    db,
+                    auth.tenant_id,
+                    title=f"تقرير فحص ما بعد الفعالية بانتظار مراجعتك · {ev.event_code}",
+                    content=f"تم رفع تقرير فحص ما بعد الفعالية {ev.event_code} للمراجعة والاعتماد (إجمالي الخصم المقترح: {deduction:,.2f}).",
+                    category="DEPOSIT_INSPECTION",
+                    template_key="INSPECTION_COMPLETED",
+                    event_id=ev.id,
+                    recipient_user_id=client_rev.id,
+                    recipient_phone=client_rev.phone,
+                    recipient_email=client_rev.email,
+                    send_whatsapp=True,
+                    send_email=bool(client_rev.email),
+                    locale=client_rev.preferred_lang or "ar",
+                )
         await db.commit()
         return {
             "status": body.status.value,
@@ -425,10 +535,14 @@ async def submit_damage_inspection(
             title=f"اعتماد فحص ما بعد الفعالية · {ev.event_code}",
             content=f"تم اعتماد تقرير الفحص للفعالية {ev.event_code} ({body.status.value}) — إجمالي الخصم: {deduction:,.2f}.",
             category="DEPOSIT_INSPECTION",
+            template_key="INSPECTION_COMPLETED",
             event_id=ev.id,
             recipient_user_id=client.id,
             recipient_phone=client.phone,
+            recipient_email=client.email,
             send_whatsapp=True,
+            send_email=bool(client.email),
+            locale=client.preferred_lang or "ar",
         )
     await db.commit()
     return {

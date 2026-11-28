@@ -4,8 +4,10 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { FileDown, RefreshCw, Send, UtensilsCrossed } from 'lucide-react';
 import { apiFetch, downloadAuthorizedFile, getAccessToken } from '@/lib/api';
+import { useActionLock } from '@/hooks/useActionLock';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
+import { BackButton } from '@/components/ui/BackButton';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 
 interface BeoOrder {
@@ -28,41 +30,54 @@ export default function LiveBeoPage() {
 
   const [orders, setOrders] = useState<BeoOrder[]>([]);
   const [noteByEvent, setNoteByEvent] = useState<Record<string, string>>({});
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const { busy, runLocked } = useActionLock();
 
   const load = useCallback(async () => {
     if (!getAccessToken()) return;
+    setErrorMsg(null);
     try {
       const res = await apiFetch<{ orders: BeoOrder[] }>('/api/v1/ops/beo');
       setOrders(res.orders || []);
-    } catch {
-      // ignore if unauthenticated
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : isRtl ? 'تعذر تحميل أوامر التشغيل' : 'Failed to load BEO orders');
     }
-  }, []);
+  }, [isRtl]);
 
   useEffect(() => {
     load();
   }, [load]);
 
-  const sendInternalNote = async (eventId: string) => {
+  const sendInternalNote = (eventId: string) => {
     const content = (noteByEvent[eventId] || '').trim();
     if (!content) return;
-    await apiFetch(`/api/v1/events/${eventId}/messages`, {
-      method: 'POST',
-      body: { content, is_internal: true },
+    return runLocked(`note:${eventId}`, async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch(`/api/v1/events/${eventId}/messages`, {
+          method: 'POST',
+          body: { content, is_internal: true },
+        });
+        setNoteByEvent((prev) => ({ ...prev, [eventId]: '' }));
+        await load();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to send note');
+      }
     });
-    setNoteByEvent((prev) => ({ ...prev, [eventId]: '' }));
-    await load();
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen overflow-x-clip bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
       <AppHeader locale={locale} />
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-6">
-        <div className="flex items-center justify-between">
-          <SpotlightHeading as="h1" className="text-2xl">
-            <UtensilsCrossed className="me-2 inline h-6 w-6 text-[var(--brand-primary,#D4AF37)]" />
-            {isRtl ? 'أمر تشغيل الفعاليات الحي (Kitchen & Ops BEO)' : 'Live Kitchen & Ops BEO'}
-          </SpotlightHeading>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <BackButton locale={locale} />
+            <SpotlightHeading as="h1" className="text-2xl">
+              <UtensilsCrossed className="me-2 inline h-6 w-6 text-[var(--brand-primary,#D4AF37)]" />
+              {isRtl ? 'أمر تشغيل الفعاليات الحي (Kitchen & Ops BEO)' : 'Live Kitchen & Ops BEO'}
+            </SpotlightHeading>
+          </div>
           <button
             type="button"
             onClick={load}
@@ -72,6 +87,18 @@ export default function LiveBeoPage() {
             <span>{isRtl ? 'تحديث' : 'Refresh'}</span>
           </button>
         </div>
+
+        {errorMsg && (
+          <SpotlightCard className="border-rose-500/40 bg-rose-500/10 py-3 text-start text-xs text-rose-500">
+            {errorMsg}
+          </SpotlightCard>
+        )}
+
+        {orders.length === 0 && (
+          <SpotlightCard className="py-8 text-center text-xs text-slate-500">
+            {isRtl ? 'لا توجد أوامر تشغيل فعاليات حالياً.' : 'No active Kitchen & Ops BEO orders yet.'}
+          </SpotlightCard>
+        )}
 
         <div className="grid gap-5 md:grid-cols-2">
           {orders.map((ord) => (
@@ -113,7 +140,7 @@ export default function LiveBeoPage() {
 
               <div className="space-y-2 text-xs">
                 {ord.internal_notes.map((n) => (
-                  <div key={n.id} className="rounded bg-amber-500/10 px-2.5 py-1.5 text-amber-300">
+                  <div key={n.id} className="rounded bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-300">
                     <span className="font-bold">[{n.department || 'OPS'}]</span> {n.content}
                   </div>
                 ))}
@@ -126,8 +153,9 @@ export default function LiveBeoPage() {
                   />
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => sendInternalNote(ord.event_id)}
-                    className="min-h-[44px] rounded-lg border border-slate-300 px-3 dark:border-slate-700"
+                    className="min-h-[44px] rounded-lg border border-slate-300 px-3 disabled:opacity-50 dark:border-slate-700"
                   >
                     <Send className="h-4 w-4" />
                   </button>

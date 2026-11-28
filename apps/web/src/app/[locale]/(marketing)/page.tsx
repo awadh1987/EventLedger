@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import ThreeMonthBookingEngine from '@/components/booking/ThreeMonthBookingEngine';
 import { AppHeader } from '@/components/layout/AppHeader';
+import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownloadsSection';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { ApiError, apiFetch, tenantPath } from '@/lib/api';
 
@@ -194,13 +195,13 @@ export default function SaasMarketingLandingPage() {
   ];
 
   return (
-    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen bg-slate-50 dark:bg-slate-950">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 dark:bg-slate-950">
       <AppHeader locale={locale} title={tr('إيفنت ليدجر', 'EventLedger')} />
 
-      <main className="mx-auto max-w-7xl space-y-20 px-4 py-12 sm:px-6">
+      <main className="mx-auto max-w-7xl min-w-0 space-y-20 px-4 py-12 sm:px-6">
         {/* Hero Section + Public Document / QR Verification */}
         <section className="grid grid-cols-1 items-center gap-10 lg:grid-cols-2">
-          <div className="space-y-6 text-start">
+          <div className="min-w-0 space-y-6 text-start">
             <span className="inline-flex items-center gap-2 rounded-full border border-amber-500/40 bg-amber-500/10 px-4 py-1 text-xs font-bold text-amber-500 dark:text-amber-400">
               <Sparkles className="h-3.5 w-3.5" />
               <span>{tr('احجز قاعتك عبر أرقى المنشآت المسجلة', 'Instant Multi-Venue Availability & Reservation')}</span>
@@ -437,6 +438,9 @@ export default function SaasMarketingLandingPage() {
             })}
           </div>
         </section>
+
+        {/* Official Desktop (.exe) & Mobile (.apk) Releases */}
+        <NativeAppDownloadsSection locale={locale} mode="PLATFORM" />
 
         {/* Subtle Footer with Venue Owner Entry Point */}
         <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-8 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">

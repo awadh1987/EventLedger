@@ -3,9 +3,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
-import { CheckCircle2, CloudOff, QrCode, RefreshCw, ScanLine, Search, ShieldCheck, XCircle } from 'lucide-react';
+import { CheckCircle2, CloudOff, Loader2, QrCode, RefreshCw, ScanLine, Search, ShieldCheck, XCircle } from 'lucide-react';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { BackButton } from '@/components/ui/BackButton';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
@@ -50,7 +52,7 @@ export default function SecurityGatePage() {
   const isRtl = locale === 'ar';
   const { tenantSlug } = useAuthSession();
 
-  const [qrToken, setQrToken] = useState('QR-EVT-2026-1001-VIP01');
+  const [qrToken, setQrToken] = useState('');
   const [validationState, setValidationState] = useState<{
     tone: 'GREEN' | 'RED' | 'AMBER';
     title: string;
@@ -60,6 +62,14 @@ export default function SecurityGatePage() {
   const [passes, setPasses] = useState<ManifestPassRow[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [passFilter, setPassFilter] = useState<'ALL' | 'VIP_PASS' | 'GUEST_PASS' | 'VENDOR_PASS'>('ALL');
+  const { busy, isBusy, runLocked } = useActionLock();
+
+  useAutoDismiss(
+    validationState,
+    () => setValidationState(null),
+    4000,
+    validationState?.tone === 'GREEN'
+  );
 
   const syncManifest = useCallback(async (silent = false) => {
     if (!getAccessToken()) return;
@@ -98,77 +108,89 @@ export default function SecurityGatePage() {
     localStorage.setItem(QUEUE_KEY, JSON.stringify(next));
   };
 
-  const flushOfflineQueue = async () => {
+  const flushOfflineQueue = () => {
     if (queue.length === 0) return;
-    const res = await apiFetch<{ processed_count: number }>('/api/v1/sync/batch', {
-      method: 'POST',
-      body: { device_id: 'web-gate-01', mutations: queue },
-    });
-    persistQueue([]);
-    setValidationState({
-      tone: 'GREEN',
-      title: isRtl ? 'تمت المزامنة بنجاح' : 'Offline Queue Flushed',
-      detail: isRtl ? `تمت مزامنة ${res.processed_count} عملية` : `Synced ${res.processed_count} offline scans`,
-    });
-    await syncManifest(true);
-  };
-
-  const verifyToken = async (tokenToScan: string) => {
-    const clean = tokenToScan.trim();
-    if (!clean) return;
-    try {
-      const res = await apiFetch<{
-        result: string;
-        holder_name: string;
-        pass_type: string;
-        event_code: string;
-      }>('/api/v1/gate/check-in', { method: 'POST', body: { qr_token: clean } });
-
-      if (res.result === 'ADMITTED') {
+    return runLocked('gate-flush', async () => {
+      try {
+        const res = await apiFetch<{ processed_count: number }>('/api/v1/sync/batch', {
+          method: 'POST',
+          body: { device_id: 'web-gate-01', mutations: queue },
+        });
+        persistQueue([]);
         setValidationState({
           tone: 'GREEN',
-          title: isRtl ? 'تصريح صالح — تم السماح بالدخول' : 'VALID PASS — ADMITTED',
-          detail: `${res.holder_name} · ${res.pass_type} (${res.event_code})`,
+          title: isRtl ? 'تمت المزامنة بنجاح' : 'Offline Queue Flushed',
+          detail: isRtl ? `تمت مزامنة ${res.processed_count} عملية` : `Synced ${res.processed_count} offline scans`,
         });
-        setPasses((prev) =>
-          prev.map((p) => (p.qr_token === clean ? { ...p, is_checked_in: true } : p))
-        );
-      } else {
+        await syncManifest(true);
+      } catch (err) {
         setValidationState({
           tone: 'RED',
-          title:
-            res.result === 'ALREADY_CHECKED_IN'
-              ? isRtl
-                ? 'تم استخدام هذا التصريح مسبقاً'
-                : 'ALREADY CHECKED IN'
-              : res.result.startsWith('CLEARANCE_')
-                ? isRtl
-                  ? `التصريح غير مصرح به (${res.result})`
-                  : `CLEARANCE BLOCKED (${res.result})`
-                : res.result === 'OUTSIDE_WINDOW'
-                  ? isRtl
-                    ? 'خارج نافذة وقت الفعالية'
-                    : 'OUTSIDE VALID WINDOW'
-                  : isRtl
-                    ? 'تصريح غير صالح'
-                    : 'INVALID QR PASS',
-          detail: res.holder_name ? `${res.holder_name} (${res.event_code})` : clean,
+          title: isRtl ? 'تعذر مزامنة السجل' : 'Sync Failed',
+          detail: err instanceof Error ? err.message : 'Network error',
         });
       }
-    } catch {
-      const item: QueuedScan = {
-        mutation_id: `scan_${Date.now()}`,
-        action_type: 'GATE_QR_CHECKIN',
-        payload: { qr_token: clean },
-        recorded_at: new Date().toISOString(),
-      };
-      persistQueue([...queue, item]);
-      setValidationState({
-        tone: 'AMBER',
-        title: isRtl ? 'وضع عدم الاتصال — محفوظ للمزامنة' : 'OFFLINE QUEUED',
-        detail: clean,
-      });
-    }
+    });
+  };
+
+  const verifyToken = (tokenToScan: string) => {
+    const clean = tokenToScan.trim();
+    if (!clean) return;
+    return runLocked(`scan:${clean}`, async () => {
+      try {
+        const res = await apiFetch<{
+          result: string;
+          holder_name: string;
+          pass_type: string;
+          event_code: string;
+        }>('/api/v1/gate/check-in', { method: 'POST', body: { qr_token: clean } });
+
+        if (res.result === 'ADMITTED') {
+          setValidationState({
+            tone: 'GREEN',
+            title: isRtl ? 'تصريح صالح — تم السماح بالدخول' : 'VALID PASS — ADMITTED',
+            detail: `${res.holder_name} · ${res.pass_type} (${res.event_code})`,
+          });
+          setPasses((prev) =>
+            prev.map((p) => (p.qr_token === clean ? { ...p, is_checked_in: true } : p))
+          );
+        } else {
+          setValidationState({
+            tone: 'RED',
+            title:
+              res.result === 'ALREADY_CHECKED_IN'
+                ? isRtl
+                  ? 'تم استخدام هذا التصريح مسبقاً'
+                  : 'ALREADY CHECKED IN'
+                : res.result.startsWith('CLEARANCE_')
+                  ? isRtl
+                    ? `التصريح غير مصرح به (${res.result})`
+                    : `CLEARANCE BLOCKED (${res.result})`
+                  : res.result === 'OUTSIDE_WINDOW'
+                    ? isRtl
+                      ? 'خارج نافذة وقت الفعالية'
+                      : 'OUTSIDE VALID WINDOW'
+                    : isRtl
+                      ? 'تصريح غير صالح'
+                      : 'INVALID QR PASS',
+            detail: res.holder_name ? `${res.holder_name} (${res.event_code})` : clean,
+          });
+        }
+      } catch {
+        const item: QueuedScan = {
+          mutation_id: `scan_${Date.now()}`,
+          action_type: 'GATE_QR_CHECKIN',
+          payload: { qr_token: clean },
+          recorded_at: new Date().toISOString(),
+        };
+        persistQueue([...queue, item]);
+        setValidationState({
+          tone: 'AMBER',
+          title: isRtl ? 'وضع عدم الاتصال — محفوظ للمزامنة' : 'OFFLINE QUEUED',
+          detail: clean,
+        });
+      }
+    });
   };
 
   const scanWithCapacitor = async () => {
@@ -221,10 +243,10 @@ export default function SecurityGatePage() {
   };
 
   return (
-    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
       <AppHeader locale={locale} />
 
-      <main className="mx-auto max-w-5xl space-y-5 px-4 py-6 sm:px-6">
+      <main className="mx-auto max-w-5xl min-w-0 space-y-5 px-4 py-6 sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <BackButton locale={locale} fallbackHref={tenantPath(locale, tenantSlug, '/erp/dashboard')} />
@@ -254,10 +276,12 @@ export default function SecurityGatePage() {
             />
             <button
               type="button"
+              disabled={busy}
               onClick={() => verifyToken(qrToken)}
-              className="min-h-[48px] rounded-xl bg-[var(--brand-primary,#D4AF37)] text-sm font-bold text-slate-950"
+              className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl bg-[var(--brand-primary,#D4AF37)] text-sm font-bold text-slate-950 disabled:opacity-50"
             >
-              {isRtl ? 'تحقق ودخول' : 'Check In'}
+              {isBusy(`scan:${qrToken.trim()}`) && <Loader2 className="h-4 w-4 animate-spin" />}
+              <span>{isRtl ? 'تحقق ودخول' : 'Check In'}</span>
             </button>
             <button
               type="button"
@@ -312,10 +336,11 @@ export default function SecurityGatePage() {
             </button>
             <button
               type="button"
+              disabled={busy || queue.length === 0}
               onClick={flushOfflineQueue}
-              className="flex min-h-[40px] items-center gap-1 rounded-lg bg-slate-800 px-3 font-semibold text-white"
+              className="flex min-h-[40px] items-center gap-1 rounded-lg bg-slate-800 px-3 font-semibold text-white disabled:opacity-50"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${isBusy('gate-flush') ? 'animate-spin' : ''}`} />
               {isRtl ? 'مزامنة' : 'Flush'}
             </button>
           </div>

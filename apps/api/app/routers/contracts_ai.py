@@ -3,12 +3,13 @@ import uuid
 from decimal import Decimal
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.idempotency import IdempotencyGuard, extract_idempotency_key
 from app.core.security import AuthContext, get_current_auth, require_roles, verify_event_access
 from app.models.accounting import Invoice, PaymentMilestone
 from app.models.base import utcnow
@@ -122,24 +123,43 @@ def _serialize_contract(c: EventContract) -> dict:
 @router.post("/events/{event_id}/contract/generate-ai")
 async def generate_ai_contract(
     event_id: uuid.UUID,
+    request: Request,
     body: GenerateAiContractBody = GenerateAiContractBody(),
     auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, CONTRACT_AUTHOR_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    idem_key = extract_idempotency_key(request)
+    async with IdempotencyGuard(f"contracts.generate_ai:{auth.tenant_id}:{event_id}", idem_key) as guard:
+        if guard.replayed:
+            return guard.cached_response
+        res = await _execute_generate_ai_contract(event_id, body, auth, db)
+        return await guard.save(res)
 
+
+async def _execute_generate_ai_contract(
+    event_id: uuid.UUID,
+    body: GenerateAiContractBody,
+    auth: AuthContext,
+    db: AsyncSession,
+) -> dict:
+    assert auth.tenant_id is not None
     ev = (
-        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id))
+        await db.execute(
+            select(Event)
+            .where(Event.id == event_id, Event.tenant_id == auth.tenant_id)
+            .with_for_update()
+        )
     ).scalar_one_or_none()
     if not ev:
         raise HTTPException(status_code=404, detail="Event not found")
 
     existing = (
         await db.execute(
-            select(EventContract).where(
-                EventContract.event_id == event_id, EventContract.tenant_id == auth.tenant_id
-            )
+            select(EventContract)
+            .where(EventContract.event_id == event_id, EventContract.tenant_id == auth.tenant_id)
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if existing and existing.client_signed_at and not body.force_regenerate_unsigned:
@@ -316,12 +336,19 @@ async def generate_ai_contract(
             db,
             auth.tenant_id,
             title=f"مسودة العقد جاهزة للمراجعة · {contract.contract_number}",
-            content=f"تم إعداد مسودة عقد الفعالية {ev.event_code} بقيمة {total_amt:,.2f} {cur} عبر الذكاء الاصطناعي للمراجعة والتوقيع.",
+            content=(
+                f"تم إعداد مسودة عقد الفعالية {ev.event_code} بقيمة {total_amt:,.2f} {cur} عبر الذكاء الاصطناعي للمراجعة والتوقيع.\n"
+                f"رابط PDF: /api/v1/exports/contracts/{ev.id}/pdf"
+            ),
             category="CONTRACT_DRAFT",
+            template_key="CONTRACT_READY",
             event_id=ev.id,
             recipient_user_id=client.id,
             recipient_phone=client.phone,
+            recipient_email=client.email,
             send_whatsapp=True,
+            send_email=bool(client.email),
+            locale=client.preferred_lang or "ar",
         )
     await db.commit()
     await db.refresh(contract)
@@ -341,9 +368,9 @@ async def update_or_return_contract(
 
     contract = (
         await db.execute(
-            select(EventContract).where(
-                EventContract.event_id == event_id, EventContract.tenant_id == auth.tenant_id
-            )
+            select(EventContract)
+            .where(EventContract.event_id == event_id, EventContract.tenant_id == auth.tenant_id)
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if not contract:
@@ -369,16 +396,31 @@ async def update_or_return_contract(
                 new_value={"contract_number": contract.contract_number, "remarks": contract.amendment_remarks},
             )
         )
-        await CommsService.notify_and_whatsapp(
-            db,
-            auth.tenant_id,
-            title=f"طلب تعديل عقد · {ev.event_code}",
-            content=f"أعاد العميل عقد الفعالية {ev.event_code} للتعديل: {contract.amendment_remarks}",
-            category="AMENDMENT_REQUEST",
-            event_id=ev.id,
-            recipient_user_id=None,
-            send_whatsapp=False,
-        )
+        tenant_row = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+        if tenant_row:
+            await CommsService.notify_tenant_staff(
+                db,
+                tenant_row,
+                title=f"طلب تعديل عقد · {ev.event_code}",
+                content=f"أعاد العميل عقد الفعالية {ev.event_code} للتعديل: {contract.amendment_remarks}",
+                category="AMENDMENT_REQUEST",
+                template_key="CONTRACT_RETURNED",
+                event_id=ev.id,
+                send_whatsapp_alert=True,
+                send_email_alert=True,
+            )
+        else:
+            await CommsService.notify_and_whatsapp(
+                db,
+                auth.tenant_id,
+                title=f"طلب تعديل عقد · {ev.event_code}",
+                content=f"أعاد العميل عقد الفعالية {ev.event_code} للتعديل: {contract.amendment_remarks}",
+                category="AMENDMENT_REQUEST",
+                template_key="CONTRACT_RETURNED",
+                event_id=ev.id,
+                recipient_user_id=None,
+                send_whatsapp=False,
+            )
         await db.commit()
         await db.refresh(contract)
         return _serialize_contract(contract)
@@ -403,6 +445,24 @@ async def update_or_return_contract(
             new_value={"contract_number": contract.contract_number, "status": contract.status},
         )
     )
+    if contract.status in ("PENDING_REVIEW", "APPROVED"):
+        client = (await db.execute(select(User).where(User.id == ev.primary_client_id))).scalar_one_or_none()
+        if client:
+            await CommsService.notify_and_whatsapp(
+                db,
+                auth.tenant_id,
+                title=f"العقد جاهز للمراجعة والتوقيع · {contract.contract_number}",
+                content=f"تم تحديث عقد الفعالية {ev.event_code} ({contract.contract_number}) وهو جاهز للمراجعة والتوقيع.",
+                category="CONTRACT_DRAFT",
+                template_key="CONTRACT_READY",
+                event_id=ev.id,
+                recipient_user_id=client.id,
+                recipient_phone=client.phone,
+                recipient_email=client.email,
+                send_whatsapp=True,
+                send_email=bool(client.email),
+                locale=client.preferred_lang or "ar",
+            )
     await db.commit()
     await db.refresh(contract)
     return _serialize_contract(contract)
@@ -428,13 +488,15 @@ async def countersign_event_contract(
         raise HTTPException(status_code=404, detail="Event not found")
     contract = (
         await db.execute(
-            select(EventContract).where(
-                EventContract.event_id == event_id, EventContract.tenant_id == auth.tenant_id
-            )
+            select(EventContract)
+            .where(EventContract.event_id == event_id, EventContract.tenant_id == auth.tenant_id)
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
+    if contract.staff_countersigned_at is not None:
+        return {**_serialize_contract(contract), "idempotent": True}
 
     contract.staff_countersigned_at = utcnow()
     contract.staff_countersigned_by_id = auth.user.id
@@ -455,12 +517,19 @@ async def countersign_event_contract(
             db,
             auth.tenant_id,
             title=f"اعتماد العقد من الإدارة · {contract.contract_number}",
-            content=f"تم اعتماد وتوقيع عقد الفعالية {ev.event_code} من إدارة المنشأة.",
+            content=(
+                f"تم اعتماد وتوقيع عقد الفعالية {ev.event_code} من إدارة المنشأة.\n"
+                f"نسخة العقد PDF: /api/v1/exports/contracts/{ev.id}/pdf"
+            ),
             category="STATUS_UPDATE",
+            template_key="CONTRACT_COUNTERSIGNED",
             event_id=ev.id,
             recipient_user_id=client.id,
             recipient_phone=client.phone,
+            recipient_email=client.email,
             send_whatsapp=True,
+            send_email=bool(client.email),
+            locale=client.preferred_lang or "ar",
         )
     await db.commit()
     await db.refresh(contract)

@@ -4,50 +4,102 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import AuthContext, get_accessible_event_ids, get_current_auth, verify_event_access
+from app.core.idempotency import IdempotencyGuard, extract_idempotency_key
+from app.core.security import AuthContext, check_endpoint_rate_limit, get_accessible_event_ids, get_current_auth, verify_event_access
+from app.core.validators import (
+    validate_account_or_iban,
+    validate_email_strict,
+    validate_strict_phone,
+)
 from app.models.accounting import Invoice, PaymentMilestone
 from app.models.events import AuditLog, Event, EventStatus
 from app.models.events_extensions import DamageInspection, EventSecurityProfile
 from app.models.tenant import Tenant
-from app.models.users import ClientCategory, ClientProfile, DelegateRole, EventDelegate, User, UserType
+from app.models.users import ClientCategory, ClientProfile, DelegateRole, EventDelegate, StaffRole, User, UserType
 from app.models.venue import Hall
 from app.services.availability_service import AvailabilityService
 from app.services.comms_service import CommsService
+from app.services.payment_methods_service import PaymentMethodsService
 
 portal_router = APIRouter(prefix="/api/v1/portal", tags=["Client Account Control Panel"])
 
 
 class UpdateClientProfileBody(BaseModel):
-    full_name: Optional[str] = None
-    preferred_lang: Optional[str] = None
+    full_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    preferred_lang: Optional[str] = Field(default=None, max_length=10)
     is_2fa_enabled: Optional[bool] = None
     client_category: Optional[ClientCategory] = None
-    national_id_or_cr: Optional[str] = None
-    tax_id: Optional[str] = None
-    company_name: Optional[str] = None
-    billing_address: Optional[str] = None
+    national_id_or_cr: Optional[str] = Field(default=None, max_length=60)
+    tax_id: Optional[str] = Field(default=None, max_length=60)
+    company_name: Optional[str] = Field(default=None, max_length=120)
+    billing_address: Optional[str] = Field(default=None, max_length=500)
     refund_bank_details: Optional[dict] = None
+
+    @field_validator("full_name")
+    @classmethod
+    def _clean_full_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
+
+    @field_validator("refund_bank_details")
+    @classmethod
+    def _check_refund_bank(cls, v: Optional[dict]) -> Optional[dict]:
+        if not v:
+            return v
+        cleaned = dict(v)
+        for key in ("account_number", "iban"):
+            if key in cleaned and cleaned[key] is not None and str(cleaned[key]).strip():
+                cleaned[key] = validate_account_or_iban(str(cleaned[key]))
+        return cleaned
 
 
 class DelegateUserBody(BaseModel):
-    full_name: str
-    phone: str
-    email: Optional[str] = None
+    full_name: str = Field(..., min_length=2, max_length=120)
+    phone: str = Field(..., min_length=7, max_length=32)
+    email: Optional[str] = Field(default=None, max_length=160)
     delegate_role: DelegateRole
     permissions: dict
+
+    @field_validator("full_name")
+    @classmethod
+    def _clean_full_name(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
+
+    @field_validator("phone")
+    @classmethod
+    def _check_phone(cls, v: str) -> str:
+        return validate_strict_phone(v)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, v: Optional[str]) -> Optional[str]:
+        return validate_email_strict(v)
 
 
 @portal_router.get("/me")
 async def get_portal_me(auth: AuthContext = Depends(get_current_auth), db: AsyncSession = Depends(get_db)):
     cp = (await db.execute(select(ClientProfile).where(ClientProfile.user_id == auth.user.id))).scalar_one_or_none()
+    tenant = (
+        (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+        if auth.tenant_id
+        else None
+    )
+    t_settings = (tenant.settings or {}) if tenant else {}
     return {
         "user": {
             "id": str(auth.user.id),
@@ -71,6 +123,15 @@ async def get_portal_me(auth: AuthContext = Depends(get_current_auth), db: Async
                 "vip_tier": cp.vip_tier,
             }
             if cp
+            else None
+        ),
+        "tenant_payment_instructions": (
+            {
+                "ar": t_settings.get("payment_general_instructions_ar") or "",
+                "en": t_settings.get("payment_general_instructions_en") or "",
+                "currency": tenant.currency,
+            }
+            if tenant
             else None
         ),
     }
@@ -272,6 +333,7 @@ async def list_portal_events(auth: AuthContext = Depends(get_current_auth), db: 
                     else None
                 ),
                 "guest_count": ev.guest_count,
+                "client_phone": auth.user.phone,
                 "is_locked": ev.is_locked,
                 "closed_at": ev.closed_at.isoformat() if ev.closed_at else None,
                 "closing_remarks": ev.closing_remarks,
@@ -504,16 +566,37 @@ async def save_milestone_receipt(
     inv_row = (
         await db.execute(select(Invoice).where(Invoice.id == milestone.invoice_id, Invoice.tenant_id == milestone.tenant_id))
     ).scalar_one_or_none()
-    await CommsService.notify_and_whatsapp(
-        db,
-        milestone.tenant_id,
-        title=f"تم رفع إيصال دفع للمراجعة · {milestone.title[:40]}",
-        content=f"قام العميل برفع إيصال سداد ({milestone.amount_due}) وهو قيد المراجعة المحاسبية.",
-        category="PAYMENT_PROOF_UPLOADED",
-        event_id=inv_row.event_id if inv_row else None,
-        recipient_user_id=None,
-        send_whatsapp=False,
+    tenant_row = (await db.execute(select(Tenant).where(Tenant.id == milestone.tenant_id))).scalar_one_or_none()
+    ev_row = (
+        (await db.execute(select(Event).where(Event.id == inv_row.event_id, Event.tenant_id == milestone.tenant_id))).scalar_one_or_none()
+        if inv_row
+        else None
     )
+    if tenant_row:
+        await CommsService.notify_tenant_staff(
+            db,
+            tenant_row,
+            title=f"تم رفع إيصال دفع للمراجعة · {ev_row.event_code if ev_row else milestone.title[:30]}",
+            content=f"قام العميل برفع إيصال سداد ({milestone.amount_due} {tenant_row.currency}) للمراجعة المحاسبية ({milestone.title[:80]}).",
+            category="PAYMENT_PROOF_UPLOADED",
+            template_key="PAYMENT_RECEIPT_UPLOADED",
+            event_id=inv_row.event_id if inv_row else None,
+            roles={StaffRole.OWNER, StaffRole.ADMIN, StaffRole.FINANCE},
+            send_whatsapp_alert=True,
+            send_email_alert=True,
+        )
+    else:
+        await CommsService.notify_and_whatsapp(
+            db,
+            milestone.tenant_id,
+            title=f"تم رفع إيصال دفع للمراجعة · {milestone.title[:40]}",
+            content=f"قام العميل برفع إيصال سداد ({milestone.amount_due}) وهو قيد المراجعة المحاسبية.",
+            category="PAYMENT_PROOF_UPLOADED",
+            template_key="PAYMENT_RECEIPT_UPLOADED",
+            event_id=inv_row.event_id if inv_row else None,
+            recipient_user_id=None,
+            send_whatsapp=False,
+        )
     await db.commit()
     return {
         "status": "UNDER_REVIEW",
@@ -527,6 +610,7 @@ async def save_milestone_receipt(
 @portal_router.post("/milestones/{milestone_id}/receipt")
 async def upload_milestone_receipt(
     milestone_id: uuid.UUID,
+    request: Request,
     receipt: Optional[UploadFile] = File(default=None),
     file: Optional[UploadFile] = File(default=None),
     payment_method: Optional[str] = Form(default=None),
@@ -536,27 +620,35 @@ async def upload_milestone_receipt(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    check_endpoint_rate_limit(request, "milestones.receipt", max_requests=25, window_seconds=60)
     upload = receipt or file
     if upload is None:
         raise HTTPException(status_code=422, detail="receipt file is required")
-    milestone = (
-        await db.execute(
-            select(PaymentMilestone).where(
-                PaymentMilestone.id == milestone_id,
-                PaymentMilestone.tenant_id == auth.tenant_id,
+    idem_key = extract_idempotency_key(request)
+    async with IdempotencyGuard(f"portal.receipt:{auth.tenant_id}:{milestone_id}", idem_key) as guard:
+        if guard.replayed:
+            return guard.cached_response
+        milestone = (
+            await db.execute(
+                select(PaymentMilestone)
+                .where(
+                    PaymentMilestone.id == milestone_id,
+                    PaymentMilestone.tenant_id == auth.tenant_id,
+                )
+                .with_for_update()
             )
-        )
-    ).scalar_one_or_none()
-    if not milestone:
-        raise HTTPException(status_code=404, detail="Milestone not found")
-    if milestone.status == "PAID":
-        raise HTTPException(status_code=409, detail="Milestone is already verified and paid")
-    inv = (
-        await db.execute(select(Invoice).where(Invoice.id == milestone.invoice_id, Invoice.tenant_id == auth.tenant_id))
-    ).scalar_one_or_none()
-    if inv:
-        await verify_event_access(db, auth, inv.event_id, required_delegate_perm="canViewFinance")
-    return await save_milestone_receipt(db, milestone, upload, payment_method, transfer_reference, auth.user.id)
+        ).scalar_one_or_none()
+        if not milestone:
+            raise HTTPException(status_code=404, detail="Milestone not found")
+        if milestone.status == "PAID":
+            raise HTTPException(status_code=409, detail="This payment milestone has already been verified and settled.")
+        inv = (
+            await db.execute(select(Invoice).where(Invoice.id == milestone.invoice_id, Invoice.tenant_id == auth.tenant_id))
+        ).scalar_one_or_none()
+        if inv:
+            await verify_event_access(db, auth, inv.event_id, required_delegate_perm="canViewFinance")
+        res = await save_milestone_receipt(db, milestone, upload, payment_method, transfer_reference, auth.user.id)
+        return await guard.save(res)
 
 
 @portal_router.get("/milestones/{milestone_id}/receipt")
@@ -601,12 +693,6 @@ async def get_payment_accounts(auth: AuthContext = Depends(get_current_auth), db
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
     tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one()
-    accounts = (tenant.settings or {}).get("paymentAccounts")
-    if accounts:
-        return accounts
-    return [
-        {"method": "KURAIMI", "label_ar": "بنك الكريمي", "label_en": "Kuraimi Bank", "account_name": tenant.name, "account_number": "301234567"},
-        {"method": "JAIB", "label_ar": "محفظة جيب", "label_en": "Jaib Wallet", "account_name": tenant.name, "account_number": "770000001"},
-        {"method": "JAWALI", "label_ar": "محفظة جوالي", "label_en": "Jawali Wallet", "account_name": tenant.name, "account_number": "770000002"},
-        {"method": "ONECASH", "label_ar": "ون كاش", "label_en": "OneCash", "account_name": tenant.name, "account_number": "770000003"},
-    ]
+    methods = await PaymentMethodsService.ensure_tenant_payment_methods(db, tenant)
+    await db.commit()
+    return [PaymentMethodsService.serialize_tenant_method(m, tenant.name) for m in methods if m.is_active]

@@ -229,15 +229,15 @@ export function OutlookHallCalendar({
   const visibleDayHalls = hallFilter === 'ALL' ? halls : halls.filter((h) => h.id === hallFilter);
 
   return (
-    <SpotlightCard className="space-y-4 text-start">
+    <SpotlightCard className="w-full max-w-full min-w-0 space-y-4 text-start">
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <SpotlightHeading as="h2" className="flex items-center gap-2 text-lg">
-            <Calendar className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
+            <Calendar className="h-5 w-5 shrink-0 text-[var(--brand-primary,#D4AF37)]" />
             <span>{tr('الجدول والتقويم التفاعلي', 'Interactive Hall Schedule & Calendar')}</span>
           </SpotlightHeading>
-          <div className="flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-1.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-900">
+          <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-slate-300 bg-white px-1.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-900">
             <button
               type="button"
               onClick={() => shiftCursor(-1)}
@@ -349,7 +349,7 @@ export function OutlookHallCalendar({
 
       {/* MONTH VIEW (7-column weekday aligned Outlook grid) */}
       {calView === 'MONTH' && (
-        <div className="overflow-x-auto">
+        <div className="w-full max-w-full overflow-x-auto">
           <div className="min-w-[760px] overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800">
             <div className="grid grid-cols-7 border-b border-slate-200 bg-slate-100 text-center text-[11px] font-bold text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
               {WEEKDAY_HEADERS.map((wd) => (
@@ -398,7 +398,7 @@ export function OutlookHallCalendar({
 
       {/* WEEK VIEW (Outlook 7-day time grid 08:00 - 23:00 + owner/hall/title/status) */}
       {calView === 'WEEK' && (
-        <div className="overflow-x-auto">
+        <div className="w-full max-w-full overflow-x-auto">
           <div className="min-w-[820px] overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800">
             {/* Day Header Row */}
             <div className="grid grid-cols-8 border-b border-slate-200 bg-slate-100 text-xs dark:border-slate-800 dark:bg-slate-900">
@@ -460,7 +460,7 @@ export function OutlookHallCalendar({
 
       {/* DAY VIEW (Multi-Hall Time Grid) */}
       {calView === 'DAY' && (
-        <div className="overflow-x-auto">
+        <div className="w-full max-w-full overflow-x-auto">
           <div className="min-w-[640px] overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800">
             <div
               className="grid border-b border-slate-200 bg-slate-100 text-xs font-bold dark:border-slate-800 dark:bg-slate-900"

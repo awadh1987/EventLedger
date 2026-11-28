@@ -7,23 +7,44 @@ import {
   CalendarClock,
   Copy,
   Edit3,
+  Loader2,
   Package,
   Plus,
   RefreshCw,
+  Tag,
   Trash2,
   UtensilsCrossed,
+  Wallet,
 } from 'lucide-react';
-import { apiFetch, tenantPath } from '@/lib/api';
+import { apiFetch, getExplicitTenantSlugFromLocation, tenantPath } from '@/lib/api';
+import { PlatformWorkspaceSelectorCard } from '@/components/workspace/PlatformWorkspaceSelectorCard';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
+import { BackButton } from '@/components/ui/BackButton';
+import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { LookupSelect } from '@/components/ui/LookupSelect';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import type { HallInfo, RecordLifecycle } from '@/lib/types';
 
-type CatalogSection = 'HALLS' | 'CATERING' | 'INVENTORY' | 'PRICING_RULES';
+type CatalogSection = 'HALLS' | 'CATERING' | 'INVENTORY' | 'PRICING_RULES' | 'OFFERS';
+
+export interface StorefrontOfferRow {
+  id: string;
+  title_ar: string;
+  title_en: string;
+  description_ar?: string | null;
+  description_en?: string | null;
+  discount_percent?: number | null;
+  package_price?: number | null;
+  valid_until?: string | null;
+  badge_text?: string | null;
+}
 
 export interface CatalogInventoryRow {
   id: string;
   name: string;
+  name_ar?: string | null;
   category: string;
   total_stock: number;
   unit_addon_price: number;
@@ -72,13 +93,25 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
 
   const [section, setSection] = useState<CatalogSection>('HALLS');
+  const [tenantCurrency, setTenantCurrency] = useState<string>('YER');
   const [halls, setHalls] = useState<HallInfo[]>([]);
   const [catering, setCatering] = useState<CatalogCateringRow[]>([]);
   const [inventory, setInventory] = useState<CatalogInventoryRow[]>([]);
   const [rules, setRules] = useState<CatalogPricingRuleRow[]>([]);
+  const [offers, setOffers] = useState<StorefrontOfferRow[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, isBusy, runLocked } = useActionLock();
+
+  useAutoDismiss(notice, () => setNotice(null), 4000);
+  const [confirmDelete, setConfirmDelete] = useState<
+    | { kind: 'HALL'; item: HallInfo }
+    | { kind: 'CATERING'; id: string; label: string }
+    | { kind: 'INVENTORY'; item: CatalogInventoryRow }
+    | { kind: 'RULE'; id: string; label: string }
+    | { kind: 'OFFER'; id: string; label: string }
+    | null
+  >(null);
 
   // Hall form
   const [editingHallId, setEditingHallId] = useState<string | null>(null);
@@ -88,6 +121,10 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
     capacity_banquet: '300',
     capacity_theater: '500',
     base_price: '250000',
+    morning_price: '',
+    evening_price: '',
+    full_day_price: '',
+    combined_hall_rate_percent: '85',
     cleaning_buffer_minutes: '120',
     combinable_with_hall_id: '',
     lifecycle: 'ACTIVE' as RecordLifecycle,
@@ -107,6 +144,7 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
   const [editingInvId, setEditingInvId] = useState<string | null>(null);
   const [invForm, setInvForm] = useState({
     name: '',
+    name_ar: '',
     category: 'AUDIO_VISUAL',
     total_stock: '10',
     unit_addon_price: '25000',
@@ -125,23 +163,48 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
     is_active: true,
   });
 
+  // Promotional offer / package form
+  const [editingOfferId, setEditingOfferId] = useState<string | null>(null);
+  const [offerForm, setOfferForm] = useState({
+    title_ar: '',
+    title_en: '',
+    discount_percent: '',
+    package_price: '',
+    valid_until: '',
+    badge_text: '',
+    description_ar: '',
+    description_en: '',
+  });
+
+  const resolvedSlug = tenantSlug || getExplicitTenantSlugFromLocation() || '';
+
   const loadAll = useCallback(async () => {
+    if (!resolvedSlug) {
+      setError(null);
+      return;
+    }
     try {
-      const [h, c, i, r] = await Promise.all([
-        apiFetch<HallInfo[]>('/api/v1/venue/halls?include_inactive=true'),
-        apiFetch<CatalogCateringRow[]>('/api/v1/venue/catering?include_inactive=true'),
-        apiFetch<CatalogInventoryRow[]>('/api/v1/venue/inventory?include_inactive=true'),
-        apiFetch<CatalogPricingRuleRow[]>('/api/v1/venue/pricing-rules'),
+      const [h, c, i, r, ov, sf] = await Promise.all([
+        apiFetch<HallInfo[]>('/api/v1/venue/halls?include_inactive=true', {}, resolvedSlug),
+        apiFetch<CatalogCateringRow[]>('/api/v1/venue/catering?include_inactive=true', {}, resolvedSlug),
+        apiFetch<CatalogInventoryRow[]>('/api/v1/venue/inventory?include_inactive=true', {}, resolvedSlug),
+        apiFetch<CatalogPricingRuleRow[]>('/api/v1/venue/pricing-rules', {}, resolvedSlug),
+        apiFetch<{ currency?: string }>('/api/v1/tenant/overview', {}, resolvedSlug).catch(() => ({ currency: 'YER' })),
+        apiFetch<{ offers?: StorefrontOfferRow[] }>('/api/v1/erp/settings/storefront', {}, resolvedSlug).catch(() => ({
+          offers: [],
+        })),
       ]);
       setHalls(h);
       setCatering(c);
       setInventory(i);
       setRules(r);
+      if (ov?.currency) setTenantCurrency(ov.currency);
+      setOffers(sf?.offers || []);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : tr('تعذر تحميل الكتالوج', 'Failed to load catalog'));
     }
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [resolvedSlug]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     loadAll();
@@ -153,229 +216,290 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
     if (onCatalogChanged) await onCatalogChanged();
   };
 
-  const seedStarterCatalog = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await apiFetch<{ added?: Record<string, number> }>('/api/v1/venue/catalog/seed-defaults', {
-        method: 'POST',
-      });
-      await notifySync(
-        tr(
-          `تم تهيئة الكتالوج الافتراضي (+${res.added?.catering ?? 0} ضيافة، +${res.added?.inventory ?? 0} إضافات).`,
-          `Starter catalog ensured (+${res.added?.catering ?? 0} catering, +${res.added?.inventory ?? 0} inventory).`
-        )
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل تهيئة الكتالوج', 'Seed failed'));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const seedStarterCatalog = () =>
+    runLocked('seed-catalog', async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ added?: Record<string, number> }>('/api/v1/venue/catalog/seed-defaults', {
+          method: 'POST',
+        });
+        await notifySync(
+          tr(
+            `تم تهيئة الكتالوج الافتراضي (+${res.added?.catering ?? 0} ضيافة، +${res.added?.inventory ?? 0} إضافات).`,
+            `Starter catalog ensured (+${res.added?.catering ?? 0} catering, +${res.added?.inventory ?? 0} inventory).`
+          )
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل تهيئة الكتالوج', 'Seed failed'));
+      }
+    });
 
   // Hall handlers
-  const saveHall = async (e: React.FormEvent) => {
+  const saveHall = (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      const body = {
-        name: hallForm.name.trim(),
-        name_ar: hallForm.name_ar.trim(),
-        capacity_banquet: Number(hallForm.capacity_banquet) || 100,
-        capacity_theater: Number(hallForm.capacity_theater) || 150,
-        base_price: Number(hallForm.base_price) || 0,
-        cleaning_buffer_minutes: Number(hallForm.cleaning_buffer_minutes) || 120,
-        combinable_with_hall_id: hallForm.combinable_with_hall_id || null,
-        lifecycle: hallForm.lifecycle,
-      };
-      if (editingHallId) {
-        await apiFetch(`/api/v1/venue/halls/${editingHallId}`, { method: 'PATCH', body });
-        setEditingHallId(null);
-        await notifySync(tr('تم تحديث القاعة بنجاح.', 'Hall updated.'));
-      } else {
-        await apiFetch('/api/v1/venue/halls', { method: 'POST', body });
-        await notifySync(tr('تمت إضافة القاعة بنجاح.', 'Hall created.'));
+    return runLocked('save-hall', async () => {
+      setError(null);
+      try {
+        const optNum = (v: string) => (v.trim() === '' ? null : Number(v));
+        const body = {
+          name: hallForm.name.trim(),
+          name_ar: hallForm.name_ar.trim(),
+          capacity_banquet: Number(hallForm.capacity_banquet) || 100,
+          capacity_theater: Number(hallForm.capacity_theater) || 150,
+          base_price: Number(hallForm.base_price) || 0,
+          morning_price: optNum(hallForm.morning_price),
+          evening_price: optNum(hallForm.evening_price),
+          full_day_price: optNum(hallForm.full_day_price),
+          combined_hall_rate_percent:
+            hallForm.combined_hall_rate_percent.trim() === '' ? 85 : Number(hallForm.combined_hall_rate_percent),
+          cleaning_buffer_minutes: Number(hallForm.cleaning_buffer_minutes) || 120,
+          combinable_with_hall_id: hallForm.combinable_with_hall_id || null,
+          lifecycle: hallForm.lifecycle,
+        };
+        if (editingHallId) {
+          await apiFetch(`/api/v1/venue/halls/${editingHallId}`, { method: 'PATCH', body });
+          setEditingHallId(null);
+          await notifySync(tr('تم تحديث بيانات وتسعير القاعة بنجاح.', 'Hall pricing & details updated.'));
+        } else {
+          await apiFetch('/api/v1/venue/halls', { method: 'POST', body });
+          await notifySync(tr('تمت إضافة القاعة بنجاح.', 'Hall created.'));
+        }
+        setHallForm({
+          name: '',
+          name_ar: '',
+          capacity_banquet: '300',
+          capacity_theater: '500',
+          base_price: '250000',
+          morning_price: '',
+          evening_price: '',
+          full_day_price: '',
+          combined_hall_rate_percent: '85',
+          cleaning_buffer_minutes: '120',
+          combinable_with_hall_id: '',
+          lifecycle: 'ACTIVE',
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل حفظ القاعة', 'Failed to save hall'));
       }
-      setHallForm({
-        name: '',
-        name_ar: '',
-        capacity_banquet: '300',
-        capacity_theater: '500',
-        base_price: '250000',
-        cleaning_buffer_minutes: '120',
-        combinable_with_hall_id: '',
-        lifecycle: 'ACTIVE',
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل حفظ القاعة', 'Failed to save hall'));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
-  const deleteHall = async (h: HallInfo) => {
-    setBusy(true);
-    try {
-      const res = await apiFetch<{ status: string; events_count: number }>(`/api/v1/venue/halls/${h.id}`, {
-        method: 'DELETE',
-      });
-      await notifySync(
-        res.status === 'ARCHIVED_IN_USE'
-          ? tr(`القاعة مرتبطة بـ ${res.events_count} فعالية — تم أرشفتها بأمان.`, `Linked to ${res.events_count} event(s) — archived safely.`)
-          : tr('تم حذف القاعة غير المستخدمة.', 'Unused hall deleted.')
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('تعذر حذف القاعة', 'Hall delete failed'));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const deleteHall = (h: HallInfo) =>
+    runLocked(`del-hall:${h.id}`, async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ status: string; events_count: number }>(`/api/v1/venue/halls/${h.id}`, {
+          method: 'DELETE',
+        });
+        await notifySync(
+          res.status === 'ARCHIVED_IN_USE'
+            ? tr(`القاعة مرتبطة بـ ${res.events_count} فعالية — تم أرشفتها بأمان.`, `Linked to ${res.events_count} event(s) — archived safely.`)
+            : tr('تم حذف القاعة غير المستخدمة.', 'Unused hall deleted.')
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('تعذر حذف القاعة', 'Hall delete failed'));
+      }
+    });
 
   // Catering handlers
-  const saveCatering = async (e: React.FormEvent) => {
+  const saveCatering = (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      const body = {
-        name_ar: catForm.name_ar.trim(),
-        name_en: catForm.name_en.trim(),
-        price_per_guest: Number(catForm.price_per_guest) || 0,
-        cost_per_guest: Number(catForm.cost_per_guest) || 0,
-        lifecycle: catForm.lifecycle,
-      };
-      if (editingCatId) {
-        await apiFetch(`/api/v1/venue/catering/${editingCatId}`, { method: 'PATCH', body });
-        setEditingCatId(null);
-        await notifySync(tr('تم تحديث باقة الضيافة.', 'Catering package updated.'));
-      } else {
-        await apiFetch('/api/v1/venue/catering', { method: 'POST', body });
-        await notifySync(tr('تمت إضافة باقة الضيافة.', 'Catering package created.'));
+    return runLocked('save-catering', async () => {
+      setError(null);
+      try {
+        const body = {
+          name_ar: catForm.name_ar.trim(),
+          name_en: catForm.name_en.trim(),
+          price_per_guest: Number(catForm.price_per_guest) || 0,
+          cost_per_guest: Number(catForm.cost_per_guest) || 0,
+          lifecycle: catForm.lifecycle,
+        };
+        if (editingCatId) {
+          await apiFetch(`/api/v1/venue/catering/${editingCatId}`, { method: 'PATCH', body });
+          setEditingCatId(null);
+          await notifySync(tr('تم تحديث باقة الضيافة.', 'Catering package updated.'));
+        } else {
+          await apiFetch('/api/v1/venue/catering', { method: 'POST', body });
+          await notifySync(tr('تمت إضافة باقة الضيافة.', 'Catering package created.'));
+        }
+        setCatForm({ name_ar: '', name_en: '', price_per_guest: '5000', cost_per_guest: '2500', lifecycle: 'ACTIVE' });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل حفظ الضيافة', 'Failed to save catering'));
       }
-      setCatForm({ name_ar: '', name_en: '', price_per_guest: '5000', cost_per_guest: '2500', lifecycle: 'ACTIVE' });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل حفظ الضيافة', 'Failed to save catering'));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
-  const deleteCatering = async (id: string) => {
-    setBusy(true);
-    try {
-      await apiFetch(`/api/v1/venue/catering/${id}`, { method: 'DELETE' });
-      await notifySync(tr('تمت إزالة/أرشفة باقة الضيافة.', 'Catering item removed/archived.'));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل الحذف', 'Delete failed'));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const deleteCatering = (id: string) =>
+    runLocked(`del-catering:${id}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/venue/catering/${id}`, { method: 'DELETE' });
+        await notifySync(tr('تمت إزالة/أرشفة باقة الضيافة.', 'Catering item removed/archived.'));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل الحذف', 'Delete failed'));
+      }
+    });
 
   // Inventory handlers
-  const saveInventory = async (e: React.FormEvent) => {
+  const saveInventory = (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      const body = {
-        name: invForm.name.trim(),
-        category: invForm.category.trim().toUpperCase(),
-        total_stock: Number(invForm.total_stock) || 1,
-        unit_addon_price: Number(invForm.unit_addon_price) || 0,
-        lifecycle: invForm.lifecycle,
-      };
-      if (editingInvId) {
-        await apiFetch(`/api/v1/venue/inventory/${editingInvId}`, { method: 'PATCH', body });
-        setEditingInvId(null);
-        await notifySync(tr('تم تحديث صنف الإضافة.', 'Add-on item updated.'));
-      } else {
-        await apiFetch('/api/v1/venue/inventory', { method: 'POST', body });
-        await notifySync(tr('تمت إضافة صنف جديد للمخزون.', 'Add-on item created.'));
+    return runLocked('save-inventory', async () => {
+      setError(null);
+      try {
+        const parsedStock = Number.parseInt(invForm.total_stock, 10);
+        const body = {
+          name: invForm.name.trim(),
+          name_ar: invForm.name_ar.trim() || null,
+          category: invForm.category.trim().toUpperCase(),
+          total_stock: Number.isFinite(parsedStock) && parsedStock >= 0 ? parsedStock : 0,
+          unit_addon_price: Math.max(0, Number(invForm.unit_addon_price) || 0),
+          lifecycle: invForm.lifecycle,
+        };
+        if (editingInvId) {
+          await apiFetch(`/api/v1/venue/inventory/${editingInvId}`, { method: 'PATCH', body });
+          setEditingInvId(null);
+          await notifySync(tr('تم تحديث صنف الإضافة وتسعيرته.', 'Add-on item & pricing updated.'));
+        } else {
+          await apiFetch('/api/v1/venue/inventory', { method: 'POST', body });
+          await notifySync(tr('تمت إضافة صنف جديد للمخزون.', 'Add-on item created.'));
+        }
+        setInvForm({ name: '', name_ar: '', category: 'AUDIO_VISUAL', total_stock: '10', unit_addon_price: '25000', lifecycle: 'ACTIVE' });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل حفظ الصنف', 'Failed to save item'));
       }
-      setInvForm({ name: '', category: 'AUDIO_VISUAL', total_stock: '10', unit_addon_price: '25000', lifecycle: 'ACTIVE' });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل حفظ الصنف', 'Failed to save item'));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
-  const deleteInventory = async (row: CatalogInventoryRow) => {
-    setBusy(true);
-    try {
-      const res = await apiFetch<{ status: string; allocated_count: number }>(`/api/v1/venue/inventory/${row.id}`, {
-        method: 'DELETE',
-      });
-      await notifySync(
-        res.status === 'ARCHIVED_IN_USE'
-          ? tr(`الصنف مخصص في ${res.allocated_count} فعالية — تم أرشفته بأمان.`, `Allocated to ${res.allocated_count} event(s) — archived safely.`)
-          : tr('تم حذف الصنف غير المستخدم.', 'Unused item deleted.')
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل حذف الصنف', 'Delete failed'));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const deleteInventory = (row: CatalogInventoryRow) =>
+    runLocked(`del-inv:${row.id}`, async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ status: string; allocated_count: number }>(`/api/v1/venue/inventory/${row.id}`, {
+          method: 'DELETE',
+        });
+        await notifySync(
+          res.status === 'ARCHIVED_IN_USE'
+            ? tr(`الصنف مخصص في ${res.allocated_count} فعالية — تم أرشفته بأمان.`, `Allocated to ${res.allocated_count} event(s) — archived safely.`)
+            : tr('تم حذف الصنف غير المستخدم.', 'Unused item deleted.')
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل حذف الصنف', 'Delete failed'));
+      }
+    });
 
   // Pricing rule handlers
-  const saveRule = async (e: React.FormEvent) => {
+  const saveRule = (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      const body = {
-        name: ruleForm.name.trim(),
-        hall_id: ruleForm.hall_id || null,
-        days_of_week: ruleForm.days_of_week.length > 0 ? ruleForm.days_of_week : null,
-        start_date: ruleForm.start_date || null,
-        end_date: ruleForm.end_date || null,
-        multiplier: Number(ruleForm.multiplier) || 1.0,
-        is_active: ruleForm.is_active,
-      };
-      if (editingRuleId) {
-        await apiFetch(`/api/v1/venue/pricing-rules/${editingRuleId}`, { method: 'PATCH', body });
-        setEditingRuleId(null);
-        await notifySync(tr('تم تحديث قاعدة التسعير.', 'Pricing rule updated.'));
-      } else {
-        await apiFetch('/api/v1/venue/pricing-rules', { method: 'POST', body });
-        await notifySync(tr('تمت إضافة قاعدة التسعير.', 'Pricing rule created.'));
+    return runLocked('save-rule', async () => {
+      setError(null);
+      try {
+        const body = {
+          name: ruleForm.name.trim(),
+          hall_id: ruleForm.hall_id || null,
+          days_of_week: ruleForm.days_of_week,
+          start_date: ruleForm.start_date || null,
+          end_date: ruleForm.end_date || null,
+          multiplier: Number(ruleForm.multiplier) || 1.0,
+          is_active: ruleForm.is_active,
+        };
+        if (editingRuleId) {
+          await apiFetch(`/api/v1/venue/pricing-rules/${editingRuleId}`, { method: 'PATCH', body });
+          setEditingRuleId(null);
+          await notifySync(tr('تم تحديث قاعدة التسعير.', 'Pricing rule updated.'));
+        } else {
+          await apiFetch('/api/v1/venue/pricing-rules', { method: 'POST', body });
+          await notifySync(tr('تمت إضافة قاعدة التسعير.', 'Pricing rule created.'));
+        }
+        setRuleForm({ name: '', hall_id: '', days_of_week: [4, 5], start_date: '', end_date: '', multiplier: '1.25', is_active: true });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل حفظ قاعدة التسعير', 'Failed to save rule'));
       }
-      setRuleForm({ name: '', hall_id: '', days_of_week: [4, 5], start_date: '', end_date: '', multiplier: '1.25', is_active: true });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل حفظ قاعدة التسعير', 'Failed to save rule'));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
-  const toggleRuleActive = async (r: CatalogPricingRuleRow) => {
-    setBusy(true);
-    try {
-      await apiFetch(`/api/v1/venue/pricing-rules/${r.id}`, {
-        method: 'PATCH',
-        body: { is_active: !r.is_active },
-      });
-      await notifySync(tr('تم تحديث تفعيل قاعدة التسعير.', 'Rule activation updated.'));
-    } catch {
-      // ignore
-    } finally {
-      setBusy(false);
-    }
+  const toggleRuleActive = (r: CatalogPricingRuleRow) =>
+    runLocked(`toggle-rule:${r.id}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/venue/pricing-rules/${r.id}`, {
+          method: 'PATCH',
+          body: { is_active: !r.is_active },
+        });
+        await notifySync(tr('تم تحديث تفعيل قاعدة التسعير.', 'Rule activation updated.'));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل تحديث قاعدة التسعير', 'Failed to toggle pricing rule'));
+      }
+    });
+
+  const deleteRule = (id: string) =>
+    runLocked(`del-rule:${id}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/venue/pricing-rules/${id}`, { method: 'DELETE' });
+        await notifySync(tr('تم حذف قاعدة التسعير.', 'Pricing rule deleted.'));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل الحذف', 'Delete failed'));
+      }
+    });
+
+  const saveOffer = (e: React.FormEvent) => {
+    e.preventDefault();
+    return runLocked('save-offer', async () => {
+      setError(null);
+      try {
+        const draft: StorefrontOfferRow = {
+          id: editingOfferId || `${Date.now()}`,
+          title_ar: offerForm.title_ar.trim(),
+          title_en: offerForm.title_en.trim(),
+          discount_percent: offerForm.discount_percent ? Number(offerForm.discount_percent) : null,
+          package_price: offerForm.package_price ? Number(offerForm.package_price) : null,
+          valid_until: offerForm.valid_until || null,
+          badge_text: offerForm.badge_text.trim() || null,
+          description_ar: offerForm.description_ar.trim() || null,
+          description_en: offerForm.description_en.trim() || null,
+        };
+        const nextOffers = editingOfferId
+          ? offers.map((o) => (o.id === editingOfferId ? draft : o))
+          : [...offers, draft];
+        await apiFetch('/api/v1/erp/settings/storefront', { method: 'PUT', body: { offers: nextOffers } });
+        setEditingOfferId(null);
+        setOfferForm({
+          title_ar: '',
+          title_en: '',
+          discount_percent: '',
+          package_price: '',
+          valid_until: '',
+          badge_text: '',
+          description_ar: '',
+          description_en: '',
+        });
+        await notifySync(tr('تم حفظ العرض / الباقة الترويجية.', 'Promotional offer saved.'));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل حفظ العرض', 'Failed to save offer'));
+      }
+    });
   };
 
-  const deleteRule = async (id: string) => {
-    setBusy(true);
-    try {
-      await apiFetch(`/api/v1/venue/pricing-rules/${id}`, { method: 'DELETE' });
-      await notifySync(tr('تم حذف قاعدة التسعير.', 'Pricing rule deleted.'));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل الحذف', 'Delete failed'));
-    } finally {
-      setBusy(false);
-    }
+  const deleteOffer = (id: string) =>
+    runLocked(`del-offer:${id}`, async () => {
+      setError(null);
+      try {
+        const nextOffers = offers.filter((o) => o.id !== id);
+        await apiFetch('/api/v1/erp/settings/storefront', { method: 'PUT', body: { offers: nextOffers } });
+        await notifySync(tr('تم حذف العرض.', 'Offer removed.'));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل حذف العرض', 'Failed to delete offer'));
+      }
+    });
+
+  const executeConfirmDelete = async () => {
+    if (!confirmDelete) return;
+    if (confirmDelete.kind === 'HALL') await deleteHall(confirmDelete.item);
+    else if (confirmDelete.kind === 'CATERING') await deleteCatering(confirmDelete.id);
+    else if (confirmDelete.kind === 'INVENTORY') await deleteInventory(confirmDelete.item);
+    else if (confirmDelete.kind === 'RULE') await deleteRule(confirmDelete.id);
+    else if (confirmDelete.kind === 'OFFER') await deleteOffer(confirmDelete.id);
+    setConfirmDelete(null);
   };
 
   const invCategoryBars = useMemo(() => {
@@ -387,6 +511,10 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
   }, [inventory]);
 
   const maxBar = Math.max(1, ...invCategoryBars.map(([, c]) => c));
+
+  if (!resolvedSlug) {
+    return <PlatformWorkspaceSelectorCard locale={locale} mode="ERP_GUARD" />;
+  }
 
   return (
     <SpotlightCard className="space-y-5 text-start">
@@ -403,15 +531,25 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-lg border border-slate-300 bg-slate-100 px-2.5 py-1.5 font-mono text-[11px] font-bold dark:border-slate-700 dark:bg-slate-900">
+            {tr('عملة المنشأة:', 'Currency:')} {tenantCurrency}
+          </span>
           <button
             type="button"
             onClick={seedStarterCatalog}
             disabled={busy}
             className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-bold text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className={`h-3.5 w-3.5 ${isBusy('seed-catalog') ? 'animate-spin' : ''}`} />
             <span>{tr('تهيئة الباقات الافتراضية', 'Seed Starter Catalog')}</span>
           </button>
+          <Link
+            href={tenantPath(locale, tenantSlug, '/erp/settings/payments')}
+            className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 px-3 text-xs font-bold hover:border-amber-500 dark:border-slate-700"
+          >
+            <Wallet className="h-3.5 w-3.5" />
+            <span>{tr('حسابات وطرق الدفع', 'Payment Methods')}</span>
+          </Link>
           <Link
             href={tenantPath(locale, tenantSlug, '/erp/settings/lookups')}
             className="inline-flex min-h-[36px] items-center rounded-lg border border-slate-300 px-3 text-xs font-bold hover:border-amber-500 dark:border-slate-700"
@@ -439,6 +577,7 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
           { id: 'CATERING' as CatalogSection, icon: UtensilsCrossed, ar: `الضيافة (${catering.length})`, en: `Catering (${catering.length})` },
           { id: 'INVENTORY' as CatalogSection, icon: Package, ar: `المعدات والإضافات (${inventory.length})`, en: `Add-Ons (${inventory.length})` },
           { id: 'PRICING_RULES' as CatalogSection, icon: CalendarClock, ar: `قواعد التسعير (${rules.length})`, en: `Pricing Rules (${rules.length})` },
+          { id: 'OFFERS' as CatalogSection, icon: Tag, ar: `العروض والباقات (${offers.length})`, en: `Offers (${offers.length})` },
         ].map((tab) => {
           const Icon = tab.icon;
           const active = section === tab.id;
@@ -461,32 +600,164 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
       </div>
 
       {/* HALLS */}
-      {section === 'HALLS' && (
+      {section === 'HALLS' && (() => {
+        const hasExistingHall = halls.length >= 1;
+        const showMultiHallMerge = halls.length > 1;
+        const primaryHall = halls[0];
+        return (
         <div className="space-y-4">
-          <form onSubmit={saveHall} className="grid gap-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800 md:grid-cols-4">
-            <input required value={hallForm.name_ar} onChange={(e) => setHallForm({ ...hallForm, name_ar: e.target.value })} placeholder={tr('اسم القاعة بالعربية', 'Arabic Hall Name')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <input required value={hallForm.name} onChange={(e) => setHallForm({ ...hallForm, name: e.target.value })} placeholder="English Hall Name" className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <input type="number" min="1" required value={hallForm.capacity_banquet} onChange={(e) => setHallForm({ ...hallForm, capacity_banquet: e.target.value })} placeholder={tr('سعة الضيافة', 'Banquet Cap')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <input type="number" min="1" required value={hallForm.capacity_theater} onChange={(e) => setHallForm({ ...hallForm, capacity_theater: e.target.value })} placeholder={tr('سعة المسرح', 'Theater Cap')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <input type="number" min="0" step="0.01" required value={hallForm.base_price} onChange={(e) => setHallForm({ ...hallForm, base_price: e.target.value })} placeholder={tr('السعر الأساسي', 'Base Price')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <input type="number" min="0" value={hallForm.cleaning_buffer_minutes} onChange={(e) => setHallForm({ ...hallForm, cleaning_buffer_minutes: e.target.value })} placeholder={tr('دقائق التنظيف', 'Cleaning mins')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <select value={hallForm.lifecycle} onChange={(e) => setHallForm({ ...hallForm, lifecycle: e.target.value as RecordLifecycle })} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950">
-              <option value="ACTIVE">ACTIVE</option>
-              <option value="DRAFT">DRAFT</option>
-              <option value="ARCHIVED">ARCHIVED</option>
-            </select>
-            <div className="flex gap-2">
-              <button type="submit" disabled={busy} className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950">
-                <Plus className="h-3.5 w-3.5" />
-                <span>{editingHallId ? tr('تحديث', 'Update') : tr('إضافة قاعة', 'Add Hall')}</span>
-              </button>
-              {editingHallId && (
-                <button type="button" onClick={() => setEditingHallId(null)} className="rounded-lg border border-slate-300 px-2.5 text-xs dark:border-slate-700">
-                  {tr('إلغاء', 'Cancel')}
-                </button>
+          {hasExistingHall && !editingHallId ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/5 p-4">
+              <div className="space-y-1 text-xs">
+                <div className="font-bold text-slate-900 dark:text-white">
+                  {tr(
+                    'وضع القاعة الرئيسية الواحدة (مفعّل لهذه المنشأة)',
+                    'Single Primary Hall Workspace (1 Hall per Tenant)'
+                  )}
+                </div>
+                <p className="text-slate-600 dark:text-slate-400">
+                  {tr(
+                    'كل منشأة تضم قاعة رئيسية واحدة مع إمكانية تخصيص أسعار الفترة الصباحية والمسائية واليوم الكامل ومعرض الصور والفيديو.',
+                    'Each venue workspace operates a single primary hall with customizable Morning, Evening, and Full-Day slot rates plus rich photo & video showcase.'
+                  )}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {primaryHall && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingHallId(primaryHall.id);
+                      setHallForm({
+                        name: primaryHall.name,
+                        name_ar: primaryHall.name_ar,
+                        capacity_banquet: String(primaryHall.capacity_banquet),
+                        capacity_theater: String(primaryHall.capacity_theater),
+                        base_price: String(primaryHall.base_price),
+                        morning_price: primaryHall.morning_price != null ? String(primaryHall.morning_price) : '',
+                        evening_price: primaryHall.evening_price != null ? String(primaryHall.evening_price) : '',
+                        full_day_price: primaryHall.full_day_price != null ? String(primaryHall.full_day_price) : '',
+                        combined_hall_rate_percent: String(primaryHall.combined_hall_rate_percent ?? 85),
+                        cleaning_buffer_minutes: String(primaryHall.cleaning_buffer_minutes),
+                        combinable_with_hall_id: primaryHall.combinable_with_hall_id || '',
+                        lifecycle: primaryHall.lifecycle || 'ACTIVE',
+                      });
+                    }}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3.5 text-xs font-bold text-slate-950"
+                  >
+                    <Edit3 className="h-3.5 w-3.5" />
+                    <span>{tr('تعديل بيانات وتسعير القاعة', 'Edit Hall & Slot Pricing')}</span>
+                  </button>
+                )}
+                <Link
+                  href={tenantPath(locale, tenantSlug, '/erp/settings/media')}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-bold text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  <span>{tr('إدارة صور وفيديوهات القاعة', 'Manage Hall Photos & Videos')}</span>
+                </Link>
+              </div>
+            </div>
+          ) : (
+          <form onSubmit={saveHall} className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+            <div className="grid gap-3 md:grid-cols-4">
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('اسم القاعة (عربي)', 'Arabic Name')}</label>
+                <input required minLength={2} maxLength={120} value={hallForm.name_ar} onChange={(e) => setHallForm({ ...hallForm, name_ar: e.target.value })} placeholder={tr('اسم القاعة بالعربية', 'Arabic Hall Name')} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('اسم القاعة (إنجليزي)', 'English Name')}</label>
+                <input required minLength={2} maxLength={120} dir="ltr" value={hallForm.name} onChange={(e) => setHallForm({ ...hallForm, name: e.target.value })} placeholder="English Hall Name" className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr(`السعر الأساسي (${tenantCurrency})`, `Base Price (${tenantCurrency})`)}</label>
+                <input type="number" min="0" step="0.01" required value={hallForm.base_price} onChange={(e) => setHallForm({ ...hallForm, base_price: e.target.value })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('دقائق هامش التنظيف', 'Cleaning Buffer (min)')}</label>
+                <input type="number" min="0" value={hallForm.cleaning_buffer_minutes} onChange={(e) => setHallForm({ ...hallForm, cleaning_buffer_minutes: e.target.value })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr(`سعر الفترة الصباحية (${tenantCurrency})`, `Morning Rate (${tenantCurrency})`)}</label>
+                <input type="number" min="0" step="0.01" value={hallForm.morning_price} onChange={(e) => setHallForm({ ...hallForm, morning_price: e.target.value })} placeholder={tr('افتراضي = الأساسي', 'Optional = Base')} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr(`سعر الفترة المسائية (${tenantCurrency})`, `Evening Rate (${tenantCurrency})`)}</label>
+                <input type="number" min="0" step="0.01" value={hallForm.evening_price} onChange={(e) => setHallForm({ ...hallForm, evening_price: e.target.value })} placeholder={tr('افتراضي = الأساسي', 'Optional = Base')} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr(`سعر اليوم الكامل (${tenantCurrency})`, `Full-Day Rate (${tenantCurrency})`)}</label>
+                <input type="number" min="0" step="0.01" value={hallForm.full_day_price} onChange={(e) => setHallForm({ ...hallForm, full_day_price: e.target.value })} placeholder={tr('افتراضي = الأساسي', 'Optional = Base')} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+              </div>
+              {showMultiHallMerge && (
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('نسبة دمج القاعة (%)', 'Combined Rate (%)')}</label>
+                  <input type="number" min="0" max="200" step="0.5" value={hallForm.combined_hall_rate_percent} onChange={(e) => setHallForm({ ...hallForm, combined_hall_rate_percent: e.target.value })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+                </div>
               )}
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('سعة الضيافة / المسرح', 'Banquet / Theater Cap')}</label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input type="number" min="10" required value={hallForm.capacity_banquet} onChange={(e) => setHallForm({ ...hallForm, capacity_banquet: e.target.value })} placeholder={tr('ضيافة', 'Banquet')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+                  <input type="number" min="10" required value={hallForm.capacity_theater} onChange={(e) => setHallForm({ ...hallForm, capacity_theater: e.target.value })} placeholder={tr('مسرح', 'Theater')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+                </div>
+              </div>
+              {showMultiHallMerge && (
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('القاعة القابلة للدمج معها', 'Combinable Partner Hall')}</label>
+                  <select value={hallForm.combinable_with_hall_id} onChange={(e) => setHallForm({ ...hallForm, combinable_with_hall_id: e.target.value })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950">
+                    <option value="">{tr('لا يوجد دمج', 'None')}</option>
+                    {halls
+                      .filter((h) => h.id !== editingHallId)
+                      .map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {isRtl ? h.name_ar : h.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('حالة القاعة', 'Lifecycle')}</label>
+                <select value={hallForm.lifecycle} onChange={(e) => setHallForm({ ...hallForm, lifecycle: e.target.value as RecordLifecycle })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950">
+                  <option value="ACTIVE">ACTIVE</option>
+                  <option value="DRAFT">DRAFT</option>
+                  <option value="ARCHIVED">ARCHIVED</option>
+                </select>
+              </div>
+              <div className="flex items-end gap-2">
+                <button type="submit" disabled={busy} className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950">
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{editingHallId ? tr('حفظ التعديل', 'Update Hall') : tr('إنشاء القاعة الرئيسية', 'Create Primary Hall')}</span>
+                </button>
+                {editingHallId && (
+                  <BackButton
+                    locale={locale}
+                    showLabel
+                    labelAr="رجوع"
+                    labelEn="Back"
+                    onClick={() => {
+                      setEditingHallId(null);
+                      setHallForm({
+                        name: '',
+                        name_ar: '',
+                        capacity_banquet: '300',
+                        capacity_theater: '500',
+                        base_price: '250000',
+                        morning_price: '',
+                        evening_price: '',
+                        full_day_price: '',
+                        combined_hall_rate_percent: '85',
+                        cleaning_buffer_minutes: '120',
+                        combinable_with_hall_id: '',
+                        lifecycle: 'ACTIVE',
+                      });
+                    }}
+                  />
+                )}
+              </div>
             </div>
           </form>
+          )}
 
           <ResponsiveDataList
             data={halls}
@@ -494,8 +765,24 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
             mobileCardHeader={(r) => (isRtl ? r.name_ar : r.name)}
             columns={[
               { key: 'name', headerAr: 'القاعة', headerEn: 'Hall', render: (r) => <div className="text-xs"><div className="font-bold">{r.name_ar}</div><div className="text-slate-500">{r.name}</div></div> },
-              { key: 'cap', headerAr: 'السعة', headerEn: 'Capacity', render: (r) => <span className="font-mono text-xs">{r.capacity_banquet} / {r.capacity_theater}</span> },
-              { key: 'price', headerAr: 'السعر الأساسي', headerEn: 'Base Price', render: (r) => <span className="font-mono text-xs">{Number(r.base_price).toLocaleString()}</span> },
+              { key: 'cap', headerAr: 'السعة / التنظيف', headerEn: 'Capacity / Buffer', render: (r) => <div className="text-xs"><span className="font-mono">{r.capacity_banquet} / {r.capacity_theater}</span><div className="text-[10px] text-slate-500">{tr('تنظيف:', 'Buffer:')} {r.cleaning_buffer_minutes}m</div></div> },
+              {
+                key: 'price',
+                headerAr: `التسعير (${tenantCurrency})`,
+                headerEn: `Pricing (${tenantCurrency})`,
+                render: (r) => (
+                  <div dir="ltr" className="space-y-0.5 font-mono text-[11px]">
+                    <div className="font-bold">{Number(r.base_price).toLocaleString()} {tenantCurrency}</div>
+                    {(r.morning_price != null || r.evening_price != null || r.full_day_price != null) && (
+                      <div className="text-[10px] text-slate-500">
+                        {r.morning_price != null ? `AM:${Number(r.morning_price).toLocaleString()} ` : ''}
+                        {r.evening_price != null ? `PM:${Number(r.evening_price).toLocaleString()} ` : ''}
+                        {r.full_day_price != null ? `FD:${Number(r.full_day_price).toLocaleString()}` : ''}
+                      </div>
+                    )}
+                  </div>
+                ),
+              },
               { key: 'events', headerAr: 'الفعاليات', headerEn: 'Events', render: (r) => <span className="font-mono text-xs">{r.events_count ?? 0}</span> },
               {
                 key: 'life',
@@ -503,10 +790,18 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                 headerEn: 'Lifecycle',
                 render: (r) => (
                   <select
+                    disabled={busy}
                     value={r.lifecycle || 'ACTIVE'}
-                    onChange={async (e) => {
-                      await apiFetch(`/api/v1/venue/halls/${r.id}`, { method: 'PATCH', body: { lifecycle: e.target.value } });
-                      await notifySync(tr('تم تحديث حالة القاعة.', 'Hall lifecycle updated.'));
+                    onChange={(e) => {
+                      const nextLife = e.target.value;
+                      void runLocked(`life-hall:${r.id}`, async () => {
+                        try {
+                          await apiFetch(`/api/v1/venue/halls/${r.id}`, { method: 'PATCH', body: { lifecycle: nextLife } });
+                          await notifySync(tr('تم تحديث حالة القاعة.', 'Hall lifecycle updated.'));
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : tr('فشل تحديث الحالة', 'Update failed'));
+                        }
+                      });
                     }}
                     className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
                   >
@@ -532,6 +827,10 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                           capacity_banquet: String(r.capacity_banquet),
                           capacity_theater: String(r.capacity_theater),
                           base_price: String(r.base_price),
+                          morning_price: r.morning_price != null ? String(r.morning_price) : '',
+                          evening_price: r.evening_price != null ? String(r.evening_price) : '',
+                          full_day_price: r.full_day_price != null ? String(r.full_day_price) : '',
+                          combined_hall_rate_percent: String(r.combined_hall_rate_percent ?? 85),
                           cleaning_buffer_minutes: String(r.cleaning_buffer_minutes),
                           combinable_with_hall_id: r.combinable_with_hall_id || '',
                           lifecycle: r.lifecycle || 'ACTIVE',
@@ -541,7 +840,7 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                     >
                       <Edit3 className="h-3.5 w-3.5" />
                     </button>
-                    <button type="button" onClick={() => deleteHall(r)} className="rounded border border-rose-500/30 p-1 text-rose-500">
+                    <button type="button" disabled={busy} onClick={() => setConfirmDelete({ kind: 'HALL', item: r })} className="rounded border border-rose-500/30 p-1 text-rose-500 disabled:opacity-50">
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -550,25 +849,44 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
             ]}
           />
         </div>
-      )}
+        );
+      })()}
 
       {/* CATERING */}
       {section === 'CATERING' && (
         <div className="space-y-4">
-          <form onSubmit={saveCatering} className="grid gap-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800 md:grid-cols-5">
-            <input required value={catForm.name_ar} onChange={(e) => setCatForm({ ...catForm, name_ar: e.target.value })} placeholder={tr('اسم الباقة بالعربية', 'Arabic Package Name')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <input required value={catForm.name_en} onChange={(e) => setCatForm({ ...catForm, name_en: e.target.value })} placeholder="English Package Name" className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <input type="number" min="0" step="0.01" required value={catForm.price_per_guest} onChange={(e) => setCatForm({ ...catForm, price_per_guest: e.target.value })} placeholder={tr('سعر الفرد', 'Price/Guest')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <input type="number" min="0" step="0.01" value={catForm.cost_per_guest} onChange={(e) => setCatForm({ ...catForm, cost_per_guest: e.target.value })} placeholder={tr('التكلفة/الفرد', 'Cost/Guest')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <div className="flex gap-2">
-              <button type="submit" disabled={busy} className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950">
+          <form onSubmit={saveCatering} className="grid gap-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800 md:grid-cols-6">
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('اسم الباقة (عربي)', 'Package AR')}</label>
+              <input required minLength={2} maxLength={120} value={catForm.name_ar} onChange={(e) => setCatForm({ ...catForm, name_ar: e.target.value })} placeholder={tr('اسم الباقة بالعربية', 'Arabic Package Name')} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('اسم الباقة (إنجليزي)', 'Package EN')}</label>
+              <input required minLength={2} maxLength={120} dir="ltr" value={catForm.name_en} onChange={(e) => setCatForm({ ...catForm, name_en: e.target.value })} placeholder="English Package Name" className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr(`سعر الضيف (${tenantCurrency})`, `Price/Guest (${tenantCurrency})`)}</label>
+              <input type="number" min="0" step="0.01" required value={catForm.price_per_guest} onChange={(e) => setCatForm({ ...catForm, price_per_guest: e.target.value })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr(`التكلفة/ضيف (${tenantCurrency})`, `Cost/Guest (${tenantCurrency})`)}</label>
+              <input type="number" min="0" step="0.01" value={catForm.cost_per_guest} onChange={(e) => setCatForm({ ...catForm, cost_per_guest: e.target.value })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('الحالة', 'Lifecycle')}</label>
+              <select value={catForm.lifecycle} onChange={(e) => setCatForm({ ...catForm, lifecycle: e.target.value as RecordLifecycle })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950">
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="DRAFT">DRAFT</option>
+                <option value="ARCHIVED">ARCHIVED</option>
+              </select>
+            </div>
+            <div className="flex items-end gap-2">
+              <button type="submit" disabled={busy} className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950">
                 <Plus className="h-3.5 w-3.5" />
                 <span>{editingCatId ? tr('حفظ', 'Save') : tr('إضافة', 'Add')}</span>
               </button>
               {editingCatId && (
-                <button type="button" onClick={() => setEditingCatId(null)} className="rounded-lg border border-slate-300 px-2.5 text-xs dark:border-slate-700">
-                  {tr('إلغاء', 'Cancel')}
-                </button>
+                <BackButton locale={locale} showLabel labelAr="رجوع" labelEn="Back" onClick={() => setEditingCatId(null)} />
               )}
             </div>
           </form>
@@ -579,18 +897,26 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
             mobileCardHeader={(r) => (isRtl ? r.name_ar : r.name_en)}
             columns={[
               { key: 'name', headerAr: 'الباقة', headerEn: 'Package', render: (r) => <div className="text-xs"><div className="font-bold">{r.name_ar}</div><div className="text-slate-500">{r.name_en}</div></div> },
-              { key: 'price', headerAr: 'سعر الضيف', headerEn: 'Price / Guest', render: (r) => <span className="font-mono text-xs">{Number(r.price_per_guest).toLocaleString()}</span> },
-              { key: 'cost', headerAr: 'التكلفة', headerEn: 'Cost / Guest', render: (r) => <span className="font-mono text-xs">{Number(r.cost_per_guest).toLocaleString()}</span> },
+              { key: 'price', headerAr: `سعر الضيف (${tenantCurrency})`, headerEn: `Price / Guest`, render: (r) => <span dir="ltr" className="font-mono text-xs font-bold">{Number(r.price_per_guest).toLocaleString()} {tenantCurrency}</span> },
+              { key: 'cost', headerAr: 'التكلفة والهامش', headerEn: 'Cost & Margin', render: (r) => <div dir="ltr" className="font-mono text-xs"><span>{Number(r.cost_per_guest).toLocaleString()}</span> <span className="text-[10px] text-emerald-600">(+{(Number(r.price_per_guest) - Number(r.cost_per_guest)).toLocaleString()})</span></div> },
               {
                 key: 'life',
                 headerAr: 'الحالة',
                 headerEn: 'Lifecycle',
                 render: (r) => (
                   <select
+                    disabled={busy}
                     value={r.lifecycle}
-                    onChange={async (e) => {
-                      await apiFetch(`/api/v1/venue/catering/${r.id}`, { method: 'PATCH', body: { lifecycle: e.target.value } });
-                      await notifySync(tr('تم تحديث حالة الضيافة.', 'Catering lifecycle updated.'));
+                    onChange={(e) => {
+                      const nextLife = e.target.value;
+                      void runLocked(`life-cat:${r.id}`, async () => {
+                        try {
+                          await apiFetch(`/api/v1/venue/catering/${r.id}`, { method: 'PATCH', body: { lifecycle: nextLife } });
+                          await notifySync(tr('تم تحديث حالة الضيافة.', 'Catering lifecycle updated.'));
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : tr('فشل التحديث', 'Update failed'));
+                        }
+                      });
                     }}
                     className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
                   >
@@ -638,7 +964,7 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                     >
                       <Copy className="h-3.5 w-3.5" />
                     </button>
-                    <button type="button" onClick={() => deleteCatering(r.id)} className="rounded border border-rose-500/30 p-1 text-rose-500">
+                    <button type="button" disabled={busy} onClick={() => setConfirmDelete({ kind: 'CATERING', id: r.id, label: isRtl ? r.name_ar : r.name_en })} className="rounded border border-rose-500/30 p-1 text-rose-500 disabled:opacity-50">
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -668,34 +994,53 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
             </div>
           )}
 
-          <form onSubmit={saveInventory} className="grid gap-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800 md:grid-cols-5">
-            <input required value={invForm.name} onChange={(e) => setInvForm({ ...invForm, name: e.target.value })} placeholder={tr('اسم الصنف / الإضافة', 'Add-on / Equipment Name')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <LookupSelect
-              category="INVENTORY_CATEGORY"
-              value={invForm.category}
-              onChange={(v) => setInvForm({ ...invForm, category: v })}
-              locale={locale}
-              allowOther
-              allowPromote
-              required
-              fallbackOptions={[
-                { value: 'AUDIO_VISUAL', labelAr: 'صوتيات ومرئيات', labelEn: 'Audio / Visual' },
-                { value: 'DECOR', labelAr: 'ديكور وكوشة', labelEn: 'Decor & Stage' },
-                { value: 'FURNITURE', labelAr: 'أثاث وطاولات', labelEn: 'Furniture' },
-              ]}
-              className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
-            />
-            <input type="number" min="0" required value={invForm.total_stock} onChange={(e) => setInvForm({ ...invForm, total_stock: e.target.value })} placeholder={tr('الكمية المتاحة', 'Stock')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <input type="number" min="0" step="0.01" required value={invForm.unit_addon_price} onChange={(e) => setInvForm({ ...invForm, unit_addon_price: e.target.value })} placeholder={tr('سعر الإضافة', 'Unit Price')} className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
-            <div className="flex gap-2">
-              <button type="submit" disabled={busy} className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950">
+          <form onSubmit={saveInventory} className="grid gap-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800 md:grid-cols-6">
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('اسم الصنف (إنجليزي/عام)', 'Item Name')}</label>
+              <input required minLength={2} maxLength={120} value={invForm.name} onChange={(e) => setInvForm({ ...invForm, name: e.target.value })} placeholder={tr('اسم الصنف / الإضافة', 'Add-on / Equipment Name')} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('الاسم العربي (اختياري)', 'Arabic Name')}</label>
+              <input maxLength={120} value={invForm.name_ar} onChange={(e) => setInvForm({ ...invForm, name_ar: e.target.value })} placeholder={tr('الاسم بالعربية للعرض', 'Arabic display name')} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('الفئة', 'Category')}</label>
+              <LookupSelect
+                category="INVENTORY_CATEGORY"
+                value={invForm.category}
+                onChange={(v) => setInvForm({ ...invForm, category: v })}
+                locale={locale}
+                allowOther
+                allowPromote
+                required
+                fallbackOptions={[
+                  { value: 'AUDIO_VISUAL', labelAr: 'صوتيات ومرئيات', labelEn: 'Audio / Visual' },
+                  { value: 'DECOR', labelAr: 'ديكور وكوشة', labelEn: 'Decor & Stage' },
+                  { value: 'FURNITURE', labelAr: 'أثاث وطاولات', labelEn: 'Furniture' },
+                ]}
+                className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr('المخزون المتاح', 'Stock')}</label>
+              <input type="number" min="0" required value={invForm.total_stock} onChange={(e) => setInvForm({ ...invForm, total_stock: e.target.value })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-500">{tr(`سعر الوحدة (${tenantCurrency})`, `Unit Price (${tenantCurrency})`)}</label>
+              <input type="number" min="0" step="0.01" required value={invForm.unit_addon_price} onChange={(e) => setInvForm({ ...invForm, unit_addon_price: e.target.value })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+            <div className="flex items-end gap-2">
+              <select value={invForm.lifecycle} onChange={(e) => setInvForm({ ...invForm, lifecycle: e.target.value as RecordLifecycle })} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950">
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="DRAFT">DRAFT</option>
+                <option value="ARCHIVED">ARCHIVED</option>
+              </select>
+              <button type="submit" disabled={busy} className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950">
                 <Plus className="h-3.5 w-3.5" />
                 <span>{editingInvId ? tr('حفظ', 'Save') : tr('إضافة', 'Add')}</span>
               </button>
               {editingInvId && (
-                <button type="button" onClick={() => setEditingInvId(null)} className="rounded-lg border border-slate-300 px-2.5 text-xs dark:border-slate-700">
-                  {tr('إلغاء', 'Cancel')}
-                </button>
+                <BackButton locale={locale} showLabel labelAr="رجوع" labelEn="Back" onClick={() => setEditingInvId(null)} />
               )}
             </div>
           </form>
@@ -703,23 +1048,52 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
           <ResponsiveDataList
             data={inventory}
             locale={locale}
-            mobileCardHeader={(r) => r.name}
+            mobileCardHeader={(r) => (isRtl && r.name_ar ? r.name_ar : r.name)}
             columns={[
-              { key: 'name', headerAr: 'الصنف', headerEn: 'Item', render: (r) => <span className="font-semibold text-xs">{r.name}</span> },
+              {
+                key: 'name',
+                headerAr: 'الصنف',
+                headerEn: 'Item',
+                render: (r) => (
+                  <div className="text-xs">
+                    <div className="font-semibold">{isRtl && r.name_ar ? r.name_ar : r.name}</div>
+                    {r.name_ar && <div className="text-[10px] text-slate-500">{isRtl ? r.name : r.name_ar}</div>}
+                  </div>
+                ),
+              },
               { key: 'cat', headerAr: 'الفئة', headerEn: 'Category', render: (r) => <span className="font-mono text-xs">{r.category}</span> },
-              { key: 'stock', headerAr: 'المخزون', headerEn: 'Stock', render: (r) => <span className="font-mono text-xs">{r.total_stock}</span> },
-              { key: 'alloc', headerAr: 'مخصص', headerEn: 'Allocated', render: (r) => <span className="font-mono text-xs">{r.allocated_count ?? 0}</span> },
-              { key: 'price', headerAr: 'سعر الإضافة', headerEn: 'Addon Price', render: (r) => <span className="font-mono text-xs">{Number(r.unit_addon_price).toLocaleString()}</span> },
+              { key: 'stock', headerAr: 'المخزون / المخصص', headerEn: 'Stock / Alloc', render: (r) => <span className="font-mono text-xs">{r.total_stock} / {r.allocated_count ?? 0}</span> },
+              {
+                key: 'price',
+                headerAr: `سعر الإضافة (${tenantCurrency})`,
+                headerEn: `Addon Price (${tenantCurrency})`,
+                render: (r) => (
+                  <div className="text-xs">
+                    <div dir="ltr" className="font-mono font-bold">{Number(r.unit_addon_price).toLocaleString()} {tenantCurrency}</div>
+                    <div className="text-[10px] text-slate-500">
+                      {Number(r.unit_addon_price) > 0 ? tr('يظهر في الحجز العام', 'Storefront Add-On') : tr('تجهيز داخلي مشمول', 'Included / BEO')}
+                    </div>
+                  </div>
+                ),
+              },
               {
                 key: 'life',
                 headerAr: 'الحالة',
                 headerEn: 'Lifecycle',
                 render: (r) => (
                   <select
+                    disabled={busy}
                     value={r.lifecycle}
-                    onChange={async (e) => {
-                      await apiFetch(`/api/v1/venue/inventory/${r.id}`, { method: 'PATCH', body: { lifecycle: e.target.value } });
-                      await notifySync(tr('تم تحديث حالة الصنف.', 'Inventory lifecycle updated.'));
+                    onChange={(e) => {
+                      const nextLife = e.target.value;
+                      void runLocked(`life-inv:${r.id}`, async () => {
+                        try {
+                          await apiFetch(`/api/v1/venue/inventory/${r.id}`, { method: 'PATCH', body: { lifecycle: nextLife } });
+                          await notifySync(tr('تم تحديث حالة الصنف.', 'Inventory lifecycle updated.'));
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : tr('فشل التحديث', 'Update failed'));
+                        }
+                      });
                     }}
                     className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
                   >
@@ -741,6 +1115,7 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                         setEditingInvId(r.id);
                         setInvForm({
                           name: r.name,
+                          name_ar: r.name_ar || '',
                           category: r.category,
                           total_stock: String(r.total_stock),
                           unit_addon_price: String(r.unit_addon_price),
@@ -751,7 +1126,24 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                     >
                       <Edit3 className="h-3.5 w-3.5" />
                     </button>
-                    <button type="button" onClick={() => deleteInventory(r)} className="rounded border border-rose-500/30 p-1 text-rose-500">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingInvId(null);
+                        setInvForm({
+                          name: `${r.name} (Copy)`,
+                          name_ar: r.name_ar ? `${r.name_ar} (نسخة)` : '',
+                          category: r.category,
+                          total_stock: String(r.total_stock),
+                          unit_addon_price: String(r.unit_addon_price),
+                          lifecycle: 'DRAFT',
+                        });
+                      }}
+                      className="rounded border border-slate-300 p-1 text-amber-600 dark:border-slate-700"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                    <button type="button" disabled={busy} onClick={() => setConfirmDelete({ kind: 'INVENTORY', item: r })} className="rounded border border-rose-500/30 p-1 text-rose-500 disabled:opacity-50">
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -783,10 +1175,22 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                 <button type="submit" disabled={busy} className="min-h-[40px] rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950">
                   {editingRuleId ? tr('حفظ', 'Save') : tr('إضافة', 'Add')}
                 </button>
+                {editingRuleId && (
+                  <BackButton
+                    locale={locale}
+                    showLabel
+                    labelAr="رجوع"
+                    labelEn="Back"
+                    onClick={() => {
+                      setEditingRuleId(null);
+                      setRuleForm({ name: '', hall_id: '', days_of_week: [4, 5], start_date: '', end_date: '', multiplier: '1.25', is_active: true });
+                    }}
+                  />
+                )}
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="text-slate-500">{tr('أيام الأسبوع:', 'Days:')}</span>
+              <span className="text-slate-500">{tr('أيام الأسبوع (اتركه فارغاً لكل الأيام):', 'Days (empty = all days):')}</span>
               {DAY_LABELS.map((d) => {
                 const selected = ruleForm.days_of_week.includes(d.day);
                 return (
@@ -820,8 +1224,31 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
             mobileCardHeader={(r) => `${r.name} (×${r.multiplier})`}
             columns={[
               { key: 'name', headerAr: 'القاعدة', headerEn: 'Rule', render: (r) => <span className="font-semibold text-xs">{r.name}</span> },
+              {
+                key: 'hall',
+                headerAr: 'القاعة',
+                headerEn: 'Target Hall',
+                render: (r) => {
+                  const matched = r.hall_id ? halls.find((h) => h.id === r.hall_id) : null;
+                  return <span className="text-xs">{matched ? (isRtl ? matched.name_ar : matched.name) : tr('كل القاعات', 'All Halls')}</span>;
+                },
+              },
               { key: 'mult', headerAr: 'المعامل', headerEn: 'Multiplier', render: (r) => <span className="font-mono text-xs">×{Number(r.multiplier).toFixed(2)}</span> },
-              { key: 'days', headerAr: 'الأيام', headerEn: 'Days', render: (r) => <span className="text-xs">{(r.days_of_week || []).map((d) => DAY_LABELS.find((x) => x.day === d)?.[isRtl ? 'ar' : 'en'] || d).join(', ') || tr('كل الأيام', 'All')}</span> },
+              {
+                key: 'days',
+                headerAr: 'الأيام / الموسم',
+                headerEn: 'Days / Dates',
+                render: (r) => (
+                  <div className="text-xs">
+                    <div>{(r.days_of_week || []).map((d) => DAY_LABELS.find((x) => x.day === d)?.[isRtl ? 'ar' : 'en'] || d).join(', ') || tr('كل الأيام', 'All')}</div>
+                    {(r.start_date || r.end_date) && (
+                      <div dir="ltr" className="font-mono text-[10px] text-slate-500">
+                        {r.start_date ? r.start_date.slice(0, 10) : '...'} → {r.end_date ? r.end_date.slice(0, 10) : '...'}
+                      </div>
+                    )}
+                  </div>
+                ),
+              },
               {
                 key: 'active',
                 headerAr: 'مفعلة',
@@ -852,8 +1279,8 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                           name: r.name,
                           hall_id: r.hall_id || '',
                           days_of_week: r.days_of_week || [],
-                          start_date: r.start_date || '',
-                          end_date: r.end_date || '',
+                          start_date: r.start_date ? r.start_date.slice(0, 10) : '',
+                          end_date: r.end_date ? r.end_date.slice(0, 10) : '',
                           multiplier: String(r.multiplier),
                           is_active: r.is_active,
                         });
@@ -862,7 +1289,7 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                     >
                       <Edit3 className="h-3.5 w-3.5" />
                     </button>
-                    <button type="button" onClick={() => deleteRule(r.id)} className="rounded border border-rose-500/30 p-1 text-rose-500">
+                    <button type="button" disabled={busy} onClick={() => setConfirmDelete({ kind: 'RULE', id: r.id, label: r.name })} className="rounded border border-rose-500/30 p-1 text-rose-500 disabled:opacity-50">
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -872,6 +1299,116 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
           />
         </div>
       )}
+
+      {/* OFFERS & PACKAGES */}
+      {section === 'OFFERS' && (
+        <div className="space-y-4">
+          <form onSubmit={saveOffer} className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+            <div className="grid gap-3 md:grid-cols-5">
+              <input required minLength={2} maxLength={120} value={offerForm.title_ar} onChange={(e) => setOfferForm({ ...offerForm, title_ar: e.target.value })} placeholder={tr('عنوان العرض (عربي)', 'Offer Title (AR)')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
+              <input required minLength={2} maxLength={120} dir="ltr" value={offerForm.title_en} onChange={(e) => setOfferForm({ ...offerForm, title_en: e.target.value })} placeholder="Offer Title (EN)" className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
+              <input type="number" min="0" max="100" step="0.5" value={offerForm.discount_percent} onChange={(e) => setOfferForm({ ...offerForm, discount_percent: e.target.value })} placeholder={tr('نسبة الخصم (%)', 'Discount %')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+              <input type="number" min="0" step="0.01" value={offerForm.package_price} onChange={(e) => setOfferForm({ ...offerForm, package_price: e.target.value })} placeholder={tr(`سعر الباقة (${tenantCurrency})`, `Package Price (${tenantCurrency})`)} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950" />
+              <div className="flex gap-2">
+                <input maxLength={60} value={offerForm.badge_text} onChange={(e) => setOfferForm({ ...offerForm, badge_text: e.target.value })} placeholder={tr('شارة (VIP/موسمي)', 'Badge')} className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950" />
+                <button type="submit" disabled={busy} className="min-h-[38px] rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950">
+                  {editingOfferId ? tr('حفظ', 'Save') : tr('إضافة', 'Add')}
+                </button>
+              </div>
+            </div>
+            <div className="grid gap-3 md:grid-cols-3">
+              <input maxLength={2000} value={offerForm.description_ar} onChange={(e) => setOfferForm({ ...offerForm, description_ar: e.target.value })} placeholder={tr('تفاصيل العرض بالعربية', 'Offer Description (AR)')} className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
+              <input maxLength={2000} dir="ltr" value={offerForm.description_en} onChange={(e) => setOfferForm({ ...offerForm, description_en: e.target.value })} placeholder="Offer Description (EN)" className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950" />
+              <div className="flex gap-2">
+                <input type="date" value={offerForm.valid_until} onChange={(e) => setOfferForm({ ...offerForm, valid_until: e.target.value })} className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950" />
+                {editingOfferId && (
+                  <BackButton
+                    locale={locale}
+                    showLabel
+                    labelAr="رجوع"
+                    labelEn="Back"
+                    onClick={() => {
+                      setEditingOfferId(null);
+                      setOfferForm({ title_ar: '', title_en: '', discount_percent: '', package_price: '', valid_until: '', badge_text: '', description_ar: '', description_en: '' });
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+          </form>
+
+          <ResponsiveDataList
+            data={offers}
+            locale={locale}
+            emptyMessageAr="لا توجد باقات أو عروض ترويجية منشورة."
+            emptyMessageEn="No promotional offers configured yet."
+            mobileCardHeader={(o) => (isRtl ? o.title_ar : o.title_en)}
+            columns={[
+              { key: 'title', headerAr: 'العرض', headerEn: 'Offer', render: (o) => <div className="text-xs"><div className="font-bold">{o.title_ar}</div><div className="text-slate-500">{o.title_en}</div></div> },
+              { key: 'disc', headerAr: 'الخصم / السعر', headerEn: 'Discount / Price', render: (o) => <span dir="ltr" className="font-mono text-xs">{o.discount_percent ? `-${o.discount_percent}%` : ''} {o.package_price != null ? `${Number(o.package_price).toLocaleString()} ${tenantCurrency}` : ''}</span> },
+              { key: 'badge', headerAr: 'الشارة والصلاحية', headerEn: 'Badge & Expiry', render: (o) => <span className="text-xs">{o.badge_text || '-'} {o.valid_until ? `(${o.valid_until})` : ''}</span> },
+              {
+                key: 'act',
+                headerAr: 'إجراءات',
+                headerEn: 'Actions',
+                render: (o) => (
+                  <div className="flex gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingOfferId(o.id);
+                        setOfferForm({
+                          title_ar: o.title_ar,
+                          title_en: o.title_en,
+                          discount_percent: o.discount_percent != null ? String(o.discount_percent) : '',
+                          package_price: o.package_price != null ? String(o.package_price) : '',
+                          valid_until: o.valid_until || '',
+                          badge_text: o.badge_text || '',
+                          description_ar: o.description_ar || '',
+                          description_en: o.description_en || '',
+                        });
+                      }}
+                      className="rounded border border-slate-300 p-1 text-sky-600 dark:border-slate-700"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                    </button>
+                    <button type="button" disabled={busy} onClick={() => setConfirmDelete({ kind: 'OFFER', id: o.id, label: isRtl ? o.title_ar : o.title_en })} className="rounded border border-rose-500/30 p-1 text-rose-500 disabled:opacity-50">
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ),
+              },
+            ]}
+          />
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(confirmDelete)}
+        locale={locale}
+        tone="danger"
+        loading={busy}
+        title={tr('تأكيد الحذف أو الأرشفة الآمنة', 'Confirm Safe Delete / Archive')}
+        description={
+          confirmDelete?.kind === 'HALL'
+            ? tr(
+                `سيتم حذف القاعة "${isRtl ? confirmDelete.item.name_ar : confirmDelete.item.name}" إذا لم تكن مرتبطة بفعاليات، أو أرشفتها بأمان تلقائياً لحفظ السجل التاريخي.`,
+                `Hall "${confirmDelete.item.name}" will be deleted if unused, or safely archived automatically if linked to events.`
+              )
+            : confirmDelete?.kind === 'INVENTORY'
+              ? tr(
+                  `سيتم حذف أو أرشفة الصنف "${confirmDelete.item.name}" مع التحقق من التخصيصات الحالية.`,
+                  `Add-on item "${confirmDelete.item.name}" will be deleted or safely archived if allocated.`
+                )
+              : tr(
+                  `هل أنت متأكد من حذف "${confirmDelete && 'label' in confirmDelete ? confirmDelete.label : ''}"؟`,
+                  `Are you sure you want to remove "${confirmDelete && 'label' in confirmDelete ? confirmDelete.label : ''}"?`
+                )
+        }
+        confirmLabel={tr('تأكيد الحذف / الأرشفة', 'Confirm Delete / Archive')}
+        onCancel={() => setConfirmDelete(null)}
+        onConfirm={executeConfirmDelete}
+      />
     </SpotlightCard>
   );
 }

@@ -3,13 +3,15 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.idempotency import IdempotencyGuard, extract_idempotency_key
 from app.core.security import AuthContext, get_current_auth, require_roles, verify_event_access
+from app.core.validators import validate_optional_strict_phone
 from app.models.accounting import DepositStatus, Invoice, PaymentMilestone
 from app.models.base import utcnow
 from app.models.events import AuditLog, Event, EventStatus, GatePass
@@ -35,48 +37,58 @@ CLOSE_OP_ROLES = {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, Staff
 class UpdateSecurityReadinessBody(BaseModel):
     readiness_checklist_json: dict = Field(default_factory=dict)
     guard_headcount: int = Field(default=4, ge=0, le=200)
-    security_lead_name: Optional[str] = Field(default=None, max_length=150)
+    security_lead_name: Optional[str] = Field(default=None, max_length=120)
     security_status: Literal["DRAFT", "PENDING_REVIEW", "CLEARED", "RETURNED_FOR_AMENDMENT", "INCIDENT_FLAGGED"] = "DRAFT"
-    tenant_remarks: Optional[str] = None
-    amendment_reason: Optional[str] = None
+    tenant_remarks: Optional[str] = Field(default=None, max_length=2000)
+    amendment_reason: Optional[str] = Field(default=None, max_length=2000)
 
 
 class ClientSecurityRemarksBody(BaseModel):
-    client_remarks: Optional[str] = None
+    client_remarks: Optional[str] = Field(default=None, max_length=2000)
     resubmit: bool = False
 
 
 class CreateSecurityPassBody(BaseModel):
     clearance_category: str = Field(default="GUEST", min_length=2, max_length=40)
     pass_type: Optional[str] = Field(default=None, max_length=40)
-    holder_name: str = Field(..., min_length=2, max_length=255)
-    holder_phone: Optional[str] = Field(default=None, max_length=40)
+    holder_name: str = Field(..., min_length=2, max_length=120)
+    holder_phone: Optional[str] = Field(default=None, max_length=32)
     holder_id_number: Optional[str] = Field(default=None, max_length=80)
-    organization: Optional[str] = Field(default=None, max_length=255)
+    organization: Optional[str] = Field(default=None, max_length=120)
     vehicle_plate: Optional[str] = Field(default=None, max_length=60)
-    remarks: Optional[str] = None
+    remarks: Optional[str] = Field(default=None, max_length=2000)
     clearance_status: Optional[Literal["APPROVED", "PENDING_APPROVAL", "RETURNED_FOR_AMENDMENT", "REVOKED"]] = None
     require_approval: bool = False
+
+    @field_validator("holder_phone")
+    @classmethod
+    def _check_holder_phone(cls, v: Optional[str]) -> Optional[str]:
+        return validate_optional_strict_phone(v)
 
 
 class UpdateSecurityPassBody(BaseModel):
     clearance_category: Optional[str] = Field(default=None, max_length=40)
     pass_type: Optional[str] = Field(default=None, max_length=40)
-    holder_name: Optional[str] = Field(default=None, max_length=255)
-    holder_phone: Optional[str] = Field(default=None, max_length=40)
+    holder_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    holder_phone: Optional[str] = Field(default=None, max_length=32)
     holder_id_number: Optional[str] = Field(default=None, max_length=80)
-    organization: Optional[str] = Field(default=None, max_length=255)
+    organization: Optional[str] = Field(default=None, max_length=120)
     vehicle_plate: Optional[str] = Field(default=None, max_length=60)
     clearance_status: Optional[Literal["APPROVED", "PENDING_APPROVAL", "RETURNED_FOR_AMENDMENT", "REVOKED"]] = None
-    remarks: Optional[str] = None
+    remarks: Optional[str] = Field(default=None, max_length=2000)
     is_checked_in: Optional[bool] = None
     resubmit: bool = False
+
+    @field_validator("holder_phone")
+    @classmethod
+    def _check_holder_phone(cls, v: Optional[str]) -> Optional[str]:
+        return validate_optional_strict_phone(v)
 
 
 class ClientInspectionRespondBody(BaseModel):
     decision: Literal["ACCEPT", "RETURN_FOR_AMENDMENT", "UPDATE_REMARKS"]
-    client_remarks: Optional[str] = None
-    amendment_remarks: Optional[str] = None
+    client_remarks: Optional[str] = Field(default=None, max_length=2000)
+    amendment_remarks: Optional[str] = Field(default=None, max_length=2000)
 
 
 class CloseOperationBody(BaseModel):
@@ -352,6 +364,19 @@ async def create_security_pass(
     )
     db.add(gp)
     await db.flush()
+    if gp.clearance_status == "APPROVED" and gp.holder_phone:
+        await CommsService.notify_and_whatsapp(
+            db,
+            auth.tenant_id,
+            title=f"تصريح دخول البوابة · {ev.event_code}",
+            content=f"مرحباً {gp.holder_name}، تم اعتماد تصريح الدخول ({gp.pass_type}) للفعالية {ev.event_code}. رمز QR: {gp.qr_token}",
+            category="GATE_PASS",
+            template_key="GATE_PASS_ISSUED",
+            event_id=ev.id,
+            recipient_phone=gp.holder_phone,
+            send_whatsapp=True,
+            create_in_app=False,
+        )
     db.add(
         AuditLog(
             tenant_id=auth.tenant_id,
@@ -386,6 +411,7 @@ async def update_security_pass(
     if not gp:
         raise HTTPException(status_code=404, detail="Security pass not found")
 
+    was_status = gp.clearance_status
     is_staff = auth.user.user_type in (UserType.INTERNAL_STAFF, UserType.SUPER_ADMIN)
     if is_staff:
         if auth.user.user_type == UserType.INTERNAL_STAFF and auth.staff_role not in SECURITY_STAFF_ROLES:
@@ -419,6 +445,21 @@ async def update_security_pass(
             gp.checked_in_at = utcnow() if body.is_checked_in else None
     elif body.resubmit:
         gp.clearance_status = "PENDING_APPROVAL"
+
+    if is_staff and body.clearance_status == "APPROVED" and was_status != "APPROVED" and gp.holder_phone:
+        ev_pass = (await db.execute(select(Event).where(Event.id == gp.event_id, Event.tenant_id == auth.tenant_id))).scalar_one_or_none()
+        await CommsService.notify_and_whatsapp(
+            db,
+            auth.tenant_id,
+            title=f"اعتماد تصريح البوابة · {ev_pass.event_code if ev_pass else ''}",
+            content=f"مرحباً {gp.holder_name}، تم اعتماد تصريح البوابة ({gp.pass_type}). رمز QR: {gp.qr_token}",
+            category="GATE_PASS",
+            template_key="GATE_PASS_ISSUED",
+            event_id=gp.event_id,
+            recipient_phone=gp.holder_phone,
+            send_whatsapp=True,
+            create_in_app=False,
+        )
 
     db.add(
         AuditLog(
@@ -603,6 +644,7 @@ async def client_respond_to_inspection(
 @router.post("/erp/ops/events/{event_id}/close-operation")
 async def close_event_operation(
     event_id: uuid.UUID,
+    request: Request,
     body: CloseOperationBody,
     auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, CLOSE_OP_ROLES)),
     db: AsyncSession = Depends(get_db),
@@ -610,12 +652,22 @@ async def close_event_operation(
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
     ev = (
-        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id))
+        await db.execute(
+            select(Event)
+            .where(Event.id == event_id, Event.tenant_id == auth.tenant_id)
+            .with_for_update()
+        )
     ).scalar_one_or_none()
     if not ev:
         raise HTTPException(status_code=404, detail="Event not found")
     if ev.status == EventStatus.CLOSED:
-        raise HTTPException(status_code=409, detail="Operation is already closed")
+        return {
+            "status": ev.status.value,
+            "idempotent": True,
+            "is_locked": True,
+            "closed_at": ev.closed_at.isoformat() if ev.closed_at else None,
+            "closing_remarks": ev.closing_remarks,
+        }
 
     inv = (
         await db.execute(select(Invoice).where(Invoice.event_id == event_id, Invoice.tenant_id == auth.tenant_id))
@@ -658,10 +710,14 @@ async def close_event_operation(
             title=f"إغلاق تشغيل الفعالية رسمياً · {ev.event_code}",
             content=f"تم إغلاق ملف التشغيل للفعالية {ev.event_code}: {ev.closing_remarks}",
             category="OPERATION_CLOSED",
+            template_key="OPERATION_CLOSED",
             event_id=ev.id,
             recipient_user_id=client.id,
             recipient_phone=client.phone,
+            recipient_email=client.email,
             send_whatsapp=True,
+            send_email=bool(client.email),
+            locale=client.preferred_lang or "ar",
         )
     await db.commit()
     return {
@@ -675,42 +731,51 @@ async def close_event_operation(
 @router.post("/erp/ops/events/{event_id}/reopen-operation")
 async def reopen_event_operation(
     event_id: uuid.UUID,
+    request: Request,
     body: ReopenOperationBody,
     auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, {StaffRole.OWNER, StaffRole.ADMIN})),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    ev = (
-        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id))
-    ).scalar_one_or_none()
-    if not ev:
-        raise HTTPException(status_code=404, detail="Event not found")
-    if ev.status != EventStatus.CLOSED:
-        raise HTTPException(status_code=409, detail="Only CLOSED operations can be reopened")
+    idem_key = extract_idempotency_key(request)
+    async with IdempotencyGuard(f"ops.reopen:{auth.tenant_id}:{event_id}", idem_key) as guard:
+        if guard.replayed:
+            return guard.cached_response
+        ev = (
+            await db.execute(
+                select(Event)
+                .where(Event.id == event_id, Event.tenant_id == auth.tenant_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if not ev:
+            raise HTTPException(status_code=404, detail="Event not found")
+        if ev.status != EventStatus.CLOSED:
+            raise HTTPException(status_code=409, detail="Only CLOSED operations can be reopened")
 
-    insp = (
-        await db.execute(
-            select(DamageInspection).where(
-                DamageInspection.event_id == event_id,
-                DamageInspection.tenant_id == auth.tenant_id,
+        insp = (
+            await db.execute(
+                select(DamageInspection).where(
+                    DamageInspection.event_id == event_id,
+                    DamageInspection.tenant_id == auth.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+
+        ev.status = EventStatus.COMPLETED if (insp and insp.approval_status == "FINALIZED") else EventStatus.CONFIRMED
+        ev.is_locked = False
+        ev.reopened_reason = body.reason.strip()
+
+        db.add(
+            AuditLog(
+                tenant_id=auth.tenant_id,
+                event_id=ev.id,
+                actor_id=auth.user.id,
+                action="EVENT_OPERATION_REOPENED",
+                old_value={"status": EventStatus.CLOSED.value},
+                new_value={"status": ev.status.value, "reason": ev.reopened_reason},
             )
         )
-    ).scalar_one_or_none()
-
-    ev.status = EventStatus.COMPLETED if (insp and insp.approval_status == "FINALIZED") else EventStatus.CONFIRMED
-    ev.is_locked = False
-    ev.reopened_reason = body.reason.strip()
-
-    db.add(
-        AuditLog(
-            tenant_id=auth.tenant_id,
-            event_id=ev.id,
-            actor_id=auth.user.id,
-            action="EVENT_OPERATION_REOPENED",
-            old_value={"status": EventStatus.CLOSED.value},
-            new_value={"status": ev.status.value, "reason": ev.reopened_reason},
-        )
-    )
-    await db.commit()
-    return {"status": ev.status.value, "is_locked": False, "reopened_reason": ev.reopened_reason}
+        await db.commit()
+        return await guard.save({"status": ev.status.value, "is_locked": False, "reopened_reason": ev.reopened_reason})

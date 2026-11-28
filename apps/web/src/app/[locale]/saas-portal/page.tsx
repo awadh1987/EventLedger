@@ -2,25 +2,33 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useParams, useRouter } from 'next/navigation';
+import { useParams, usePathname, useRouter } from 'next/navigation';
 import {
   ArrowUpRight,
   Building2,
   Check,
   CheckCircle2,
-  Laptop,
+  Copy,
+  FileDown,
+  Landmark,
   MessageSquare,
   Palette,
   Plus,
   Shield,
-  Smartphone,
+  ShieldCheck,
   Sparkles,
+  Wallet,
 } from 'lucide-react';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { useAuthSession } from '@/components/providers/auth-provider';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
+import { BackButton } from '@/components/ui/BackButton';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { apiFetch, setTenantSlug, tenantPath } from '@/lib/api';
-import type { AuthUser, HallInfo, SubscriptionTier } from '@/lib/types';
+import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownloadsSection';
+import { PlatformWorkspaceSelectorCard } from '@/components/workspace/PlatformWorkspaceSelectorCard';
+import { apiFetch, downloadAuthorizedFile, getExplicitTenantSlugFromLocation, setTenantSlug, tenantPath } from '@/lib/api';
+import { clampNumber, sanitizePhoneInput, sanitizeSlugInput, validatePhoneClient } from '@/lib/validation';
+import type { AuthUser, HallInfo, PaymentMethodRecord, PlatformInvoiceRecord, SubscriptionTier } from '@/lib/types';
 
 const CURRENCY_RATES: Record<'USD' | 'SAR' | 'YER', { symbol: string; mult: number }> = {
   USD: { symbol: '$', mult: 1 },
@@ -49,8 +57,8 @@ const TIERS: {
     nameAr: 'الباقة الاحترافية',
     nameEn: 'Pro',
     baseUsd: 199,
-    featuresAr: ['حتى 5 قاعات مدمجة (Partition)', 'محاسبة قيد مزدوج وميزان مراجعة', 'ربط واتساب وأمر تشغيل BEO'],
-    featuresEn: ['Up to 5 partition-merge halls', 'Double-entry ledger & trial balance', 'WhatsApp sync & live BEO'],
+    featuresAr: ['قاعة رئيسية متكاملة وتسعير فترات', 'محاسبة قيد مزدوج وميزان مراجعة', 'ربط واتساب وأمر تشغيل BEO'],
+    featuresEn: ['Full single-hall & slot pricing', 'Double-entry ledger & trial balance', 'WhatsApp sync & live BEO'],
   },
   {
     code: 'ENTERPRISE',
@@ -63,7 +71,7 @@ const TIERS: {
       'سجل تدقيق غير قابل للتعديل ودعم مخصص',
     ],
     featuresEn: [
-      'Unlimited halls & custom CNAME domain',
+      'Custom CNAME domain & white-label',
       'Offline Windows .exe & Android .apk',
       'Immutable audit vault & priority SLA',
     ],
@@ -107,12 +115,21 @@ export default function SaasOwnerPortalPage() {
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
 
   const { user, isAuthenticated, tenantSlug, loginSession } = useAuthSession();
+  const pathname = usePathname() || `/${locale}/saas-portal`;
   const router = useRouter();
   const venueNameRef = useRef<HTMLInputElement>(null);
   const isOwnerOrStaff = user?.user_type === 'INTERNAL_STAFF' || user?.user_type === 'SUPER_ADMIN';
+  const explicitSlug = getExplicitTenantSlugFromLocation(pathname);
+  const effectiveWorkspaceSlug =
+    explicitSlug || user?.tenant_slug || (user?.user_type !== 'SUPER_ADMIN' ? tenantSlug : '') || '';
+  const hasActiveTenantWorkspace = Boolean(isAuthenticated && isOwnerOrStaff && effectiveWorkspaceSlug);
 
   const [displayCurrency, setDisplayCurrency] = useState<'USD' | 'SAR' | 'YER'>('USD');
   const [slugAvailable, setSlugAvailable] = useState<boolean | null>(null);
+  const [platformMethods, setPlatformMethods] = useState<PaymentMethodRecord[]>([]);
+  const [platformBillingNote, setPlatformBillingNote] = useState<{ ar: string; en: string } | null>(null);
+  const [tenantBillingInvoices, setTenantBillingInvoices] = useState<PlatformInvoiceRecord[]>([]);
+  const [copiedPlatformCode, setCopiedPlatformCode] = useState<string | null>(null);
   const [regForm, setRegForm] = useState({
     venue_name: '',
     slug: '',
@@ -122,6 +139,8 @@ export default function SaasOwnerPortalPage() {
     owner_password: '',
     currency: 'YER',
     subscription_tier: 'PRO' as SubscriptionTier,
+    selected_platform_payment_method: '',
+    payment_transfer_reference: '',
   });
   const [regBusy, setRegBusy] = useState(false);
   const [regError, setRegError] = useState<string | null>(null);
@@ -154,6 +173,8 @@ export default function SaasOwnerPortalPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  useAutoDismiss(statusMsg, () => setStatusMsg(null), 4000);
+
   const rate = CURRENCY_RATES[displayCurrency];
 
   useEffect(() => {
@@ -173,15 +194,25 @@ export default function SaasOwnerPortalPage() {
   }, [regForm.slug]);
 
   const loadOwnerWorkspace = useCallback(async () => {
-    if (!isAuthenticated || !isOwnerOrStaff) return;
+    if (!hasActiveTenantWorkspace) {
+      setOverview(null);
+      setHalls([]);
+      setTenantBillingInvoices([]);
+      setErrorMsg(null);
+      return;
+    }
     try {
-      const [ov, hl, br] = await Promise.all([
-        apiFetch<TenantOverview>('/api/v1/tenant/overview'),
-        apiFetch<HallInfo[]>('/api/v1/venue/halls'),
-        apiFetch<BrandingPayload>('/api/v1/tenant/branding'),
+      const [ov, hl, br, pb] = await Promise.all([
+        apiFetch<TenantOverview>('/api/v1/tenant/overview', {}, effectiveWorkspaceSlug),
+        apiFetch<HallInfo[]>('/api/v1/venue/halls', {}, effectiveWorkspaceSlug),
+        apiFetch<BrandingPayload>('/api/v1/tenant/branding', {}, effectiveWorkspaceSlug),
+        apiFetch<{ invoices: PlatformInvoiceRecord[] }>('/api/v1/tenant/platform-billing', {}, effectiveWorkspaceSlug).catch(
+          () => null
+        ),
       ]);
       setOverview(ov);
       setHalls(hl);
+      if (pb?.invoices) setTenantBillingInvoices(pb.invoices);
       setBranding({
         ...br,
         logo_light_url: br.logo_light_url || '',
@@ -193,14 +224,45 @@ export default function SaasOwnerPortalPage() {
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : tr('تعذر تحميل بيانات المنشأة', 'Failed to load workspace'));
     }
-  }, [isAuthenticated, isOwnerOrStaff]);
+  }, [effectiveWorkspaceSlug, hasActiveTenantWorkspace]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     loadOwnerWorkspace();
   }, [loadOwnerWorkspace]);
 
+  useEffect(() => {
+    apiFetch<{ methods: PaymentMethodRecord[]; billing_note_ar?: string; billing_note_en?: string }>(
+      '/api/v1/public/platform/payment-methods',
+      { skipAuth: true }
+    )
+      .then((res) => {
+        const list = res.methods || [];
+        setPlatformMethods(list);
+        if (res.billing_note_ar || res.billing_note_en) {
+          setPlatformBillingNote({ ar: res.billing_note_ar || '', en: res.billing_note_en || '' });
+        }
+        if (list.length > 0) {
+          setRegForm((prev) => ({
+            ...prev,
+            selected_platform_payment_method: prev.selected_platform_payment_method || list[0].code,
+          }));
+        }
+      })
+      .catch(() => undefined);
+  }, []);
+
   const handleRegisterVenue = async (e: React.FormEvent) => {
     e.preventDefault();
+    const phoneCheck = validatePhoneClient(regForm.owner_phone, locale);
+    if (!phoneCheck.valid) {
+      setRegError(phoneCheck.error || tr('رقم الجوال غير صالح', 'Invalid owner phone number'));
+      return;
+    }
+    const cleanSlug = sanitizeSlugInput(regForm.slug);
+    if (cleanSlug.length < 3 || cleanSlug.startsWith('-') || cleanSlug.endsWith('-')) {
+      setRegError(tr('المعرف (Slug) غير صالح (3–40 حرفاً إنجليزياً وأرقاماً).', 'Invalid subdomain slug (3–40 lowercase chars/digits/internal hyphens).'));
+      return;
+    }
     setRegBusy(true);
     setRegError(null);
     try {
@@ -211,9 +273,15 @@ export default function SaasOwnerPortalPage() {
           skipAuth: true,
           body: {
             ...regForm,
-            slug: regForm.slug.trim().toLowerCase(),
+            venue_name: regForm.venue_name.trim(),
+            owner_name: regForm.owner_name.trim(),
+            owner_phone: phoneCheck.normalized,
+            slug: cleanSlug,
             owner_email: regForm.owner_email.trim() || null,
             preferred_lang: locale,
+            billing_currency: displayCurrency,
+            selected_platform_payment_method: regForm.selected_platform_payment_method || null,
+            payment_transfer_reference: regForm.payment_transfer_reference.trim() || null,
           },
         }
       );
@@ -235,10 +303,10 @@ export default function SaasOwnerPortalPage() {
       const payload = {
         name: hallForm.name.trim(),
         name_ar: hallForm.name_ar.trim(),
-        capacity_banquet: Number(hallForm.capacity_banquet),
-        capacity_theater: Number(hallForm.capacity_theater),
-        base_price: Number(hallForm.base_price),
-        cleaning_buffer_minutes: Number(hallForm.cleaning_buffer_minutes),
+        capacity_banquet: clampNumber(hallForm.capacity_banquet, 1, 50000),
+        capacity_theater: clampNumber(hallForm.capacity_theater, 1, 50000),
+        base_price: clampNumber(hallForm.base_price, 0),
+        cleaning_buffer_minutes: clampNumber(hallForm.cleaning_buffer_minutes, 0, 1440),
         combinable_with_hall_id: hallForm.combinable_with_hall_id || null,
       };
       if (editingHallId) {
@@ -291,16 +359,16 @@ export default function SaasOwnerPortalPage() {
     }
   };
 
-  const activeSlug = overview?.slug || tenantSlug || '';
+  const activeSlug = overview?.slug || effectiveWorkspaceSlug || '';
   const waPct = overview?.monthly_whatsapp_quota
     ? Math.min(100, Math.round((overview.whatsapp_used_this_month / overview.monthly_whatsapp_quota) * 100))
     : 0;
 
   return (
-    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen bg-slate-50 dark:bg-slate-950">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 dark:bg-slate-950">
       <AppHeader locale={locale} />
 
-      <main className="mx-auto max-w-6xl space-y-12 px-4 py-10 sm:px-6">
+      <main className="mx-auto max-w-6xl min-w-0 space-y-12 px-4 py-10 sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-4 text-start">
           <div>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-xs font-bold text-amber-500">
@@ -312,7 +380,7 @@ export default function SaasOwnerPortalPage() {
             </SpotlightHeading>
           </div>
 
-          {isAuthenticated && isOwnerOrStaff ? (
+          {hasActiveTenantWorkspace ? (
             <div className="flex flex-wrap gap-2">
               <Link
                 href={tenantPath(locale, activeSlug, '/erp/dashboard')}
@@ -328,6 +396,27 @@ export default function SaasOwnerPortalPage() {
                 <span>{tr('معاينة واجهة الحجز', 'Open Public Storefront')}</span>
                 <ArrowUpRight className="h-4 w-4" />
               </Link>
+            </div>
+          ) : isAuthenticated && user?.user_type === 'SUPER_ADMIN' ? (
+            <div className="flex flex-wrap gap-2">
+              <Link
+                href={`/${locale}/admin`}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[var(--brand-primary,#D4AF37)] px-4 py-2 text-xs font-bold text-slate-950"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                <span>{tr('لوحة تحكم مدير المنصة (/admin)', 'Platform Super Admin (/admin)')}</span>
+              </Link>
+              <button
+                type="button"
+                onClick={() => {
+                  document.getElementById('onboarding')?.scrollIntoView({ behavior: 'smooth' });
+                  setTimeout(() => venueNameRef.current?.focus(), 350);
+                }}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              >
+                <Plus className="h-4 w-4" />
+                <span>{tr('تفعيل منشأة جديدة', 'Onboard New Venue')}</span>
+              </button>
             </div>
           ) : (
             <div className="flex flex-wrap gap-2">
@@ -363,7 +452,7 @@ export default function SaasOwnerPortalPage() {
         )}
 
         {/* Section A: Authenticated Venue Owner Control Plane */}
-        {isAuthenticated && isOwnerOrStaff ? (
+        {hasActiveTenantWorkspace ? (
           <section className="space-y-6">
             {overview && (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -405,7 +494,7 @@ export default function SaasOwnerPortalPage() {
             <SpotlightCard className="space-y-5 text-start">
               <SpotlightHeading as="h2" className="flex items-center gap-2 text-lg">
                 <Building2 className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
-                <span>{tr('إدارة القاعات والدمج (Partition Halls)', 'Halls & Partition-Merge Manager')}</span>
+                <span>{tr('إدارة القاعة الرئيسية وتسعيرها', 'Primary Hall & Slot Capacity Manager')}</span>
               </SpotlightHeading>
 
               {halls.length > 0 && (
@@ -450,6 +539,14 @@ export default function SaasOwnerPortalPage() {
                 </div>
               )}
 
+              {halls.length >= 1 && !editingHallId ? (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-slate-600 dark:text-slate-300">
+                  {tr(
+                    'كل منشأة تضم قاعة رئيسية واحدة فقط. اضغط «تعديل» لتحديث بيانات القاعة أو استخدم لوحة ERP لضبط أسعار الفترات والوسائط.',
+                    'Each venue workspace supports 1 primary hall. Click Edit above to modify hall details or configure slot pricing inside ERP.'
+                  )}
+                </div>
+              ) : (
               <form onSubmit={handleSaveHall} className="grid grid-cols-1 gap-4 border-t border-slate-200 pt-4 dark:border-slate-800 sm:grid-cols-2 lg:grid-cols-3">
                 <div>
                   <label className={labelCls}>{tr('اسم القاعة (إنجليزي)', 'Hall Name (EN)')}</label>
@@ -475,19 +572,21 @@ export default function SaasOwnerPortalPage() {
                   <label className={labelCls}>{tr('هامش التنظيف (دقيقة)', 'Cleaning Buffer (min)')}</label>
                   <input type="number" min={0} required className={inputCls} value={hallForm.cleaning_buffer_minutes} onChange={(e) => setHallForm({ ...hallForm, cleaning_buffer_minutes: Number(e.target.value) })} />
                 </div>
-                <div className="sm:col-span-2">
-                  <label className={labelCls}>{tr('قابلة للدمج مع القاعة', 'Combinable Partition Hall')}</label>
-                  <select className={inputCls} value={hallForm.combinable_with_hall_id} onChange={(e) => setHallForm({ ...hallForm, combinable_with_hall_id: e.target.value })}>
-                    <option value="">{tr('لا يوجد دمج', 'None')}</option>
-                    {halls
-                      .filter((h) => h.id !== editingHallId)
-                      .map((h) => (
-                        <option key={h.id} value={h.id}>
-                          {isRtl ? h.name_ar : h.name}
-                        </option>
-                      ))}
-                  </select>
-                </div>
+                {halls.length > 1 && (
+                  <div className="sm:col-span-2">
+                    <label className={labelCls}>{tr('قابلة للدمج مع القاعة', 'Combinable Partition Hall')}</label>
+                    <select className={inputCls} value={hallForm.combinable_with_hall_id} onChange={(e) => setHallForm({ ...hallForm, combinable_with_hall_id: e.target.value })}>
+                      <option value="">{tr('لا يوجد دمج', 'None')}</option>
+                      {halls
+                        .filter((h) => h.id !== editingHallId)
+                        .map((h) => (
+                          <option key={h.id} value={h.id}>
+                            {isRtl ? h.name_ar : h.name}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
                 <div className="flex items-end gap-2">
                   <button
                     type="submit"
@@ -495,15 +594,21 @@ export default function SaasOwnerPortalPage() {
                     className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-50"
                   >
                     <Plus className="h-4 w-4" />
-                    <span>{editingHallId ? tr('حفظ التعديل', 'Update Hall') : tr('إضافة قاعة', 'Add Hall')}</span>
+                    <span>{editingHallId ? tr('حفظ التعديل', 'Update Hall') : tr('إنشاء القاعة الرئيسية', 'Create Primary Hall')}</span>
                   </button>
                   {editingHallId && (
-                    <button type="button" onClick={() => setEditingHallId(null)} className="min-h-[42px] rounded-lg border border-slate-300 px-3 text-xs dark:border-slate-700">
-                      {tr('إلغاء', 'Cancel')}
-                    </button>
+                    <BackButton
+                      locale={locale}
+                      showLabel
+                      labelAr="رجوع"
+                      labelEn="Back"
+                      onClick={() => setEditingHallId(null)}
+                      className="!min-h-[42px] px-3"
+                    />
                   )}
                 </div>
               </form>
+              )}
             </SpotlightCard>
 
             <SpotlightCard className="space-y-4 text-start">
@@ -543,27 +648,49 @@ export default function SaasOwnerPortalPage() {
                 </div>
               </form>
             </SpotlightCard>
+
+            {tenantBillingInvoices.length > 0 && (
+              <SpotlightCard className="space-y-3 text-start">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <SpotlightHeading as="h2" className="flex items-center gap-2 text-lg">
+                    <Wallet className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
+                    <span>{tr('فواتير اشتراك منصة إيفنت ليدجر', 'EventLedger Subscription Invoices')}</span>
+                  </SpotlightHeading>
+                  <Link
+                    href={tenantPath(locale, activeSlug, '/erp/settings/payments')}
+                    className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold dark:border-slate-700"
+                  >
+                    {tr('إدارة السداد من ERP', 'Manage in ERP Payments')}
+                  </Link>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {tenantBillingInvoices.map((inv) => (
+                    <div key={inv.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 p-3 text-xs dark:border-slate-800">
+                      <div>
+                        <div dir="ltr" className="font-mono font-bold">{inv.invoice_number} · {inv.amount} {inv.currency}</div>
+                        <div className="text-[11px] text-slate-500">{inv.subscription_tier} · {inv.status}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadAuthorizedFile(
+                            `/api/v1/exports/platform-invoices/${inv.id}/pdf?locale=${locale}`,
+                            `${inv.invoice_number}-${locale}.pdf`
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1.5 font-semibold dark:border-slate-700"
+                      >
+                        <FileDown className="h-3.5 w-3.5" />
+                        <span>PDF</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </SpotlightCard>
+            )}
           </section>
         ) : (
-          <SpotlightCard className="flex flex-wrap items-center justify-between gap-4 text-start">
-            <div>
-              <h2 className="text-base font-bold">
-                {tr('هل لديك منشأة مسجلة بالفعل؟', 'Already have a registered venue workspace?')}
-              </h2>
-              <p className="text-xs text-slate-500">
-                {tr(
-                  'سجّل الدخول بحساب مالك القاعة لإدارة القاعات، الهوية البصرية، وحصص الواتساب.',
-                  'Sign in with your venue owner account to manage halls, white-label branding, and quotas.'
-                )}
-              </p>
-            </div>
-            <Link
-              href={`/${locale}/staff-login`}
-              className="inline-flex min-h-[42px] items-center rounded-xl bg-[var(--brand-primary,#D4AF37)] px-5 py-2 text-xs font-bold text-slate-950"
-            >
-              {tr('تسجيل دخول المالك / الموظف', 'Venue Owner Sign In')}
-            </Link>
-          </SpotlightCard>
+          <PlatformWorkspaceSelectorCard locale={locale} mode="SAAS_PORTAL" />
         )}
 
         {/* Section B: Multi-Currency SaaS Subscription Tiers */}
@@ -662,6 +789,59 @@ export default function SaasOwnerPortalPage() {
                 <span>{tr('عزل كامل لبيانات كل منشأة (Strict tenant_id)', 'Strict multi-tenant database isolation')}</span>
               </div>
             </div>
+
+            {platformMethods.length > 0 && (
+              <div className="space-y-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-3.5 text-xs">
+                <div className="flex items-center gap-2 font-bold text-amber-600 dark:text-amber-300">
+                  <Landmark className="h-4 w-4 shrink-0" />
+                  <span>{tr('حسابات وطرق السداد الرسمية لمنصة إيفنت ليدجر', 'Official EventLedger Platform Payment Channels')}</span>
+                </div>
+                {platformBillingNote && (
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    {isRtl ? platformBillingNote.ar : platformBillingNote.en}
+                  </p>
+                )}
+                <div className="space-y-2">
+                  {platformMethods.map((pm) => {
+                    const num = pm.account_number || pm.iban || pm.merchant_code || '';
+                    return (
+                      <div key={pm.code} className="rounded-xl border border-slate-200 bg-white/80 p-2.5 dark:border-slate-800 dark:bg-slate-900/80">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold">{isRtl ? pm.label_ar : pm.label_en}</span>
+                          <span className="font-mono text-[10px] text-slate-500">{pm.currency || 'USD'}</span>
+                        </div>
+                        {num && (
+                          <div dir="ltr" className="mt-1 flex items-center justify-between gap-2 font-mono text-[11px]">
+                            <span>{num}</span>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await navigator.clipboard.writeText(num);
+                                  setCopiedPlatformCode(pm.code);
+                                  setTimeout(() => setCopiedPlatformCode(null), 1500);
+                                } catch {
+                                  /* ignore */
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-slate-300 px-1.5 py-0.5 text-[10px] dark:border-slate-700"
+                            >
+                              {copiedPlatformCode === pm.code ? <Check className="h-2.5 w-2.5 text-emerald-500" /> : <Copy className="h-2.5 w-2.5" />}
+                              <span>{copiedPlatformCode === pm.code ? tr('نُسخ', 'Copied') : tr('نسخ', 'Copy')}</span>
+                            </button>
+                          </div>
+                        )}
+                        {pm.iban && <div dir="ltr" className="font-mono text-[10px] text-slate-500">IBAN: {pm.iban}</div>}
+                        {pm.merchant_code && <div dir="ltr" className="font-mono text-[10px] text-slate-500">Merchant: {pm.merchant_code}</div>}
+                        {(isRtl ? pm.instructions_ar : pm.instructions_en) && (
+                          <p className="mt-1 text-[10px] text-slate-500">{isRtl ? pm.instructions_ar : pm.instructions_en}</p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <SpotlightCard className="text-start lg:col-span-3">
@@ -673,7 +853,7 @@ export default function SaasOwnerPortalPage() {
               {regError && <p className="rounded-lg bg-rose-500/10 p-2.5 text-xs text-rose-500">{regError}</p>}
               <div>
                 <label className={labelCls}>{tr('اسم المنشأة / القاعة', 'Venue Name')}</label>
-                <input ref={venueNameRef} required className={inputCls} value={regForm.venue_name} onChange={(e) => setRegForm({ ...regForm, venue_name: e.target.value })} />
+                <input ref={venueNameRef} required minLength={2} maxLength={120} className={inputCls} value={regForm.venue_name} onChange={(e) => setRegForm({ ...regForm, venue_name: e.target.value })} />
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
@@ -681,9 +861,11 @@ export default function SaasOwnerPortalPage() {
                   <input
                     required
                     dir="ltr"
+                    minLength={3}
+                    maxLength={40}
                     className={`${inputCls} font-mono`}
                     value={regForm.slug}
-                    onChange={(e) => setRegForm({ ...regForm, slug: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '') })}
+                    onChange={(e) => setRegForm({ ...regForm, slug: sanitizeSlugInput(e.target.value) })}
                   />
                   {slugAvailable !== null && (
                     <p className={`mt-1 text-[11px] ${slugAvailable ? 'text-emerald-500' : 'text-rose-500'}`}>
@@ -704,23 +886,64 @@ export default function SaasOwnerPortalPage() {
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
                   <label className={labelCls}>{tr('اسم المالك', 'Owner Full Name')}</label>
-                  <input required className={inputCls} value={regForm.owner_name} onChange={(e) => setRegForm({ ...regForm, owner_name: e.target.value })} />
+                  <input required minLength={2} maxLength={120} className={inputCls} value={regForm.owner_name} onChange={(e) => setRegForm({ ...regForm, owner_name: e.target.value })} />
                 </div>
                 <div>
                   <label className={labelCls}>{tr('الجوال / واتساب', 'Owner Phone')}</label>
-                  <input required dir="ltr" className={inputCls} value={regForm.owner_phone} onChange={(e) => setRegForm({ ...regForm, owner_phone: e.target.value })} />
+                  <input
+                    required
+                    dir="ltr"
+                    type="tel"
+                    inputMode="tel"
+                    maxLength={16}
+                    placeholder="+967770000000"
+                    className={inputCls}
+                    value={regForm.owner_phone}
+                    onChange={(e) => setRegForm({ ...regForm, owner_phone: sanitizePhoneInput(e.target.value) })}
+                  />
+                  {regForm.owner_phone.trim().length > 0 && !validatePhoneClient(regForm.owner_phone, locale).valid && (
+                    <p className="mt-1 text-[11px] text-rose-500">{validatePhoneClient(regForm.owner_phone, locale).error}</p>
+                  )}
                 </div>
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
                   <label className={labelCls}>{tr('البريد الإلكتروني', 'Owner Email')}</label>
-                  <input type="email" dir="ltr" className={inputCls} value={regForm.owner_email} onChange={(e) => setRegForm({ ...regForm, owner_email: e.target.value })} />
+                  <input type="email" dir="ltr" maxLength={160} className={inputCls} value={regForm.owner_email} onChange={(e) => setRegForm({ ...regForm, owner_email: e.target.value })} />
                 </div>
                 <div>
                   <label className={labelCls}>{tr('كلمة المرور', 'Password')}</label>
                   <input type="password" required minLength={8} className={inputCls} value={regForm.owner_password} onChange={(e) => setRegForm({ ...regForm, owner_password: e.target.value })} />
                 </div>
               </div>
+              {platformMethods.length > 0 && (
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <label className={labelCls}>{tr('وسيلة سداد اشتراك المنصة', 'Platform Payment Channel')}</label>
+                    <select
+                      className={inputCls}
+                      value={regForm.selected_platform_payment_method}
+                      onChange={(e) => setRegForm({ ...regForm, selected_platform_payment_method: e.target.value })}
+                    >
+                      {platformMethods.map((pm) => (
+                        <option key={pm.code} value={pm.code}>
+                          {isRtl ? pm.label_ar : pm.label_en}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className={labelCls}>{tr('مرجع الحوالة (اختياري الآن)', 'Transfer Reference (optional now)')}</label>
+                    <input
+                      dir="ltr"
+                      className={inputCls}
+                      value={regForm.payment_transfer_reference}
+                      onChange={(e) => setRegForm({ ...regForm, payment_transfer_reference: e.target.value })}
+                      placeholder="REF-2026..."
+                    />
+                  </div>
+                </div>
+              )}
               <button
                 type="submit"
                 disabled={regBusy}
@@ -733,57 +956,7 @@ export default function SaasOwnerPortalPage() {
         </section>
 
         {/* Section D: Native Windows .exe & Android .apk Download Cards */}
-        <section className="grid grid-cols-1 gap-6 md:grid-cols-2">
-          <SpotlightCard id="download-windows" className="scroll-mt-20 flex flex-col justify-between gap-4 text-start">
-            <div className="space-y-2">
-              <div className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--brand-primary,#D4AF37)]/15 text-[var(--brand-primary,#D4AF37)]">
-                <Laptop className="h-5 w-5" />
-              </div>
-              <SpotlightHeading as="h3" className="text-lg">
-                {tr('تطبيق سطح المكتب لنظام ويندوز (Windows .exe)', 'EventLedger Desktop for Windows (.exe)')}
-              </SpotlightHeading>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                {tr(
-                  'مبني بتقنية Tauri v2 مع طابور مزامنة أوفلاين، دعم طابعات الإيصالات، وربط مباشر بمساحة عمل منشأتك.',
-                  'Built with Tauri v2 featuring offline-first sync queue, thermal printer support, and direct workspace binding.'
-                )}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <a href="#onboarding" className="inline-flex min-h-[40px] items-center rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 py-2 text-xs font-bold text-slate-950">
-                {tr('تحميل حزمة Windows .exe', 'Download Windows .exe')}
-              </a>
-              <span dir="ltr" className="font-mono text-[11px] text-slate-500">
-                Tauri v2 · x64
-              </span>
-            </div>
-          </SpotlightCard>
-
-          <SpotlightCard id="download-android" className="scroll-mt-20 flex flex-col justify-between gap-4 text-start">
-            <div className="space-y-2">
-              <div className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--brand-primary,#D4AF37)]/15 text-[var(--brand-primary,#D4AF37)]">
-                <Smartphone className="h-5 w-5" />
-              </div>
-              <SpotlightHeading as="h3" className="text-lg">
-                {tr('تطبيق أندرويد الميداني (Android .apk)', 'EventLedger Mobile for Android (.apk)')}
-              </SpotlightHeading>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                {tr(
-                  'مبني بتقنية Capacitor 6 لمسح تصاريح QR على البوابات، فحص الأضرار بالكاميرا، ومتابعة جدول التشغيل BEO.',
-                  'Powered by Capacitor 6 for gate QR scanning, camera-backed damage inspections, and live BEO operational checklists.'
-                )}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <a href="#onboarding" className="inline-flex min-h-[40px] items-center rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 py-2 text-xs font-bold text-slate-950">
-                {tr('تحميل حزمة Android .apk', 'Download Android .apk')}
-              </a>
-              <span dir="ltr" className="font-mono text-[11px] text-slate-500">
-                Capacitor 6 · Android 10+
-              </span>
-            </div>
-          </SpotlightCard>
-        </section>
+        <NativeAppDownloadsSection locale={locale} mode="PLATFORM" tenantSlug={effectiveWorkspaceSlug || null} />
       </main>
     </div>
   );

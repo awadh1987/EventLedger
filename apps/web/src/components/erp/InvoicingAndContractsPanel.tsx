@@ -8,14 +8,20 @@ import {
   ExternalLink,
   FileDown,
   FileSignature,
+  Loader2,
   Percent,
   RotateCcw,
   Share2,
   Sparkles,
   X,
 } from 'lucide-react';
-import { apiFetch, downloadAuthorizedFile, tenantPath } from '@/lib/api';
+import { apiFetch, createIdempotencyKey, downloadAuthorizedFile, tenantPath } from '@/lib/api';
+import { buildSanitizedWhatsAppUrl } from '@/lib/validation';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { BackButton } from '@/components/ui/BackButton';
+import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
+import { ModalOverlay } from '@/components/ui/ModalOverlay';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 
 export interface ErpInvoiceDetail {
@@ -101,9 +107,10 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
   const isRtl = locale === 'ar';
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
 
-  const [busy, setBusy] = useState(false);
+  const { busy, isBusy, runLocked } = useActionLock();
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirmCountersignOpen, setConfirmCountersignOpen] = useState(false);
 
   // Per-milestone verify / return inputs
   const [methods, setMethods] = useState<Record<string, string>>({});
@@ -119,119 +126,115 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
   const [contractModal, setContractModal] = useState<ContractModalData | null>(null);
   const [aiNotes, setAiNotes] = useState('');
 
-  const verifyMilestone = async (mId: string, isDeposit = false, defaultMethod?: string | null) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await apiFetch<{ journal_entry_number: string }>(`/api/v1/erp/finance/milestones/${mId}/verify`, {
-        method: 'PATCH',
-        body: {
-          payment_method: methods[mId] || defaultMethod || 'KURAIMI_BANK',
-          is_security_deposit: isDeposit,
-          reference: refs[mId] || 'ERP Verified Transfer',
-        },
-      });
-      setNotice(tr(`تم اعتماد الدفعة وترحيل القيد ${res.journal_entry_number}`, `Milestone verified & posted GL ${res.journal_entry_number}`));
-      await onRefresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Verification failed');
-    } finally {
-      setBusy(false);
-    }
-  };
+  useAutoDismiss(notice, () => setNotice(null), 4000);
 
-  const submitReturnMilestone = async (mId: string) => {
+  const verifyMilestone = (mId: string, isDeposit = false, defaultMethod?: string | null) =>
+    runLocked(`verify:${mId}`, async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ journal_entry_number: string }>(`/api/v1/erp/finance/milestones/${mId}/verify`, {
+          method: 'PATCH',
+          idempotencyKey: createIdempotencyKey('verify'),
+          body: {
+            payment_method: methods[mId] || defaultMethod || 'KURAIMI_BANK',
+            is_security_deposit: isDeposit,
+            reference: refs[mId] || 'ERP Verified Transfer',
+          },
+        });
+        setNotice(tr(`تم اعتماد الدفعة وترحيل القيد ${res.journal_entry_number}`, `Milestone verified & posted GL ${res.journal_entry_number}`));
+        await onRefresh();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Verification failed');
+      }
+    });
+
+  const submitReturnMilestone = (mId: string) => {
     if (returnRemarks.trim().length < 2) {
       setError(tr('يرجى إدخال سبب الإعادة للعميل.', 'Provide clear return remarks for the client.'));
       return;
     }
-    setBusy(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/v1/erp/finance/milestones/${mId}/return`, {
-        method: 'PATCH',
-        body: { remarks: returnRemarks.trim() },
-      });
-      setNotice(tr('تمت إعادة الإيصال للعميل للتعديل وإرسال إشعار.', 'Receipt returned for amendment & client notified.'));
-      setReturnTargetId(null);
-      setReturnRemarks('');
-      await onRefresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to return milestone');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`return:${mId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/erp/finance/milestones/${mId}/return`, {
+          method: 'PATCH',
+          body: { remarks: returnRemarks.trim() },
+        });
+        setNotice(tr('تمت إعادة الإيصال للعميل للتعديل وإرسال إشعار.', 'Receipt returned for amendment & client notified.'));
+        setReturnTargetId(null);
+        setReturnRemarks('');
+        await onRefresh();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to return milestone');
+      }
+    });
   };
 
-  const applyDiscount = async (inv: ErpInvoiceDetail) => {
+  const applyDiscount = (inv: ErpInvoiceDetail) => {
     const rawPct = discountInputs[inv.id] ?? String(inv.discount_percent ?? 0);
     const pct = Number(rawPct);
     if (Number.isNaN(pct) || pct < 0 || pct > 100) {
       setError(tr('أدخل نسبة خصم صحيحة بين 0 و 100%', 'Enter a valid discount percentage (0–100%).'));
       return;
     }
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await apiFetch<{ total_amount: number; discount_amount: number; journal_entry_number?: string | null }>(
-        `/api/v1/erp/finance/invoices/${inv.id}/discount`,
-        {
-          method: 'PATCH',
-          body: { discount_percent: pct, remarks: discountNotes[inv.id] || null },
-        }
-      );
-      setNotice(
-        tr(
-          `تم تطبيق خصم ${pct}% (صافي الفاتورة: ${res.total_amount.toLocaleString()}) ${res.journal_entry_number ? `· قيد ${res.journal_entry_number}` : ''}`,
-          `Discount ${pct}% applied (New Total: ${res.total_amount.toLocaleString()}) ${res.journal_entry_number ? `· GL ${res.journal_entry_number}` : ''}`
-        )
-      );
-      await onRefresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to apply discount');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked(`discount:${inv.id}`, async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ total_amount: number; discount_amount: number; journal_entry_number?: string | null }>(
+          `/api/v1/erp/finance/invoices/${inv.id}/discount`,
+          {
+            method: 'PATCH',
+            body: { discount_percent: pct, remarks: discountNotes[inv.id] || null },
+          }
+        );
+        setNotice(
+          tr(
+            `تم تطبيق خصم ${pct}% (صافي الفاتورة: ${res.total_amount.toLocaleString()}) ${res.journal_entry_number ? `· قيد ${res.journal_entry_number}` : ''}`,
+            `Discount ${pct}% applied (New Total: ${res.total_amount.toLocaleString()}) ${res.journal_entry_number ? `· GL ${res.journal_entry_number}` : ''}`
+          )
+        );
+        await onRefresh();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to apply discount');
+      }
+    });
   };
 
-  const shareDoc = async (
+  const shareDoc = (
     eventId: string,
     documentType: 'INVOICE' | 'CONTRACT' | 'DEPOSIT_SETTLEMENT',
-    channel: 'WHATSAPP' | 'EMAIL',
+    channel: 'WHATSAPP' | 'SMS' | 'EMAIL',
     phone?: string | null
-  ) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await apiFetch<{ delivery_status: string; whatsapp_url?: string | null; mailto_url?: string | null; download_url: string }>(
-        `/api/v1/events/${eventId}/share-document`,
-        {
-          method: 'POST',
-          body: { document_type: documentType, channel, recipient_phone: phone || null, locale },
+  ) =>
+    runLocked(`share:${eventId}:${documentType}:${channel}`, async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ delivery_status: string; whatsapp_url?: string | null; mailto_url?: string | null; download_url: string }>(
+          `/api/v1/events/${eventId}/share-document`,
+          {
+            method: 'POST',
+            body: { document_type: documentType, channel, recipient_phone: phone || null, locale },
+          }
+        );
+        setNotice(
+          tr(
+            `تم تسجيل ومشاركة المستند عبر ${channel} (${res.delivery_status})`,
+            `Document shared via ${channel} (${res.delivery_status})`
+          )
+        );
+        if (channel === 'WHATSAPP' && res.whatsapp_url && typeof window !== 'undefined') {
+          window.open(res.whatsapp_url, '_blank', 'noopener,noreferrer');
+        } else if (channel === 'EMAIL' && res.mailto_url && typeof window !== 'undefined') {
+          window.open(res.mailto_url, '_blank', 'noopener,noreferrer');
         }
-      );
-      setNotice(
-        tr(
-          `تم تسجيل ومشاركة المستند عبر ${channel} (${res.delivery_status})`,
-          `Document shared via ${channel} (${res.delivery_status})`
-        )
-      );
-      if (channel === 'WHATSAPP' && res.whatsapp_url && typeof window !== 'undefined') {
-        window.open(res.whatsapp_url, '_blank', 'noopener,noreferrer');
-      } else if (channel === 'EMAIL' && res.mailto_url && typeof window !== 'undefined') {
-        window.open(res.mailto_url, '_blank', 'noopener,noreferrer');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Share failed');
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Share failed');
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
-  const openContractStudio = async (inv: ErpInvoiceDetail) => {
-    setBusy(true);
-    setError(null);
-    try {
+  const openContractStudio = (inv: ErpInvoiceDetail) =>
+    runLocked(`open-contract:${inv.event_id}`, async () => {
+      setError(null);
       const existing = await apiFetch<ContractModalData>(`/api/v1/portal/events/${inv.event_id}/contract`).catch(() => null);
       if (existing) {
         setContractModal({
@@ -251,83 +254,80 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
           amendment_remarks: '',
         });
       }
-    } finally {
-      setBusy(false);
-    }
+    });
+
+  const generateAiContract = () => {
+    if (!contractModal) return;
+    return runLocked('ai-gen', async () => {
+      setError(null);
+      try {
+        const data = await apiFetch<ContractModalData>(`/api/v1/events/${contractModal.event_id}/contract/generate-ai`, {
+          method: 'POST',
+          idempotencyKey: createIdempotencyKey('ai-ctr'),
+          body: { custom_clauses_notes: aiNotes.trim() || null, language_focus: 'BOTH' },
+        });
+        setContractModal({
+          ...data,
+          event_code: contractModal.event_code,
+          remarks: data.remarks || '',
+          amendment_remarks: data.amendment_remarks || '',
+        });
+        setNotice(tr(`تم توليد مسودة العقد بالذكاء الاصطناعي (${data.contract_number})`, `AI contract draft generated (${data.contract_number})`));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'AI generation failed');
+      }
+    });
   };
 
-  const generateAiContract = async () => {
+  const saveContractUpdates = (nextStatus?: 'PENDING_REVIEW' | 'APPROVED' | 'RETURNED_FOR_AMENDMENT') => {
     if (!contractModal) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const data = await apiFetch<ContractModalData>(`/api/v1/events/${contractModal.event_id}/contract/generate-ai`, {
-        method: 'POST',
-        body: { custom_clauses_notes: aiNotes.trim() || null, language_focus: 'BOTH' },
-      });
-      setContractModal({
-        ...data,
-        event_code: contractModal.event_code,
-        remarks: data.remarks || '',
-        amendment_remarks: data.amendment_remarks || '',
-      });
-      setNotice(tr(`تم توليد مسودة العقد بالذكاء الاصطناعي (${data.contract_number})`, `AI contract draft generated (${data.contract_number})`));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'AI generation failed');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked('contract-save', async () => {
+      setError(null);
+      try {
+        const updated = await apiFetch<ContractModalData>(`/api/v1/events/${contractModal.event_id}/contract`, {
+          method: 'PATCH',
+          body: {
+            terms_ar: contractModal.terms_ar,
+            terms_en: contractModal.terms_en,
+            status: nextStatus || contractModal.status,
+            remarks: contractModal.remarks || null,
+            amendment_remarks: contractModal.amendment_remarks || null,
+          },
+        });
+        setContractModal({
+          ...updated,
+          event_code: contractModal.event_code,
+          remarks: updated.remarks || '',
+          amendment_remarks: updated.amendment_remarks || '',
+        });
+        setNotice(tr('تم حفظ وتحديث العقد.', 'Contract saved & updated.'));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to save contract');
+      }
+    });
   };
 
-  const saveContractUpdates = async (nextStatus?: 'PENDING_REVIEW' | 'APPROVED' | 'RETURNED_FOR_AMENDMENT') => {
+  const countersignContract = () => {
     if (!contractModal) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const updated = await apiFetch<ContractModalData>(`/api/v1/events/${contractModal.event_id}/contract`, {
-        method: 'PATCH',
-        body: {
-          terms_ar: contractModal.terms_ar,
-          terms_en: contractModal.terms_en,
-          status: nextStatus || contractModal.status,
-          remarks: contractModal.remarks || null,
-          amendment_remarks: contractModal.amendment_remarks || null,
-        },
-      });
-      setContractModal({
-        ...updated,
-        event_code: contractModal.event_code,
-        remarks: updated.remarks || '',
-        amendment_remarks: updated.amendment_remarks || '',
-      });
-      setNotice(tr('تم حفظ وتحديث العقد.', 'Contract saved & updated.'));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save contract');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const countersignContract = async () => {
-    if (!contractModal) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const updated = await apiFetch<ContractModalData>(`/api/v1/erp/events/${contractModal.event_id}/contract/countersign`, {
-        method: 'POST',
-      });
-      setContractModal({
-        ...updated,
-        event_code: contractModal.event_code,
-        remarks: updated.remarks || '',
-        amendment_remarks: updated.amendment_remarks || '',
-      });
-      setNotice(tr('تم اعتماد وتوقيع العقد من إدارة المنشأة.', 'Contract countersigned by Venue Management.'));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Countersign failed');
-    } finally {
-      setBusy(false);
-    }
+    return runLocked('countersign', async () => {
+      setError(null);
+      try {
+        const updated = await apiFetch<ContractModalData>(`/api/v1/erp/events/${contractModal.event_id}/contract/countersign`, {
+          method: 'POST',
+        });
+        setContractModal({
+          ...updated,
+          event_code: contractModal.event_code,
+          remarks: updated.remarks || '',
+          amendment_remarks: updated.amendment_remarks || '',
+        });
+        setNotice(tr('تم اعتماد وتوقيع العقد من إدارة المنشأة.', 'Contract countersigned by Venue Management.'));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Countersign failed');
+      } finally {
+        setConfirmCountersignOpen(false);
+      }
+    });
   };
 
   return (
@@ -422,7 +422,7 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
                       value={discountNotes[inv.id] ?? ''}
                       onChange={(e) => setDiscountNotes((prev) => ({ ...prev, [inv.id]: e.target.value }))}
                       placeholder={tr('سبب الخصم...', 'Discount note...')}
-                      className="min-h-[32px] w-36 rounded border border-slate-300 bg-white px-2 text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                      className="min-h-[32px] w-full min-w-0 rounded border border-slate-300 bg-white px-2 text-[11px] dark:border-slate-700 dark:bg-slate-900 sm:w-36"
                     />
                     <button
                       type="button"
@@ -465,6 +465,20 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
                     >
                       <Share2 className="h-3.5 w-3.5" />
                       <span>{tr('مشاركة واتساب', 'WhatsApp')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => shareDoc(inv.event_id, 'INVOICE', 'SMS', inv.client_phone)}
+                      className="inline-flex min-h-[32px] items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 text-[11px] font-bold text-sky-700 dark:text-sky-300"
+                    >
+                      <span>SMS</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => shareDoc(inv.event_id, 'INVOICE', 'EMAIL', inv.client_phone)}
+                      className="inline-flex min-h-[32px] items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 text-[11px] font-bold text-amber-700 dark:text-amber-300"
+                    >
+                      <span>Email</span>
                     </button>
                     <button
                       type="button"
@@ -519,6 +533,20 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
                               <span>{tr('معاينة الإيصال المرفوع', 'Download Proof')}</span>
                             </button>
                           )}
+                          <a
+                            href={buildSanitizedWhatsAppUrl(
+                              inv.client_phone,
+                              isRtl
+                                ? `إيصال دفعة (${inv.invoice_number} · ${inv.event_code})\nالدفعة: ${m.title}\nالمبلغ: ${Number(m.amount_due).toLocaleString()}\nالحالة: ${m.status}`
+                                : `Payment Receipt (${inv.invoice_number} · ${inv.event_code})\nMilestone: ${m.title}\nAmount: ${Number(m.amount_due).toLocaleString()}\nStatus: ${m.status}`
+                            )}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="ms-2 mt-0.5 inline-flex items-center gap-1 text-[11px] font-bold text-emerald-600 underline dark:text-emerald-400"
+                          >
+                            <Share2 className="h-3 w-3" />
+                            <span>{tr('إيصال واتساب', 'WA Receipt')}</span>
+                          </a>
                         </div>
 
                         {m.status !== 'PAID' && (
@@ -542,9 +570,9 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
                               type="button"
                               disabled={busy}
                               onClick={() => verifyMilestone(m.id, Boolean(m.is_security_deposit), m.payment_method)}
-                              className="inline-flex min-h-[32px] items-center gap-1 rounded bg-emerald-600 px-2.5 text-[11px] font-bold text-white"
+                              className="inline-flex min-h-[32px] items-center gap-1 rounded bg-emerald-600 px-2.5 text-[11px] font-bold text-white disabled:opacity-50"
                             >
-                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              {isBusy(`verify:${m.id}`) ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
                               <span>{tr('اعتماد GL', 'Verify')}</span>
                             </button>
                             <button
@@ -563,12 +591,13 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
                       </div>
 
                       {returnTargetId === m.id && (
-                        <div className="flex flex-wrap gap-2 border-t border-slate-200 pt-2 dark:border-slate-800">
+                        <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-2 dark:border-slate-800">
+                          <BackButton locale={locale} compact onClick={() => setReturnTargetId(null)} />
                           <input
                             value={returnRemarks}
                             onChange={(e) => setReturnRemarks(e.target.value)}
                             placeholder={tr('اكتب سبب إرجاع الإيصال للعميل...', 'Specify why receipt is returned for amendment...')}
-                            className="min-h-[34px] flex-1 rounded border border-amber-500/50 bg-white px-2.5 text-xs dark:bg-slate-900"
+                            className="min-h-[34px] min-w-0 flex-1 rounded border border-amber-500/50 bg-white px-2.5 text-xs dark:bg-slate-900"
                           />
                           <button
                             type="button"
@@ -597,27 +626,33 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
       )}
 
       {/* AI Contract Drafting & Review Modal */}
-      {contractModal && (
-        <div dir={isRtl ? 'rtl' : 'ltr'} className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
-          <SpotlightCard className="max-h-[90vh] w-full max-w-4xl space-y-4 overflow-y-auto text-start">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <FileSignature className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
-                <SpotlightHeading as="h3" className="text-lg">
-                  {tr(`استوديو العقود بالذكاء الاصطناعي (${contractModal.event_code})`, `AI Contract Studio (${contractModal.event_code})`)}
-                </SpotlightHeading>
-                <span className="rounded-full bg-slate-800 px-2.5 py-0.5 font-mono text-[10px] font-bold text-white">
-                  {contractModal.contract_number || 'NEW'} · {contractModal.status}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <BackButton locale={locale} compact onClick={() => setContractModal(null)} />
-                <button type="button" onClick={() => setContractModal(null)} className="rounded p-1 text-slate-400 hover:text-white">
-                  <X className="h-5 w-5" />
-                </button>
-              </div>
-            </div>
-
+      <ModalOverlay
+        open={Boolean(contractModal)}
+        onClose={() => setContractModal(null)}
+        onBack={() => setContractModal(null)}
+        busy={busy}
+        locale={locale}
+        maxWidthClass="max-w-4xl"
+        title={
+          contractModal ? (
+            <span className="inline-flex items-center gap-2">
+              <FileSignature className="h-5 w-5 shrink-0 text-[var(--brand-primary,#D4AF37)]" />
+              <span>{tr(`استوديو العقود بالذكاء الاصطناعي (${contractModal.event_code})`, `AI Contract Studio (${contractModal.event_code})`)}</span>
+            </span>
+          ) : (
+            ''
+          )
+        }
+        headerExtra={
+          contractModal ? (
+            <span className="rounded-full bg-slate-800 px-2.5 py-0.5 font-mono text-[10px] font-bold text-white">
+              {contractModal.contract_number || 'NEW'} · {contractModal.status}
+            </span>
+          ) : undefined
+        }
+      >
+        {contractModal && (
+          <div className="space-y-4 text-start">
             {contractModal.amendment_remarks && (
               <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300">
                 <strong>{tr('ملاحظات التعديل المطلوبة:', 'Amendment Remarks:')}</strong> {contractModal.amendment_remarks}
@@ -629,15 +664,15 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
                 value={aiNotes}
                 onChange={(e) => setAiNotes(e.target.value)}
                 placeholder={tr('شروط خاصة لإدراجها في التوليد الذكي (اختياري)...', 'Custom clauses/notes for AI contract generator (optional)...')}
-                className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
+                className="min-h-[38px] min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
               />
               <button
                 type="button"
                 disabled={busy}
                 onClick={generateAiContract}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950"
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950 disabled:opacity-50"
               >
-                <Sparkles className="h-4 w-4" />
+                {isBusy('ai-gen') ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
                 <span>{tr('توليد / تحديث العقد بالذكاء الاصطناعي', 'Generate Grounded AI Contract (AR/EN)')}</span>
               </button>
               {contractModal.contract_number && (
@@ -657,8 +692,8 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
               )}
             </div>
 
-            <div className="grid gap-3 text-xs md:grid-cols-2">
-              <div>
+            <div className="grid grid-cols-1 gap-3 text-xs md:grid-cols-2">
+              <div className="min-w-0">
                 <label className="mb-1 block font-bold">{tr('بنود العقد بالعربية (AR)', 'Arabic Contract Clauses')}</label>
                 <textarea
                   dir="rtl"
@@ -668,7 +703,7 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
                   className="w-full rounded-lg border border-slate-300 bg-white p-3 leading-relaxed dark:border-slate-700 dark:bg-slate-950"
                 />
               </div>
-              <div>
+              <div className="min-w-0">
                 <label className="mb-1 block font-bold">{tr('بنود العقد بالإنجليزية (EN)', 'English Contract Clauses')}</label>
                 <textarea
                   dir="ltr"
@@ -692,23 +727,39 @@ export function InvoicingAndContractsPanel({ locale, tenantSlug, invoices, onRef
                   type="button"
                   disabled={busy || !contractModal.contract_number}
                   onClick={() => saveContractUpdates('PENDING_REVIEW')}
-                  className="min-h-[38px] rounded-lg border border-slate-300 px-3.5 font-bold dark:border-slate-700"
+                  className="min-h-[38px] rounded-lg border border-slate-300 px-3.5 font-bold disabled:opacity-50 dark:border-slate-700"
                 >
                   {tr('حفظ وإرسال للمراجعة', 'Save & Send to Client')}
                 </button>
                 <button
                   type="button"
                   disabled={busy || !contractModal.contract_number}
-                  onClick={countersignContract}
-                  className="min-h-[38px] rounded-lg bg-emerald-600 px-4 font-bold text-white disabled:opacity-40"
+                  onClick={() => setConfirmCountersignOpen(true)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-emerald-600 px-4 font-bold text-white disabled:opacity-40"
                 >
-                  {tr('اعتماد وتوقيع الإدارة', 'Staff Countersign')}
+                  {isBusy('countersign') && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>{tr('اعتماد وتوقيع الإدارة', 'Staff Countersign')}</span>
                 </button>
               </div>
             </div>
-          </SpotlightCard>
-        </div>
-      )}
+          </div>
+        )}
+      </ModalOverlay>
+
+      <ConfirmActionModal
+        open={confirmCountersignOpen && Boolean(contractModal)}
+        locale={locale}
+        tone="primary"
+        loading={isBusy('countersign')}
+        title={tr('تأكيد الاعتماد النهائي للعقد', 'Confirm Management Countersignature')}
+        description={tr(
+          `سيتم توقيع العقد (${contractModal?.contract_number || ''}) من طرف إدارة المنشأة وإرسال إشعار رسمي للعميل. هل تود المتابعة؟`,
+          `Contract (${contractModal?.contract_number || ''}) will be officially countersigned by management and the client will be notified. Continue?`
+        )}
+        confirmLabel={tr('اعتماد وتوقيع الآن', 'Countersign Now')}
+        onCancel={() => setConfirmCountersignOpen(false)}
+        onConfirm={countersignContract}
+      />
     </SpotlightCard>
   );
 }

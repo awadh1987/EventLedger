@@ -1,28 +1,49 @@
+from datetime import datetime, timedelta, timezone
 from typing import Optional
+import uuid as _uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.validators import validate_email_strict, validate_strict_phone
 from app.core.security import (
     AuthContext,
+    bearer_scheme,
+    check_auth_rate_limit,
+    check_endpoint_rate_limit,
+    clear_auth_failures,
     create_access_token,
     get_current_auth,
     hash_password,
     issue_otp_code_async,
+    record_auth_failure,
     resolve_effective_permissions,
+    revoke_access_token_async,
     verify_otp_code_async,
     verify_password,
 )
 from app.core.tenant_middleware import resolve_active_tenant_by_slug
 from app.models.base import utcnow
+from app.models.events import AuditLog
 from app.models.tenant import Tenant
 from app.models.users import ClientCategory, ClientProfile, StaffProfile, User, UserType
+from app.services.comms_service import CommsService, normalize_e164_phone
 
 auth_router = APIRouter(prefix="/api/v1/auth", tags=["Authentication & 2FA OTP"])
+
+_OTP_RESEND_COOLDOWNS: dict[str, datetime] = {}
+_OTP_IDEMPOTENCY_CACHE: dict[str, tuple[datetime, dict]] = {}
+OTP_RESEND_COOLDOWN_SECONDS = 15
+
+
+def clear_otp_cooldowns() -> None:
+    _OTP_RESEND_COOLDOWNS.clear()
+    _OTP_IDEMPOTENCY_CACHE.clear()
 
 
 class LoginBody(BaseModel):
@@ -35,6 +56,11 @@ class OtpRequestBody(BaseModel):
     identifier: str
     password: Optional[str] = None
     tenant_slug: Optional[str] = None
+    purpose: Optional[str] = "PASSWORD_RESET"
+
+
+class Toggle2faBody(BaseModel):
+    enabled: bool
 
 
 class ChangePasswordBody(BaseModel):
@@ -43,15 +69,33 @@ class ChangePasswordBody(BaseModel):
 
 
 class ClientRegisterBody(BaseModel):
-    full_name: str = Field(..., min_length=2)
-    phone: str = Field(..., min_length=7)
-    email: Optional[str] = None
-    password: str = Field(..., min_length=8)
+    full_name: str = Field(..., min_length=2, max_length=120)
+    phone: str = Field(..., min_length=7, max_length=32)
+    email: Optional[str] = Field(default=None, max_length=160)
+    password: str = Field(..., min_length=8, max_length=128)
     client_category: ClientCategory = ClientCategory.INDIVIDUAL_B2C
-    company_name: Optional[str] = None
-    tax_id: Optional[str] = None
-    national_id_or_cr: Optional[str] = None
-    tenant_slug: Optional[str] = None
+    company_name: Optional[str] = Field(default=None, max_length=120)
+    tax_id: Optional[str] = Field(default=None, max_length=60)
+    national_id_or_cr: Optional[str] = Field(default=None, max_length=60)
+    tenant_slug: Optional[str] = Field(default=None, max_length=40)
+
+    @field_validator("full_name")
+    @classmethod
+    def _clean_full_name(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
+
+    @field_validator("phone")
+    @classmethod
+    def _check_phone(cls, v: str) -> str:
+        return validate_strict_phone(v)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, v: Optional[str]) -> Optional[str]:
+        return validate_email_strict(v)
 
 
 class ResetPasswordBody(BaseModel):
@@ -143,7 +187,16 @@ async def _find_user(
     allow_cross_tenant_client_provision: bool = False,
 ) -> Optional[User]:
     clean = identifier.strip()
-    ident_filter = or_(User.phone == clean, User.email == clean.lower())
+    phone_candidates = {clean}
+    norm_e164, norm_digits = normalize_e164_phone(clean)
+    if norm_e164 and norm_digits:
+        phone_candidates.add(norm_e164)
+        phone_candidates.add(norm_digits)
+        if norm_digits.startswith("967") and len(norm_digits) == 12:
+            phone_candidates.add(f"0{norm_digits[3:]}")
+            phone_candidates.add(norm_digits[3:])
+            phone_candidates.add(f"00{norm_digits}")
+    ident_filter = or_(User.phone.in_(list(phone_candidates)), User.email == clean.lower())
 
     if tenant:
         local_user = (
@@ -254,8 +307,55 @@ async def _staff_meta(db: AsyncSession, user: User) -> tuple[Optional[object], O
     return None, None, None
 
 
+def _auth_rate_key(request: Request, identifier: str) -> str:
+    host = request.client.host if request.client and request.client.host else "local"
+    return f"{host}:{identifier.strip().lower()}"
+
+
+async def _verify_user_otp(
+    user: Optional[User],
+    raw_identifier: str,
+    otp_code: str,
+    *,
+    otp_scope: str,
+    tenant_scope: Optional[str] = None,
+) -> bool:
+    candidates: list[str] = []
+    if user is not None:
+        candidates.append(str(user.id))
+        if user.phone:
+            candidates.append(user.phone)
+        if user.email:
+            candidates.append(user.email)
+    candidates.append(raw_identifier)
+    norm_e164, norm_digits = normalize_e164_phone(raw_identifier)
+    if norm_e164:
+        candidates.append(norm_e164)
+    if norm_digits:
+        candidates.append(norm_digits)
+
+    scopes: list[str] = [otp_scope]
+    if tenant_scope and tenant_scope not in scopes:
+        scopes.append(tenant_scope)
+    if "global" not in scopes:
+        scopes.append("global")
+
+    seen: set[tuple[str, str]] = set()
+    for sc in scopes:
+        for ident in candidates:
+            key = (sc, ident.strip().lower())
+            if not ident.strip() or key in seen:
+                continue
+            seen.add(key)
+            if await verify_otp_code_async(ident, otp_code, tenant_scope=sc):
+                return True
+    return False
+
+
 @auth_router.post("/login")
 async def password_login(body: LoginBody, request: Request, db: AsyncSession = Depends(get_db)):
+    rate_key = _auth_rate_key(request, body.identifier)
+    check_auth_rate_limit(rate_key)
     tenant = await _resolve_target_tenant(db, request, body.tenant_slug)
     user = await _find_user(
         db,
@@ -265,13 +365,46 @@ async def password_login(body: LoginBody, request: Request, db: AsyncSession = D
         allow_cross_tenant_client_provision=True,
     )
     if not user or not verify_password(body.password, user.password_hash):
+        record_auth_failure(rate_key)
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    clear_auth_failures(rate_key)
 
-    otp_scope = str(tenant.id) if tenant else "global"
+    is_super = user.user_type == UserType.SUPER_ADMIN
+    eff_tenant = (
+        None
+        if is_super
+        else (
+            tenant
+            or (
+                (await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))).scalar_one_or_none()
+                if user.tenant_id
+                else None
+            )
+        )
+    )
+    otp_scope = "global" if is_super else (str(eff_tenant.id) if eff_tenant else "global")
     if user.is_2fa_enabled:
-        otp_code, challenge_id = await issue_otp_code_async(body.identifier, tenant_scope=otp_scope)
+        otp_code, challenge_id = await issue_otp_code_async(str(user.id), tenant_scope=otp_scope)
+        otp_dispatch = await CommsService.send_auth_otp_message(
+            db,
+            user,
+            otp_code,
+            purpose="AUTH_2FA_OTP",
+            tenant=eff_tenant,
+            locale=user.preferred_lang or ("en" if is_super else "ar"),
+        )
         await db.commit()
-        resp = {"status": "OTP_REQUIRED", "challenge_id": challenge_id, "expires_in_seconds": 300}
+        resp = {
+            "status": "OTP_REQUIRED",
+            "challenge_id": challenge_id,
+            "expires_in_seconds": 300,
+            "otp_channel": otp_dispatch["delivery_channel"],
+            "delivery_status": otp_dispatch["delivery_status"],
+            "masked_phone": otp_dispatch["masked_phone"],
+            "masked_destination": otp_dispatch["masked_destination"],
+            "scope": otp_dispatch["scope"],
+            "resend_cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
+        }
         if settings.DEBUG:
             resp["dev_otp"] = otp_code
         return resp
@@ -280,10 +413,10 @@ async def password_login(body: LoginBody, request: Request, db: AsyncSession = D
     staff_role, custom_role_title, perms = await _staff_meta(db, user)
     await db.commit()
 
-    effective_tid = tenant.id if tenant else user.tenant_id
-    t_slug = tenant.slug if tenant else await _get_user_tenant_slug(db, user, request)
+    effective_tid = None if is_super else (eff_tenant.id if eff_tenant else user.tenant_id)
+    t_slug = None if is_super else (eff_tenant.slug if eff_tenant else await _get_user_tenant_slug(db, user, request))
     token = create_access_token(user.id, effective_tid, user.user_type, staff_role)
-    workspaces = await _list_user_workspaces(db, body.identifier)
+    workspaces = await _list_user_workspaces(db, user.email or user.phone or body.identifier)
     return {
         "status": "OK",
         "access_token": token,
@@ -295,41 +428,122 @@ async def password_login(body: LoginBody, request: Request, db: AsyncSession = D
 
 @auth_router.post("/otp-request")
 async def request_otp(body: OtpRequestBody, request: Request, db: AsyncSession = Depends(get_db)):
+    check_endpoint_rate_limit(request, "auth.otp_request", max_requests=25, window_seconds=60)
+    idem_key = (request.headers.get("X-Idempotency-Key") or "").strip()
+    now = datetime.now(timezone.utc)
+    for k in [key for key, (exp_at, _) in _OTP_IDEMPOTENCY_CACHE.items() if exp_at <= now]:
+        _OTP_IDEMPOTENCY_CACHE.pop(k, None)
+    if idem_key and idem_key in _OTP_IDEMPOTENCY_CACHE:
+        _, cached = _OTP_IDEMPOTENCY_CACHE[idem_key]
+        return dict(cached)
+
+    purpose_key = "AUTH_2FA_OTP" if (body.purpose or "").strip().upper() in ("2FA", "AUTH_2FA_OTP") else "AUTH_PASSWORD_RESET"
     tenant = await _resolve_target_tenant(db, request, body.tenant_slug)
     user = await _find_user(db, body.identifier, tenant, password=body.password)
     if not user:
         raise HTTPException(status_code=404, detail="Account not found")
-    if body.password and not verify_password(body.password, user.password_hash):
+    if purpose_key == "AUTH_2FA_OTP":
+        if not body.password or not verify_password(body.password, user.password_hash):
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+    elif body.password and not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    otp_scope = str(tenant.id) if tenant else "global"
-    otp_code, challenge_id = await issue_otp_code_async(body.identifier, tenant_scope=otp_scope)
-    resp = {"status": "OTP_SENT", "challenge_id": challenge_id, "expires_in_seconds": 300}
+    is_super = user.user_type == UserType.SUPER_ADMIN
+    eff_tenant = (
+        None
+        if is_super
+        else (
+            tenant
+            or (
+                (await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))).scalar_one_or_none()
+                if user.tenant_id
+                else None
+            )
+        )
+    )
+    otp_scope = "global" if is_super else (str(eff_tenant.id) if eff_tenant else "global")
+    cd_key = f"{otp_scope}:{user.id}:{purpose_key}"
+    cd_until = _OTP_RESEND_COOLDOWNS.get(cd_key)
+    if cd_until and now < cd_until:
+        wait_sec = max(1, int((cd_until - now).total_seconds()))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Please wait {wait_sec}s before requesting another OTP code.",
+        )
+
+    otp_code, challenge_id = await issue_otp_code_async(str(user.id), tenant_scope=otp_scope)
+    otp_dispatch = await CommsService.send_auth_otp_message(
+        db,
+        user,
+        otp_code,
+        purpose=purpose_key,
+        tenant=eff_tenant,
+        locale=user.preferred_lang or ("en" if is_super else "ar"),
+    )
+    await db.commit()
+    _OTP_RESEND_COOLDOWNS[cd_key] = now + timedelta(seconds=OTP_RESEND_COOLDOWN_SECONDS)
+    resp = {
+        "status": "OTP_SENT",
+        "challenge_id": challenge_id,
+        "expires_in_seconds": 300,
+        "otp_channel": otp_dispatch["delivery_channel"],
+        "delivery_status": otp_dispatch["delivery_status"],
+        "masked_phone": otp_dispatch["masked_phone"],
+        "masked_destination": otp_dispatch["masked_destination"],
+        "scope": otp_dispatch["scope"],
+        "resend_cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
+    }
     if settings.DEBUG:
         resp["dev_otp"] = otp_code
+    if idem_key:
+        _OTP_IDEMPOTENCY_CACHE[idem_key] = (now + timedelta(seconds=300), dict(resp))
     return resp
 
 
 @auth_router.post("/otp-login")
 async def otp_login(body: OtpLoginBody, request: Request, db: AsyncSession = Depends(get_db)):
+    rate_key = _auth_rate_key(request, f"otp:{body.identifier}")
+    check_auth_rate_limit(rate_key)
     tenant = await _resolve_target_tenant(db, request, body.tenant_slug)
-    otp_scope = str(tenant.id) if tenant else "global"
-    if not await verify_otp_code_async(body.identifier, body.otp_code, tenant_scope=otp_scope):
-        raise HTTPException(status_code=401, detail="Invalid or expired OTP code")
-
     user = await _find_user(db, body.identifier, tenant)
     if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+        record_auth_failure(rate_key)
+        raise HTTPException(status_code=401, detail="Invalid or expired OTP code")
+
+    is_super = user.user_type == UserType.SUPER_ADMIN
+    eff_tenant = (
+        None
+        if is_super
+        else (
+            tenant
+            or (
+                (await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))).scalar_one_or_none()
+                if user.tenant_id
+                else None
+            )
+        )
+    )
+    otp_scope = "global" if is_super else (str(eff_tenant.id) if eff_tenant else "global")
+    if not await _verify_user_otp(
+        user,
+        body.identifier,
+        body.otp_code,
+        otp_scope=otp_scope,
+        tenant_scope=str(tenant.id) if tenant else None,
+    ):
+        record_auth_failure(rate_key)
+        raise HTTPException(status_code=401, detail="Invalid or expired OTP code")
+    clear_auth_failures(rate_key)
 
     user.phone_verified = True
     user.last_login_at = utcnow()
     staff_role, custom_role_title, perms = await _staff_meta(db, user)
     await db.commit()
 
-    effective_tid = tenant.id if tenant else user.tenant_id
-    t_slug = tenant.slug if tenant else await _get_user_tenant_slug(db, user, request)
+    effective_tid = None if is_super else (eff_tenant.id if eff_tenant else user.tenant_id)
+    t_slug = None if is_super else (eff_tenant.slug if eff_tenant else await _get_user_tenant_slug(db, user, request))
     token = create_access_token(user.id, effective_tid, user.user_type, staff_role)
-    workspaces = await _list_user_workspaces(db, body.identifier)
+    workspaces = await _list_user_workspaces(db, user.email or user.phone or body.identifier)
     return {
         "status": "OK",
         "access_token": token,
@@ -347,7 +561,7 @@ async def register_client(body: ClientRegisterBody, request: Request, db: AsyncS
     if not tenant:
         raise HTTPException(status_code=400, detail="Tenant context required")
 
-    phone = body.phone.strip()
+    phone = normalize_e164_phone(body.phone)[0] or body.phone.strip()
     email = body.email.strip().lower() if body.email else None
     if (
         await db.execute(select(User.id).where(User.tenant_id == tenant.id, User.phone == phone))
@@ -379,6 +593,8 @@ async def register_client(body: ClientRegisterBody, request: Request, db: AsyncS
             national_id_or_cr=body.national_id_or_cr.strip() if body.national_id_or_cr else None,
         )
     )
+    await db.flush()
+    await CommsService.send_client_welcome(db, tenant, user, locale=user.preferred_lang or "ar")
     await db.commit()
     token = create_access_token(user.id, tenant.id, user.user_type, None)
     return {
@@ -391,17 +607,67 @@ async def register_client(body: ClientRegisterBody, request: Request, db: AsyncS
 
 @auth_router.post("/reset-password")
 async def reset_password(body: ResetPasswordBody, request: Request, db: AsyncSession = Depends(get_db)):
+    rate_key = _auth_rate_key(request, f"reset:{body.identifier}")
+    check_auth_rate_limit(rate_key)
     tenant = await _resolve_target_tenant(db, request, body.tenant_slug)
-    otp_scope = str(tenant.id) if tenant else "global"
-    if not await verify_otp_code_async(body.identifier, body.otp_code, tenant_scope=otp_scope):
-        raise HTTPException(status_code=401, detail="Invalid or expired OTP code")
     user = await _find_user(db, body.identifier, tenant)
+    is_super = bool(user and user.user_type == UserType.SUPER_ADMIN)
+    otp_scope = "global" if is_super else (str(tenant.id) if tenant else (str(user.tenant_id) if user and user.tenant_id else "global"))
+    if not await _verify_user_otp(
+        user,
+        body.identifier,
+        body.otp_code,
+        otp_scope=otp_scope,
+        tenant_scope=str(tenant.id) if tenant else None,
+    ):
+        record_auth_failure(rate_key)
+        raise HTTPException(status_code=401, detail="Invalid or expired OTP code")
+    clear_auth_failures(rate_key)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     user.password_hash = hash_password(body.new_password)
     user.phone_verified = True
+    eff_tenant_id = None if is_super else (tenant.id if tenant else user.tenant_id)
+    await CommsService.notify_and_whatsapp(
+        db,
+        eff_tenant_id,
+        title="تم تغيير كلمة المرور بنجاح" if (user.preferred_lang or "ar") == "ar" else "Password Updated",
+        content=(
+            "تم تحديث كلمة المرور لحسابك بنجاح عبر رمز التحقق OTP."
+            if (user.preferred_lang or "ar") == "ar"
+            else "Your account password has been reset successfully via OTP verification."
+        ),
+        category="AUTH_SECURITY",
+        template_key="AUTH_PASSWORD_RESET_CONFIRMED",
+        recipient_user_id=user.id,
+        recipient_phone=user.phone,
+        recipient_email=user.email,
+        send_whatsapp=bool(user.phone),
+        send_email=bool(user.email),
+        scope="TENANT" if eff_tenant_id else "PLATFORM",
+        locale=user.preferred_lang or "ar",
+    )
     await db.commit()
     return {"status": "PASSWORD_RESET"}
+
+
+@auth_router.post("/2fa")
+async def toggle_two_factor_auth(
+    body: Toggle2faBody,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    if body.enabled:
+        norm_phone, _ = normalize_e164_phone(auth.user.phone)
+        if not norm_phone:
+            raise HTTPException(
+                status_code=400,
+                detail="A valid WhatsApp phone number is required before enabling 2FA",
+            )
+        auth.user.phone = norm_phone
+    auth.user.is_2fa_enabled = bool(body.enabled)
+    await db.commit()
+    return {"status": "UPDATED", "is_2fa_enabled": bool(auth.user.is_2fa_enabled), "phone": auth.user.phone}
 
 
 @auth_router.post("/change-password")
@@ -418,6 +684,36 @@ async def change_password(
     user.password_hash = hash_password(body.new_password)
     await db.commit()
     return {"status": "PASSWORD_CHANGED"}
+
+
+@auth_router.post("/logout")
+async def logout_session(
+    response: Response,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    revoked = False
+    if credentials and credentials.credentials:
+        claims = await revoke_access_token_async(credentials.credentials)
+        if claims:
+            revoked = True
+            sub = claims.get("sub")
+            tid = claims.get("tenant_id")
+            if sub and tid:
+                try:
+                    db.add(
+                        AuditLog(
+                            tenant_id=_uuid.UUID(str(tid)),
+                            actor_id=_uuid.UUID(str(sub)),
+                            action="USER_LOGGED_OUT",
+                            new_value={"user_id": str(sub), "revoked_jti": claims.get("jti")},
+                        )
+                    )
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+    return {"status": "LOGGED_OUT", "revoked": revoked}
 
 
 @auth_router.get("/me")

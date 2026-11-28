@@ -2,7 +2,10 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { ApiError, apiFetch, getAccessToken, localizedVenueName, setTenantSlug, tenantPath } from '@/lib/api';
+import { Loader2, X } from 'lucide-react';
+import { ApiError, apiFetch, createIdempotencyKey, getAccessToken, localizedVenueName, setTenantSlug, tenantPath } from '@/lib/api';
+import { buildSanitizedWhatsAppUrl, sanitizePhoneInput, validatePhoneClient } from '@/lib/validation';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { BackButton } from '@/components/ui/BackButton';
 import { SelectOrOther } from '@/components/ui/SelectOrOther';
@@ -16,13 +19,6 @@ import type { AuthUser } from '@/lib/types';
 type Locale = 'ar' | 'en';
 type DayStatus = 'AVAILABLE' | 'HOLD_48H' | 'UNAVAILABLE';
 type SlotCode = 'MORNING_09_15' | 'EVENING_17_23' | 'FULL_DAY';
-type PayMethod =
-  | 'KURAIMI_BANK'
-  | 'JAIB_WALLET'
-  | 'JAWALI_WALLET'
-  | 'ONECASH_WALLET'
-  | 'BANK_TRANSFER'
-  | 'PAY_LATER_48H';
 
 interface CalHall {
   id: string;
@@ -31,6 +27,10 @@ interface CalHall {
   capacity_banquet: number;
   capacity_theater: number;
   base_price: number;
+  morning_price?: number | null;
+  evening_price?: number | null;
+  full_day_price?: number | null;
+  combined_hall_rate_percent?: number;
   combinable_with_hall_id: string | null;
   cleaning_buffer_minutes: number;
 }
@@ -41,6 +41,8 @@ interface CatalogFields {
   catering_items?: CateringItem[];
   addon_items?: AddonItem[];
   payment_accounts?: PaymentAccount[];
+  payment_instructions_ar?: string;
+  payment_instructions_en?: string;
 }
 
 interface CalTenant extends CatalogFields {
@@ -74,10 +76,22 @@ interface CateringItem {
 }
 
 interface PaymentAccount {
+  id?: string;
   code: string;
-  labelAr: string;
-  labelEn: string;
+  provider_type?: string;
+  labelAr?: string;
+  labelEn?: string;
+  label_ar?: string;
+  label_en?: string;
   account: string;
+  account_number?: string;
+  account_holder_name?: string | null;
+  account_name?: string | null;
+  iban?: string | null;
+  merchant_code?: string | null;
+  currency?: string | null;
+  instructions_ar?: string | null;
+  instructions_en?: string | null;
 }
 
 type TenantDetail = CatalogFields;
@@ -94,11 +108,14 @@ interface HoldResponse {
   contract: { contract_number: string };
   milestones: { id: string; title: string; amount_due: number; due_date: string; status: string; upload_token?: string | null }[];
   payment_accounts: PaymentAccount[];
+  payment_instructions_ar?: string;
+  payment_instructions_en?: string;
 }
 
 interface AddonItem {
   id: string;
   name: string;
+  name_ar?: string | null;
   category: string;
   total_stock: number;
   unit_addon_price: number;
@@ -136,13 +153,20 @@ const SESSIONS: { code: SlotCode; start: string; end: string; ar: string; en: st
   { code: 'FULL_DAY', start: '09:00', end: '23:00', ar: 'يوم كامل', en: 'Full Day' },
 ];
 
-const PAY_OPTIONS: { code: PayMethod; ar: string; en: string }[] = [
+const PAY_OPTIONS: { code: string; ar: string; en: string }[] = [
   { code: 'KURAIMI_BANK', ar: 'بنك الكريمي', en: 'Kuraimi Bank' },
   { code: 'JAIB_WALLET', ar: 'محفظة جيب', en: 'Jaib Wallet' },
   { code: 'JAWALI_WALLET', ar: 'محفظة جوالي', en: 'Jawali Wallet' },
   { code: 'ONECASH_WALLET', ar: 'ون كاش', en: 'OneCash' },
-  { code: 'BANK_TRANSFER', ar: 'تحويل بنكي (IBAN)', en: 'Bank IBAN' },
+  { code: 'CASH', ar: 'دفع نقدي بالمنشأة', en: 'Cash at Finance Desk' },
 ];
+
+const resolveHallSlotBasePrice = (h: CalHall, slotCode: SlotCode): number => {
+  if (slotCode === 'FULL_DAY' && h.full_day_price != null) return Number(h.full_day_price);
+  if (slotCode === 'MORNING_09_15' && h.morning_price != null) return Number(h.morning_price);
+  if (slotCode === 'EVENING_17_23' && h.evening_price != null) return Number(h.evening_price);
+  return Number(h.base_price);
+};
 
 const TXT = {
   title: { ar: 'تقويم التوفر والحجز الموجّه (حتى 5 سنوات)', en: 'Availability & Guided Reservation (Up to 5 Years)' },
@@ -203,6 +227,7 @@ const TXT = {
   holdDesc: { ar: 'نثبّت التاريخ لمدة 48 ساعة دون دفع الآن.', en: 'We keep the date for 48 hours with no payment now.' },
   payNowDesc: { ar: 'ادفع العربون الآن وأرفق الإيصال ليراجعه الحسابات فوراً.', en: 'Pay the deposit now and attach the receipt so Finance can review it immediately.' },
   receiptUploaded: { ar: 'تم رفع الإيصال — الحالة: قيد المراجعة (UNDER_REVIEW)', en: 'Receipt uploaded — status: UNDER_REVIEW' },
+  receiptUploading: { ar: 'جارٍ رفع الإيصال بأمان…', en: 'Uploading receipt…' },
   receiptFailed: { ar: 'تم إنشاء الحجز لكن فشل رفع الإيصال؛ يمكنك رفعه من البوابة.', en: 'Booking created, but the receipt upload failed; you can upload it from the portal.' },
   stock: { ar: 'المتوفر', en: 'In stock' },
   refRequired: { ar: 'أدخل رقم الحوالة أو أرفق الإيصال.', en: 'Enter the transfer reference or attach the receipt.' },
@@ -338,14 +363,19 @@ export default function ThreeMonthBookingEngine({
   const [company, setCompany] = useState('');
   const [taxId, setTaxId] = useState('');
   const [payMode, setPayMode] = useState<'HOLD' | 'PAY_NOW'>('HOLD');
-  const [payMethod, setPayMethod] = useState<PayMethod>('KURAIMI_BANK');
+  const [payMethod, setPayMethod] = useState<string>('KURAIMI_BANK');
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
   const [transferRef, setTransferRef] = useState('');
-  const [receiptState, setReceiptState] = useState<'NONE' | 'UPLOADED' | 'FAILED'>('NONE');
+  const [receiptState, setReceiptState] = useState<'NONE' | 'UPLOADING' | 'UPLOADED' | 'FAILED'>('NONE');
   const [copiedCode, setCopiedCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
+  const inlineAuthLockRef = useRef(false);
+  const holdAttemptKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [result, setResult] = useState<HoldResponse | null>(null);
+
+  useAutoDismiss(inlineAuthMsg, () => setInlineAuthMsg(null), 4000);
 
   /* ---------------- data loading ---------------- */
 
@@ -546,12 +576,26 @@ export default function ThreeMonthBookingEngine({
   const addonItems: AddonItem[] = detail?.addon_items ?? selectedCtx?.tenant.addon_items ?? [];
   const taxRate = detail?.tax_rate ?? selectedCtx?.tenant.tax_rate ?? 0;
   const securityDeposit = detail?.default_security_deposit ?? selectedCtx?.tenant.default_security_deposit ?? 0;
-  const paymentAccounts: PaymentAccount[] = detail?.payment_accounts ?? selectedCtx?.tenant.payment_accounts ?? [];
+  const paymentAccounts: PaymentAccount[] = useMemo(
+    () => detail?.payment_accounts ?? selectedCtx?.tenant.payment_accounts ?? [],
+    [detail?.payment_accounts, selectedCtx?.tenant.payment_accounts]
+  );
+  const paymentInstructions = isAr
+    ? detail?.payment_instructions_ar || selectedCtx?.tenant.payment_instructions_ar || ''
+    : detail?.payment_instructions_en || selectedCtx?.tenant.payment_instructions_en || '';
+
+  useEffect(() => {
+    if (paymentAccounts.length > 0 && !paymentAccounts.some((a) => a.code === payMethod)) {
+      setPayMethod(paymentAccounts[0].code);
+    }
+  }, [paymentAccounts, payMethod]);
 
   const effectiveCateringGuests = cateringGuests !== null ? cateringGuests : guests;
 
   const pricing = useMemo(() => {
-    const hallPrice = selectedDay?.dynamic_price ?? 0;
+    const mult = selectedDay?.multiplier ?? 1;
+    const hallBase = selectedCtx ? resolveHallSlotBasePrice(selectedCtx.hall, slot) : 0;
+    const hallPrice = selectedCtx ? Math.round(hallBase * mult * 100) / 100 : selectedDay?.dynamic_price ?? 0;
     const cat = cateringItems.find((c) => c.id === cateringId);
     const customCatPrice = cateringId === '__OTHER__' ? Math.max(0, Number(customCateringPrice) || 0) : 0;
     const catering = cat
@@ -562,7 +606,11 @@ export default function ThreeMonthBookingEngine({
     const standardAddons = addonItems.reduce((s, a) => s + a.unit_addon_price * (qty[a.id] ?? 0), 0);
     const freeCustomAddons = customAddons.reduce((s, a) => s + Math.max(0, a.unit_price) * Math.max(1, a.quantity), 0);
     const addons = standardAddons + freeCustomAddons;
-    const mergedAddon = activeExtraHalls.reduce((s, eh) => s + Math.round(eh.base_price * 0.85 * 100) / 100, 0);
+    const mergedAddon = activeExtraHalls.reduce((s, eh) => {
+      const ratePct = (eh.combined_hall_rate_percent ?? 85) / 100;
+      const ehSlotPrice = resolveHallSlotBasePrice(eh, slot);
+      return s + Math.round(ehSlotPrice * ratePct * 100) / 100;
+    }, 0);
     const rawSubtotal = hallPrice + catering + addons + mergedAddon;
     const discount =
       appliedOffer?.discount_percent && appliedOffer.discount_percent > 0
@@ -572,7 +620,9 @@ export default function ThreeMonthBookingEngine({
     const tax = subtotal * (taxRate / 100);
     return { hallPrice, catering, addons, mergedAddon, discount, subtotal, tax, total: subtotal + tax };
   }, [
+    selectedCtx,
     selectedDay,
+    slot,
     cateringItems,
     addonItems,
     cateringId,
@@ -687,22 +737,59 @@ export default function ThreeMonthBookingEngine({
     }
   }, [authUser]);
 
-  const validateStep = (s: number): boolean => {
-    if (s === 1) return guests >= 10 && Boolean(selectedDay?.available_slots.includes(slot) || selectedDay?.status === 'HOLD_48H');
+  const getStepValidationError = (s: number): string | null => {
+    if (s === 1) {
+      if (guests < 10) {
+        return isAr ? 'الحد الأدنى لعدد الضيوف هو 10 ضيوف.' : 'Guest count must be at least 10 guests.';
+      }
+      if (!selectedDay) {
+        return isAr ? 'يرجى اختيار تاريخ متاح من التقويم أولاً.' : 'Please select an available date on the calendar first.';
+      }
+      if (!selectedDay.available_slots.includes(slot)) {
+        return isAr
+          ? 'الفترة الزمنية المختارة غير متاحة للقاعة أو القاعات المدمجة في هذا التاريخ؛ اختر فترة أخرى.'
+          : 'The selected session is unavailable for the selected or combined hall(s) on this date; please choose an available session.';
+      }
+    }
+    if (s === 2) {
+      if (cateringId === '__OTHER__' && customCateringTitle.trim().length < 2) {
+        return isAr
+          ? 'أدخل اسم/وصف باقة الضيافة المخصصة ("أخرى") أو اختر باقة من القائمة.'
+          : 'Enter a title for the custom ("Other") catering option or choose a published package.';
+      }
+    }
     if (s === 3) {
-      if (fullName.trim().length < 2 || phone.trim().length < 7) return false;
-      if (category === 'CORPORATE_B2B' && (!company.trim() || !taxId.trim())) return false;
+      if (fullName.trim().length < 2 || fullName.trim().length > 120) {
+        return isAr ? 'يرجى إدخال الاسم الكامل (2 إلى 120 حرفاً).' : 'Please enter your full name (2–120 characters).';
+      }
+      const phoneCheck = validatePhoneClient(phone, locale);
+      if (!phoneCheck.valid) {
+        return phoneCheck.error || (isAr ? 'يرجى إدخال رقم جوال/واتساب صحيح.' : 'Please enter a valid phone/WhatsApp number.');
+      }
+      if (category === 'CORPORATE_B2B' && (!company.trim() || !taxId.trim())) {
+        return isAr
+          ? 'حسابات الشركات تتطلب إدخال اسم الشركة والرقم الضريبي.'
+          : 'Corporate (B2B) bookings require both Company Name and Tax ID.';
+      }
       const isSignedClient = Boolean(authUser && (authUser.user_type === 'CLIENT_PRIMARY' || authUser.user_type === 'CLIENT_DELEGATE'));
       if (!isSignedClient && clientAuthMode === 'REGISTER') {
-        if (clientPassword.length < 8 || clientPassword !== clientConfirmPassword) return false;
+        if (clientPassword.length < 8) {
+          return isAr ? 'كلمة مرور بوابة العميل يجب أن تكون 8 أحرف على الأقل.' : 'Client portal password must be at least 8 characters.';
+        }
+        if (clientPassword !== clientConfirmPassword) {
+          return isAr ? 'كلمتا المرور غير متطابقتين.' : 'Password confirmation does not match.';
+        }
       }
-      if (!isSignedClient && clientAuthMode === 'LOGIN' && !loginPassword && !clientPassword) return false;
+      if (!isSignedClient && clientAuthMode === 'LOGIN' && !loginPassword && !clientPassword) {
+        return isAr ? 'أدخل كلمة مرور حسابك المسجل أو استخدم الدخول الفوري أعلاه.' : 'Enter your returning client password or sign in using the form above.';
+      }
     }
-    return true;
+    return null;
   };
 
   const handleInlineClientSignIn = async () => {
-    if (!selected || !loginIdentifier.trim() || !loginPassword) return;
+    if (!selected || !loginIdentifier.trim() || !loginPassword || inlineAuthLockRef.current) return;
+    inlineAuthLockRef.current = true;
     setInlineAuthBusy(true);
     setFormError(null);
     setInlineAuthMsg(null);
@@ -741,13 +828,15 @@ export default function ThreeMonthBookingEngine({
     } catch (e: unknown) {
       setFormError(e instanceof ApiError ? e.message : String(e));
     } finally {
+      inlineAuthLockRef.current = false;
       setInlineAuthBusy(false);
     }
   };
 
   const goNext = () => {
-    if (!validateStep(step)) {
-      setFormError(t('invalid'));
+    const stepErr = getStepValidationError(step);
+    if (stepErr) {
+      setFormError(stepErr);
       return;
     }
     setFormError(null);
@@ -755,17 +844,31 @@ export default function ThreeMonthBookingEngine({
   };
 
   const submit = async () => {
-    if (!selected || !selectedCtx) return;
-    if (!validateStep(3)) {
-      setStep(3);
-      setFormError(t('invalid'));
+    if (!selected || !selectedCtx || submitLockRef.current) return;
+    const step1Err = getStepValidationError(1);
+    if (step1Err) {
+      setStep(1);
+      setFormError(step1Err);
       return;
     }
-    if (payMode === 'PAY_NOW' && !transferRef.trim() && !receiptFile) {
+    const step3Err = getStepValidationError(3);
+    if (step3Err) {
+      setStep(3);
+      setFormError(step3Err);
+      return;
+    }
+    const selectedAcct = paymentAccounts.find((a) => a.code === payMethod);
+    if (payMode === 'PAY_NOW' && !transferRef.trim() && !receiptFile && selectedAcct?.provider_type !== 'CASH') {
       setFormError(t('refRequired'));
       return;
     }
+    submitLockRef.current = true;
     const sess = SESSIONS.find((s) => s.code === slot) ?? SESSIONS[0];
+    const normalizedClientPhone = validatePhoneClient(phone, locale).normalized || phone.trim();
+    const sig = `${selected.slug}:${selected.hallId}:${activeExtraHalls.map((h) => h.id).join(',')}:${selected.date}:${sess.code}:${guests}:${normalizedClientPhone}:${payMode}`;
+    if (!holdAttemptKeyRef.current || holdAttemptKeyRef.current.sig !== sig) {
+      holdAttemptKeyRef.current = { sig, key: createIdempotencyKey('hold') };
+    }
     setSubmitting(true);
     setFormError(null);
     try {
@@ -777,6 +880,7 @@ export default function ThreeMonthBookingEngine({
         {
           method: 'POST',
           skipAuth: true,
+          idempotencyKey: holdAttemptKeyRef.current.key,
           body: {
             hall_id: selected.hallId,
             hall_ids: [selected.hallId, ...activeExtraHalls.map((h) => h.id)],
@@ -809,7 +913,7 @@ export default function ThreeMonthBookingEngine({
             selected_payment_method: payMode === 'HOLD' ? 'PAY_LATER_48H' : payMethod,
             transfer_reference: payMode === 'PAY_NOW' ? transferRef.trim() || null : null,
             client_full_name: fullName.trim(),
-            client_phone: phone.trim(),
+            client_phone: normalizedClientPhone,
             client_email: email.trim() || null,
             client_password:
               clientAuthMode === 'LOGIN'
@@ -832,9 +936,11 @@ export default function ThreeMonthBookingEngine({
         loginSession(res.access_token, res.user, selected.slug);
       }
       setResult(res);
+      holdAttemptKeyRef.current = null;
       setReceiptState('NONE');
       const firstMilestone = res.milestones[0];
       if (payMode === 'PAY_NOW' && receiptFile && firstMilestone) {
+        setReceiptState('UPLOADING');
         try {
           const fd = new FormData();
           fd.append('receipt', receiptFile);
@@ -843,7 +949,7 @@ export default function ThreeMonthBookingEngine({
           if (transferRef.trim()) fd.append('transfer_reference', transferRef.trim());
           const up = await apiFetch<ReceiptResponse>(
             `/public/milestones/${firstMilestone.id}/receipt`,
-            { method: 'POST', formData: fd, skipAuth: true },
+            { method: 'POST', formData: fd, skipAuth: true, idempotencyKey: createIdempotencyKey('rcpt') },
             selected.slug
           );
           setReceiptState(up.status === 'UNDER_REVIEW' ? 'UPLOADED' : 'FAILED');
@@ -854,6 +960,7 @@ export default function ThreeMonthBookingEngine({
     } catch (e: unknown) {
       setFormError(e instanceof ApiError ? e.message : String(e));
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
@@ -940,7 +1047,7 @@ export default function ThreeMonthBookingEngine({
   /* ---------------- render ---------------- */
 
   return (
-    <section dir={isAr ? 'rtl' : 'ltr'} className="w-full space-y-4" aria-label={t('title')}>
+    <section dir={isAr ? 'rtl' : 'ltr'} className="w-full max-w-full min-w-0 overflow-x-clip space-y-4" aria-label={t('title')}>
       <SpotlightHeading as="h2" className="text-xl">
         {t('title')}
       </SpotlightHeading>
@@ -990,10 +1097,12 @@ export default function ThreeMonthBookingEngine({
                 ))}
               </div>
             </div>
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={merge} onChange={(e) => toggleGlobalMerge(e.target.checked)} />
-              {t('combine')}
-            </label>
+            {visibleTenants.some((vt) => vt.halls.length > 1) && (
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={merge} onChange={(e) => toggleGlobalMerge(e.target.checked)} />
+                {t('combine')}
+              </label>
+            )}
           </div>
         ) : (
           <div className="space-y-3">
@@ -1009,14 +1118,14 @@ export default function ThreeMonthBookingEngine({
                 </button>
               )}
             </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div className={`grid grid-cols-1 gap-3 ${hallChoices.length > 1 ? 'sm:grid-cols-2 lg:grid-cols-3' : ''}`}>
               {hallChoices.map((h) => {
-                const active = hallFilter === h.id;
+                const active = hallFilter === h.id || hallChoices.length === 1;
                 return (
                   <button
                     type="button"
                     key={h.id}
-                    onClick={() => handleHallSelectionChange(active ? 'ALL' : h.id)}
+                    onClick={() => hallChoices.length > 1 && handleHallSelectionChange(active ? 'ALL' : h.id)}
                     className={`rounded-xl border p-3 text-start transition ${active
                       ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/10'
                       : 'border-slate-200 dark:border-slate-700'
@@ -1164,9 +1273,46 @@ export default function ThreeMonthBookingEngine({
       )}
 
       {/* 3. Wizard */}
-      <div ref={wizardRef}>
+      <div ref={wizardRef} className="min-w-0">
         {selected && selectedCtx && selectedDay && (
-          <SpotlightCard>
+          <SpotlightCard className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
+              <div className="flex min-w-0 items-center gap-2">
+                {!result && step > 1 && (
+                  <BackButton
+                    locale={locale}
+                    showLabel
+                    compact
+                    disabled={submitting}
+                    labelAr={t('back')}
+                    labelEn={t('back')}
+                    onClick={() => setStep((s) => Math.max(1, s - 1))}
+                  />
+                )}
+                <div className="min-w-0 text-start">
+                  <div className="truncate text-xs font-bold text-slate-900 dark:text-white">
+                    {localizedVenueName(selectedCtx.tenant.name, locale)} — {hallName(selectedCtx.hall)}
+                  </div>
+                  <div dir="ltr" className="font-mono text-[11px] text-slate-500">
+                    {selected.date}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => {
+                  setSelected(null);
+                  setResult(null);
+                  setFormError(null);
+                }}
+                aria-label={isAr ? 'إغلاق نموذج الحجز' : 'Close booking wizard'}
+                title={isAr ? 'إغلاق نموذج الحجز' : 'Close booking wizard'}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:border-slate-400 hover:text-slate-900 disabled:opacity-40 dark:border-slate-700 dark:text-slate-400 dark:hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
             {result ? (
               <div className="space-y-3">
                 <SpotlightHeading as="h3">{t('success')}</SpotlightHeading>
@@ -1205,6 +1351,40 @@ export default function ThreeMonthBookingEngine({
                     </li>
                   ))}
                 </ul>
+                {result.payment_accounts?.length > 0 && (
+                  <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs dark:border-slate-700 dark:bg-slate-800/40">
+                    <div className="font-bold">
+                      {isAr ? 'حسابات السداد وتعليمات التحويل المعتمدة:' : 'Authorized Payment Accounts & Transfer Instructions:'}
+                    </div>
+                    {(isAr ? result.payment_instructions_ar : result.payment_instructions_en) && (
+                      <p className="text-slate-600 dark:text-slate-300">
+                        {isAr ? result.payment_instructions_ar : result.payment_instructions_en}
+                      </p>
+                    )}
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {result.payment_accounts.map((pa) => (
+                        <div key={pa.code} className="rounded border border-slate-200 bg-white p-2 dark:border-slate-700 dark:bg-slate-900">
+                          <div className="font-semibold">{isAr ? pa.label_ar || pa.labelAr : pa.label_en || pa.labelEn}</div>
+                          {pa.account_holder_name && <div className="text-[11px] text-slate-500">{pa.account_holder_name}</div>}
+                          {(pa.account_number || pa.account) && (
+                            <div dir="ltr" className="font-mono text-[11px] font-bold">{pa.account_number || pa.account}</div>
+                          )}
+                          {pa.iban && <div dir="ltr" className="font-mono text-[10px] text-slate-500">IBAN: {pa.iban}</div>}
+                          {pa.merchant_code && <div dir="ltr" className="font-mono text-[10px] text-slate-500">Merchant: {pa.merchant_code}</div>}
+                          {(isAr ? pa.instructions_ar : pa.instructions_en) && (
+                            <div className="mt-0.5 text-[10px] text-slate-500">{isAr ? pa.instructions_ar : pa.instructions_en}</div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {receiptState === 'UPLOADING' && (
+                  <p role="status" className="flex items-center gap-2 rounded-lg bg-sky-50 p-2 text-sm text-sky-800 dark:bg-sky-900/30 dark:text-sky-200">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>{t('receiptUploading')}</span>
+                  </p>
+                )}
                 {receiptState === 'UPLOADED' && (
                   <p role="status" className="rounded-lg bg-emerald-50 p-2 text-sm text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-200">
                     {t('receiptUploaded')}
@@ -1215,32 +1395,47 @@ export default function ThreeMonthBookingEngine({
                     {t('receiptFailed')}
                   </p>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (typeof window !== 'undefined') {
-                      setTenantSlug(selected.slug);
-                      localStorage.setItem(
-                        'el_pending_booking',
-                        JSON.stringify({
-                          booking_code: result.event_code,
-                          client_phone: phone.trim(),
-                          client_name: fullName.trim(),
-                          tenant_slug: selected.slug,
-                        })
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (typeof window !== 'undefined') {
+                        setTenantSlug(selected.slug);
+                        localStorage.setItem(
+                          'el_pending_booking',
+                          JSON.stringify({
+                            booking_code: result.event_code,
+                            client_phone: phone.trim(),
+                            client_name: fullName.trim(),
+                            tenant_slug: selected.slug,
+                          })
+                        );
+                      }
+                      const hasToken = Boolean(getAccessToken());
+                      router.push(
+                        hasToken
+                          ? tenantPath(locale, selected.slug, '/portal/dashboard')
+                          : `${tenantPath(locale, selected.slug, '/portal/login')}?booking=${encodeURIComponent(result.event_code)}`
                       );
-                    }
-                    const hasToken = Boolean(getAccessToken());
-                    router.push(
-                      hasToken
-                        ? tenantPath(locale, selected.slug, '/portal/dashboard')
-                        : `${tenantPath(locale, selected.slug, '/portal/login')}?booking=${encodeURIComponent(result.event_code)}`
-                    );
-                  }}
-                  className="inline-block rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 py-2 text-sm font-semibold text-slate-900"
-                >
-                  {t('enterPortal')}
-                </button>
+                    }}
+                    className="inline-block rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 py-2 text-sm font-semibold text-slate-900"
+                  >
+                    {t('enterPortal')}
+                  </button>
+                  <a
+                    href={buildSanitizedWhatsAppUrl(
+                      phone,
+                      isAr
+                        ? `تأكيد حجز مؤقت ${result.event_code}\nالقاعة: ${hallName(selectedCtx.hall)}\nالتاريخ: ${selected.date}\nالفاتورة: ${result.invoice.invoice_number}\nالإجمالي: ${money(result.quote.total_amount, result.quote.currency)}`
+                        : `Provisional Hold ${result.event_code}\nHall: ${hallName(selectedCtx.hall)}\nDate: ${selected.date}\nInvoice: ${result.invoice.invoice_number}\nTotal: ${money(result.quote.total_amount, result.quote.currency)}`
+                    )}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-sm font-semibold text-emerald-700 dark:text-emerald-300"
+                  >
+                    {isAr ? 'مشاركة التأكيد عبر واتساب' : 'Share via WhatsApp'}
+                  </a>
+                </div>
               </div>
             ) : (
               <div className="space-y-4">
@@ -1440,15 +1635,25 @@ export default function ThreeMonthBookingEngine({
 
                     {cateringId === '__OTHER__' && (
                       <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/5 p-3">
-                        <div className="text-xs font-bold text-amber-700 dark:text-amber-300">
-                          {isAr ? 'تفاصيل الضيافة المخصصة (اترك السعر 0 للطلب المجاني / حسب التسعير)' : 'Custom Catering Request (0 = Free / Quoted)'}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-xs font-bold text-amber-700 dark:text-amber-300">
+                            {isAr ? 'تفاصيل الضيافة المخصصة (اترك السعر 0 للطلب المجاني / حسب التسعير)' : 'Custom Catering Request (0 = Free / Quoted)'}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setCateringId('')}
+                            aria-label={isAr ? 'إغلاق الضيافة المخصصة' : 'Close custom catering'}
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-amber-500/30 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
                         </div>
-                        <div className="grid gap-2 sm:grid-cols-3">
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                           <input
                             value={customCateringTitle}
                             onChange={(e) => setCustomCateringTitle(e.target.value)}
                             placeholder={isAr ? 'وصف الضيافة (مثال: بوفيه تقليدي خاص)...' : 'Custom catering description...'}
-                            className={`${inputCls} sm:col-span-2`}
+                            className={`${inputCls} min-w-0 sm:col-span-2`}
                           />
                           <input
                             type="number"
@@ -1457,7 +1662,7 @@ export default function ThreeMonthBookingEngine({
                             value={customCateringPrice}
                             onChange={(e) => setCustomCateringPrice(e.target.value)}
                             placeholder={isAr ? 'السعر/ضيف (0 = مجاني)' : 'Price/guest (0 = Free)'}
-                            className={inputCls}
+                            className={`${inputCls} min-w-0`}
                           />
                         </div>
                         <input
@@ -1491,7 +1696,7 @@ export default function ThreeMonthBookingEngine({
                           {addonItems.map((a) => (
                             <li key={a.id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
                               <span>
-                                {a.name} · {money(a.unit_addon_price, currency)}
+                                {(isAr && a.name_ar ? a.name_ar : a.name)} · {money(a.unit_addon_price, currency)}
                                 <span className="text-xs text-slate-500">
                                   {' '}
                                   ({t('stock')}: {a.total_stock})
@@ -1541,12 +1746,12 @@ export default function ThreeMonthBookingEngine({
                       <div className="text-xs font-bold text-amber-700 dark:text-amber-300">
                         {isAr ? 'إضافة بند مخصص ("أخرى" - مجاني أو بتسعيرة مخصصة)' : 'Free / Custom "Other" Add-Ons'}
                       </div>
-                      <div className="grid gap-2 sm:grid-cols-6">
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-6">
                         <input
                           value={draftAddonTitle}
                           onChange={(e) => setDraftAddonTitle(e.target.value)}
                           placeholder={isAr ? 'اسم البند (مثال: ركن قهوة إضافي)...' : 'Custom item title...'}
-                          className={`${inputCls} sm:col-span-2`}
+                          className={`${inputCls} min-w-0 sm:col-span-2`}
                         />
                         <input
                           type="number"
@@ -1554,7 +1759,7 @@ export default function ThreeMonthBookingEngine({
                           value={draftAddonQty}
                           onChange={(e) => setDraftAddonQty(e.target.value)}
                           placeholder={isAr ? 'الكمية' : 'Qty'}
-                          className={inputCls}
+                          className={`${inputCls} min-w-0`}
                         />
                         <input
                           type="number"
@@ -1563,13 +1768,13 @@ export default function ThreeMonthBookingEngine({
                           value={draftAddonPrice}
                           onChange={(e) => setDraftAddonPrice(e.target.value)}
                           placeholder={isAr ? 'السعر (0=مجاني)' : 'Price (0=Free)'}
-                          className={inputCls}
+                          className={`${inputCls} min-w-0`}
                         />
                         <input
                           value={draftAddonNotes}
                           onChange={(e) => setDraftAddonNotes(e.target.value)}
                           placeholder={isAr ? 'ملاحظات...' : 'Notes...'}
-                          className={inputCls}
+                          className={`${inputCls} min-w-0`}
                         />
                         <button
                           type="button"
@@ -1724,7 +1929,7 @@ export default function ThreeMonthBookingEngine({
                       <label className={labelCls} htmlFor="tmbe-name">
                         {t('fullName')}
                       </label>
-                      <input id="tmbe-name" className={inputCls} value={fullName} onChange={(e) => setFullName(e.target.value)} />
+                      <input id="tmbe-name" required minLength={2} maxLength={120} className={inputCls} value={fullName} onChange={(e) => setFullName(e.target.value)} />
                     </div>
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div>
@@ -1733,12 +1938,17 @@ export default function ThreeMonthBookingEngine({
                         </label>
                         <input
                           id="tmbe-phone"
+                          type="tel"
                           inputMode="tel"
+                          maxLength={16}
                           dir="ltr"
                           className={inputCls}
                           value={phone}
-                          onChange={(e) => setPhone(e.target.value)}
+                          onChange={(e) => setPhone(sanitizePhoneInput(e.target.value))}
                         />
+                        {phone.trim().length > 0 && !validatePhoneClient(phone, locale).valid && (
+                          <p className="mt-1 text-[11px] text-rose-500">{validatePhoneClient(phone, locale).error}</p>
+                        )}
                       </div>
                       <div>
                         <label className={labelCls} htmlFor="tmbe-email">
@@ -1747,6 +1957,7 @@ export default function ThreeMonthBookingEngine({
                         <input
                           id="tmbe-email"
                           type="email"
+                          maxLength={160}
                           dir="ltr"
                           className={inputCls}
                           value={email}
@@ -1846,7 +2057,14 @@ export default function ThreeMonthBookingEngine({
                     {payMode === 'PAY_NOW' && (
                       <div className="space-y-3">
                         <div className="flex flex-wrap gap-2">
-                          {PAY_OPTIONS.map((p) => (
+                          {(paymentAccounts.length > 0
+                            ? paymentAccounts.map((pa) => ({
+                                code: pa.code,
+                                ar: pa.label_ar || pa.labelAr || pa.code,
+                                en: pa.label_en || pa.labelEn || pa.code,
+                              }))
+                            : PAY_OPTIONS
+                          ).map((p) => (
                             <button type="button" key={p.code} className={pill(payMethod === p.code)} onClick={() => setPayMethod(p.code)}>
                               {isAr ? p.ar : p.en}
                             </button>
@@ -1855,14 +2073,51 @@ export default function ThreeMonthBookingEngine({
                         {(() => {
                           const acct = paymentAccounts.find((a) => a.code === payMethod);
                           if (!acct) return null;
+                          const acctNum = acct.account_number || acct.account || '';
+                          const acctInstr = isAr ? acct.instructions_ar : acct.instructions_en;
                           return (
-                            <div className="flex items-center justify-between rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
-                              <span dir="ltr" className="font-mono">
-                                {isAr ? acct.labelAr : acct.labelEn}: {acct.account}
-                              </span>
-                              <button type="button" className={pill(false)} onClick={() => copyAccount(acct.code, acct.account)}>
-                                {copiedCode === acct.code ? t('copied') : t('copy')}
-                              </button>
+                            <div className="space-y-2 rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                  <div className="font-bold">{isAr ? acct.label_ar || acct.labelAr : acct.label_en || acct.labelEn}</div>
+                                  {(acct.account_holder_name || acct.account_name) && (
+                                    <div className="text-xs text-slate-500">
+                                      {isAr ? 'اسم الحساب:' : 'Holder:'} {acct.account_holder_name || acct.account_name}
+                                    </div>
+                                  )}
+                                </div>
+                                {acct.currency && (
+                                  <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] dark:bg-slate-800">
+                                    {acct.currency}
+                                  </span>
+                                )}
+                              </div>
+                              {acctNum && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <span dir="ltr" className="font-mono text-xs font-bold">{acctNum}</span>
+                                  <button type="button" className={pill(false)} onClick={() => copyAccount(acct.code, acctNum)}>
+                                    {copiedCode === acct.code ? t('copied') : t('copy')}
+                                  </button>
+                                </div>
+                              )}
+                              {acct.iban && (
+                                <div className="flex items-center justify-between gap-2 text-xs">
+                                  <span dir="ltr" className="font-mono">IBAN: {acct.iban}</span>
+                                  <button type="button" className={pill(false)} onClick={() => copyAccount(`${acct.code}:iban`, acct.iban!)}>
+                                    {copiedCode === `${acct.code}:iban` ? t('copied') : t('copy')}
+                                  </button>
+                                </div>
+                              )}
+                              {acct.merchant_code && (
+                                <div className="flex items-center justify-between gap-2 text-xs">
+                                  <span dir="ltr" className="font-mono">{isAr ? 'رمز التاجر:' : 'Merchant:'} {acct.merchant_code}</span>
+                                  <button type="button" className={pill(false)} onClick={() => copyAccount(`${acct.code}:merch`, acct.merchant_code!)}>
+                                    {copiedCode === `${acct.code}:merch` ? t('copied') : t('copy')}
+                                  </button>
+                                </div>
+                              )}
+                              {acctInstr && <p className="text-xs text-slate-600 dark:text-slate-300">{acctInstr}</p>}
+                              {paymentInstructions && <p className="text-[11px] text-slate-500">{paymentInstructions}</p>}
                             </div>
                           );
                         })()}
@@ -1903,10 +2158,12 @@ export default function ThreeMonthBookingEngine({
 
                 {formError && <p role="alert" className="text-sm text-rose-600">{formError}</p>}
 
-                <div className="flex justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   {step > 1 ? (
                     <BackButton
                       locale={locale}
+                      showLabel
+                      disabled={submitting}
                       labelAr={t('back')}
                       labelEn={t('back')}
                       onClick={() => setStep((s) => Math.max(1, s - 1))}
@@ -1919,8 +2176,9 @@ export default function ThreeMonthBookingEngine({
                       {t('continue')}
                     </button>
                   ) : (
-                    <button type="button" className={pill(true)} disabled={submitting} onClick={submit}>
-                      {submitting ? t('submitting') : t('submit')}
+                    <button type="button" className={`${pill(true)} inline-flex items-center gap-1.5 disabled:opacity-60`} disabled={submitting} onClick={submit}>
+                      {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      <span>{submitting ? t('submitting') : t('submit')}</span>
                     </button>
                   )}
                 </div>

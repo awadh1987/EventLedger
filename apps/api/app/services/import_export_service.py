@@ -16,9 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.accounting import AccountType, ChartOfAccount, Invoice, JournalEntry, PaymentMilestone
 from app.models.events import DraftStatus, DraftType, Event, EventDraft, GatePass
 from app.models.events_extensions import DamageInspection, EventContract
-from app.models.tenant import Tenant, TenantBranding
+from app.models.tenant import PlatformInvoice, Tenant, TenantBranding
 from app.models.users import ClientProfile, User
 from app.models.venue import EventInventoryAllocation, Hall, InventoryItem
+from app.services.payment_methods_service import PaymentMethodsService
 
 MEDIA_ROOT = Path("/opt/eventledger/media")
 
@@ -366,6 +367,39 @@ class ImportExportService:
         disc_label = (
             f"{'الخصم' if is_rtl else 'Discount'}" + (f" ({disc_pct:.2f}%)" if disc_pct > 0 else "")
         )
+        t_methods = [
+            m
+            for m in (await PaymentMethodsService.ensure_tenant_payment_methods(db, tenant))
+            if m.is_active and m.supports_booking_payment
+        ]
+        pay_rows = "".join(
+            f"<tr>"
+            f"<td><strong>{html.escape(m.label_ar if is_rtl else m.label_en)}</strong><br/><span>{html.escape(m.account_holder_name or tenant_label)}</span></td>"
+            f"<td dir='ltr'>{html.escape(m.account_number or '-')}"
+            f"{('<br/>IBAN: ' + html.escape(m.iban)) if m.iban else ''}"
+            f"{('<br/>Merchant: ' + html.escape(m.merchant_code)) if m.merchant_code else ''}</td>"
+            f"<td>{html.escape((m.instructions_ar if is_rtl else m.instructions_en) or '-')}</td>"
+            f"</tr>"
+            for m in t_methods
+        )
+        t_settings = tenant.settings or {}
+        gen_instr = (
+            t_settings.get("payment_general_instructions_ar")
+            if is_rtl
+            else t_settings.get("payment_general_instructions_en")
+        ) or ""
+        payment_block = (
+            f"<div class='box' style='display:block;width:100%;margin-top:12px;'>"
+            f"<h4>{'حسابات السداد البنكية والمحافظ وتعليمات التحويل' if is_rtl else 'Authorized Bank & Wallet Accounts & Payment Instructions'}</h4>"
+            f"{('<p style=\"margin:4px 0 8px 0;\">' + html.escape(gen_instr) + '</p>') if gen_instr else ''}"
+            f"<table class='data'><thead><tr>"
+            f"<th>{'الحساب / المحفظة' if is_rtl else 'Account / Wallet'}</th>"
+            f"<th>{'رقم الحساب / IBAN / التاجر' if is_rtl else 'Account / IBAN / Merchant'}</th>"
+            f"<th>{'التعليمات' if is_rtl else 'Instructions'}</th>"
+            f"</tr></thead><tbody>{pay_rows}</tbody></table></div>"
+            if pay_rows or gen_instr
+            else ""
+        )
 
         html_content = (
             f'<!DOCTYPE html><html lang="{locale}" dir="{direction}"><head><meta charset="utf-8" />'
@@ -399,6 +433,7 @@ class ImportExportService:
             f"<table class='data'><thead><tr><th>{'الدفعة' if is_rtl else 'Milestone'}</th><th>{'الاستحقاق' if is_rtl else 'Due Date'}</th>"
             f"<th>{'المستحق' if is_rtl else 'Due'}</th><th>{'المدفوع' if is_rtl else 'Paid'}</th>"
             f"<th>{'الحالة' if is_rtl else 'Status'}</th></tr></thead><tbody>{ms_rows}</tbody></table>"
+            f"{payment_block}"
             f"<div class='footer'>{html.escape(footer or '')}</div></body></html>"
         )
         return ImportExportService._html_to_pdf_bytes(html_content)
@@ -535,9 +570,31 @@ class ImportExportService:
             ).scalar_one_or_none()
             je_num = je.entry_number if je else None
 
+        client_prof = (
+            (await db.execute(select(ClientProfile).where(ClientProfile.user_id == client.id))).scalar_one_or_none()
+            if client
+            else None
+        )
+        refund_bank = (client_prof.refund_bank_details or {}) if client_prof else {}
+        client_refund_line = (
+            f"{html.escape(str(refund_bank.get('method') or '-'))} · {html.escape(str(refund_bank.get('account_number') or '-'))}"
+            if refund_bank
+            else "-"
+        )
+        is_rtl = locale == "ar"
+        t_methods = await PaymentMethodsService.ensure_tenant_payment_methods(db, tenant)
+        matched_method = next(
+            (m for m in t_methods if m.code == (getattr(inv, "refund_payment_method", None) or "").upper()),
+            None,
+        )
+        refund_instr = (
+            (matched_method.instructions_ar if is_rtl else matched_method.instructions_en)
+            if matched_method
+            else ((tenant.settings or {}).get("payment_general_instructions_ar" if is_rtl else "payment_general_instructions_en") or "")
+        )
+
         primary = branding.primary_color if branding else "#D4AF37"
         accent = branding.accent_color if branding else "#0F172A"
-        is_rtl = locale == "ar"
         direction = "rtl" if is_rtl else "ltr"
         title = "سند تسوية ورد مبلغ التأمين المسترد" if is_rtl else "Security Deposit Settlement & Refund Voucher"
         footer = (branding.invoice_footer_ar if is_rtl else branding.invoice_footer_en) if branding else ""
@@ -565,13 +622,15 @@ class ImportExportService:
             f"<div class='subtitle'>{html.escape(voucher_no)} · {html.escape(inv.invoice_number)} · {html.escape(event.event_code)}</div></div></div>"
             f"<div class='badge'>{html.escape(inv.deposit_status.value)}</div></div>"
             f"<div class='grid'>"
-            f"<div class='box'><h4>{'بيانات العميل' if is_rtl else 'Client'}</h4>"
+            f"<div class='box'><h4>{'بيانات العميل وحساب الاسترداد' if is_rtl else 'Client & Refund Account'}</h4>"
             f"<div><strong>{html.escape(client.full_name if client else '-')}</strong></div>"
-            f"<div>{html.escape(client.phone if client else '-')}</div></div>"
+            f"<div>{html.escape(client.phone if client else '-')}</div>"
+            f"<div>{'حساب الاسترداد المسجل:' if is_rtl else 'Saved Refund Account:'} <span dir='ltr'>{client_refund_line}</span></div></div>"
             f"<div class='box'><h4>{'تفاصيل التسوية المحاسبية' if is_rtl else 'Settlement Reference'}</h4>"
             f"<div>{'طريقة الصرف:' if is_rtl else 'Payout Method:'} {html.escape(getattr(inv, 'refund_payment_method', None) or '-')}</div>"
             f"<div>{'المرجع:' if is_rtl else 'Reference:'} {html.escape(getattr(inv, 'refund_reference', None) or '-')}</div>"
-            f"<div>{'قيد اليومية (2100):' if is_rtl else 'GL Entry (2100):'} {html.escape(je_num or '-')}</div></div>"
+            f"<div>{'قيد اليومية (2100):' if is_rtl else 'GL Entry (2100):'} {html.escape(je_num or '-')}</div>"
+            f"{'<div>' + html.escape(refund_instr) + '</div>' if refund_instr else ''}</div>"
             f"</div>"
             f"<table class='data'><thead><tr><th>{'بيان خصم الفحص بعد الفعالية' if is_rtl else 'Post-Event Inspection Item'}</th>"
             f"<th>{'المبلغ المخصوم' if is_rtl else 'Deducted'}</th></tr></thead><tbody>{ded_rows}</tbody></table>"
@@ -581,6 +640,64 @@ class ImportExportService:
             f"<tr class='totrow'><td>{'صافي المبلغ المسترد للعميل' if is_rtl else 'Net Refundable / Paid Out to Client'}</td><td>{net_refund:,.2f} {tenant.currency}</td></tr>"
             f"</tbody></table>"
             f"<div class='footer'>{html.escape(event.closing_remarks or footer or '')}</div></body></html>"
+        )
+        return ImportExportService._html_to_pdf_bytes(html_content)
+
+    @staticmethod
+    async def render_platform_invoice_pdf(
+        db: AsyncSession, platform_invoice_id: uuid.UUID, locale: str = "ar"
+    ) -> bytes:
+        inv = (
+            await db.execute(select(PlatformInvoice).where(PlatformInvoice.id == platform_invoice_id))
+        ).scalar_one_or_none()
+        if not inv:
+            raise HTTPException(status_code=404, detail="Platform invoice not found")
+        tenant = (await db.execute(select(Tenant).where(Tenant.id == inv.tenant_id))).scalar_one_or_none()
+        methods = [
+            m
+            for m in (await PaymentMethodsService.ensure_platform_payment_methods(db))
+            if m.is_active
+        ]
+        is_rtl = locale == "ar"
+        direction = "rtl" if is_rtl else "ltr"
+        title = "فاتورة اشتراك منصة إيفنت ليدجر" if is_rtl else "EventLedger SaaS Subscription Invoice"
+        t_name = ImportExportService._localized_tenant_name(tenant.name, locale) if tenant else "-"
+
+        pay_rows = "".join(
+            f"<tr>"
+            f"<td><strong>{html.escape(m.label_ar if is_rtl else m.label_en)}</strong><br/><span>{html.escape(m.account_holder_name or 'EventLedger Platform Services')}</span></td>"
+            f"<td dir='ltr'>{html.escape(m.account_number or '-')}"
+            f"{('<br/>IBAN: ' + html.escape(m.iban)) if m.iban else ''}"
+            f"{('<br/>Merchant: ' + html.escape(m.merchant_code)) if m.merchant_code else ''}</td>"
+            f"<td>{html.escape((m.instructions_ar if is_rtl else m.instructions_en) or '-')}</td>"
+            f"</tr>"
+            for m in methods
+        )
+
+        html_content = (
+            f'<!DOCTYPE html><html lang="{locale}" dir="{direction}"><head><meta charset="utf-8" />'
+            f"<style>{ImportExportService._base_styles(direction, '#D4AF37', '#0F172A')}</style></head><body>"
+            f"<div class='banner'><div class='brand'>"
+            f"<div><div class='title'>EventLedger Platform</div>"
+            f"<div class='subtitle'>{title} · #{html.escape(inv.invoice_number)}</div></div></div>"
+            f"<div class='badge'>{html.escape(inv.status)}</div></div>"
+            f"<div class='grid'>"
+            f"<div class='box'><h4>{'بيانات المنشأة المشتركة' if is_rtl else 'Subscriber Venue'}</h4>"
+            f"<div><strong>{html.escape(t_name)}</strong></div>"
+            f"<div dir='ltr'>/{html.escape(tenant.slug if tenant else '-')}</div></div>"
+            f"<div class='box'><h4>{'تفاصيل الباقة والدفع' if is_rtl else 'Subscription & Payment'}</h4>"
+            f"<div>{'الباقة:' if is_rtl else 'Tier:'} {html.escape(inv.subscription_tier)} ({html.escape(inv.billing_cycle)})</div>"
+            f"<div>{'المبلغ:' if is_rtl else 'Amount:'} <strong>{inv.amount:,.2f} {html.escape(inv.currency)}</strong></div>"
+            f"<div>{'المرجع:' if is_rtl else 'Ref:'} {html.escape(inv.transfer_reference or '-')}</div></div>"
+            f"</div>"
+            f"<div class='box' style='display:block;width:100%;margin-top:12px;'>"
+            f"<h4>{'حسابات السداد الرسمية لمنصة إيفنت ليدجر' if is_rtl else 'Official EventLedger Platform Payment Accounts'}</h4>"
+            f"<table class='data'><thead><tr>"
+            f"<th>{'الحساب / المحفظة' if is_rtl else 'Method'}</th>"
+            f"<th>{'بيانات التحويل' if is_rtl else 'Account / IBAN / Merchant'}</th>"
+            f"<th>{'التعليمات' if is_rtl else 'Instructions'}</th>"
+            f"</tr></thead><tbody>{pay_rows}</tbody></table></div>"
+            f"<div class='footer'>EventLedger SaaS Billing · #{html.escape(inv.invoice_number)}</div></body></html>"
         )
         return ImportExportService._html_to_pdf_bytes(html_content)
 

@@ -28,6 +28,13 @@
   --card-border: var(--brand-border-dark, #1E293B);
 }
 
+html,
+body {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
+}
+
 body {
   font-family: var(--font-sans-en), var(--font-sans-ar);
   -webkit-tap-highlight-color: transparent;

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import AuthContext, get_current_auth, verify_event_access
+from app.core.validators import validate_email_strict, validate_slug_strict, validate_strict_phone
 from app.models.base import utcnow
 from app.models.events import AuditLog, Event
 from app.models.governance import (
@@ -29,17 +30,47 @@ class CreateChangeRequestBody(BaseModel):
     target_entity_id: Optional[uuid.UUID] = None
     request_title: Optional[str] = Field(default=None, max_length=255)
     proposed_values: dict
-    remarks: Optional[str] = Field(default=None, max_length=1000)
+    remarks: Optional[str] = Field(default=None, max_length=2000)
 
 
 class ResolveChangeRequestBody(BaseModel):
     decision: Literal["APPROVED", "REJECTED", "RETURNED_FOR_AMENDMENT"]
-    remarks: Optional[str] = Field(default=None, max_length=1000)
+    remarks: Optional[str] = Field(default=None, max_length=2000)
 
 
 class ResubmitChangeRequestBody(BaseModel):
     proposed_values: dict
-    remarks: Optional[str] = Field(default=None, max_length=1000)
+    remarks: Optional[str] = Field(default=None, max_length=2000)
+
+
+def _validate_governance_proposed_values(target_type: GovernanceTargetType, proposed: dict) -> dict:
+    cleaned = dict(proposed)
+    try:
+        if "phone" in cleaned and cleaned["phone"] is not None:
+            cleaned["phone"] = validate_strict_phone(str(cleaned["phone"]))
+        if "email" in cleaned:
+            cleaned["email"] = validate_email_strict(str(cleaned["email"]) if cleaned["email"] is not None else None)
+        if "slug" in cleaned and cleaned["slug"] is not None:
+            cleaned["slug"] = validate_slug_strict(str(cleaned["slug"]))
+        for name_key in ("full_name", "name", "title", "company_name"):
+            if name_key in cleaned and cleaned[name_key] is not None:
+                s = str(cleaned[name_key]).strip()
+                if s and (len(s) < 2 or len(s) > 120):
+                    raise ValueError(f"{name_key} must be between 2 and 120 characters")
+                cleaned[name_key] = s or None
+        if "guest_count" in cleaned and cleaned["guest_count"] is not None:
+            gc = int(cleaned["guest_count"])
+            if gc < 1 or gc > 50000:
+                raise ValueError("guest_count must be between 1 and 50000")
+            cleaned["guest_count"] = gc
+        if "tax_rate" in cleaned and cleaned["tax_rate"] is not None:
+            tr = Decimal(str(cleaned["tax_rate"]))
+            if not tr.is_finite() or tr < Decimal("0") or tr > Decimal("100"):
+                raise ValueError("tax_rate must be between 0 and 100")
+            cleaned["tax_rate"] = float(tr)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return cleaned
 
 
 @router.post("/governance/change-requests")
@@ -153,6 +184,7 @@ async def submit_governance_change_request(
         }
         default_title = f"Tenant Change: {tenant.name} (/{tenant.slug})"
 
+    proposed = _validate_governance_proposed_values(body.target_entity_type, proposed)
     req = ChangeApprovalRequest(
         tenant_id=tenant_id,
         scope=scope.value,
@@ -442,7 +474,11 @@ async def resubmit_governance_change_request(
     if req.requester_id != auth.user.id and not is_owner_resubmit and auth.user.user_type != UserType.SUPER_ADMIN:
         raise HTTPException(status_code=403, detail="Only the original requester may resubmit this change request")
 
-    req.proposed_values = body.proposed_values
+    try:
+        target_enum = GovernanceTargetType(req.target_entity_type)
+    except ValueError:
+        target_enum = GovernanceTargetType.CLIENT
+    req.proposed_values = _validate_governance_proposed_values(target_enum, body.proposed_values)
     if body.remarks is not None:
         req.requester_remarks = body.remarks.strip() or None
     req.status = GovernanceRequestStatus.PENDING.value

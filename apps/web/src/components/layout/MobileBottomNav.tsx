@@ -32,11 +32,12 @@ export function MobileBottomNav({ persona, locale = 'ar' }: { persona: MobileNav
   const pathname = usePathname() || `/${locale}`;
   const isRtl = locale === 'ar';
   const { user, tenantSlug } = useAuthSession();
-  const { setMobileDrawerOpen } = useNavigationHistory();
+  const { currentSearch, setMobileDrawerOpen } = useNavigationHistory();
 
   const pathSlug = pathname.match(/^\/(?:ar|en)\/t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() || '';
   const activeSlug = pathSlug || tenantSlug || getActiveTenantSlug();
   const relPath = pathname.replace(/^\/(?:ar|en)(?:\/t\/[a-z0-9-]+)?/i, '') || '/';
+  const activeTab = currentSearch ? new URLSearchParams(currentSearch).get('tab') || '' : '';
 
   return (
     <nav
@@ -48,8 +49,14 @@ export function MobileBottomNav({ persona, locale = 'ar' }: { persona: MobileNav
           const targetRoute = 'guestHref' in tab && tab.guestHref && !user ? tab.guestHref : tab.href;
           const fullHref = tenantPath(locale, activeSlug, targetRoute);
           const Icon = tab.icon;
-          const bareRoute = targetRoute.split('?')[0];
-          const active = relPath === bareRoute || relPath.startsWith(`${bareRoute}/`);
+          const [bareRoute, targetQuery] = targetRoute.split('?');
+          const targetTab = targetQuery ? new URLSearchParams(targetQuery).get('tab') || '' : '';
+          const pathMatches = relPath === bareRoute || relPath.startsWith(`${bareRoute}/`);
+          const active = targetTab
+            ? pathMatches && activeTab === targetTab
+            : bareRoute === '/portal/dashboard'
+              ? pathMatches && activeTab !== 'PROFILE_VAULT'
+              : pathMatches;
           return (
             <Link
               key={tab.href}

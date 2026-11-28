@@ -94,9 +94,13 @@ class EventSecurityProfile(UUIDPkMixin, TenantOwnedMixin, Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
-class NotificationLog(UUIDPkMixin, TenantOwnedMixin, Base):
+class NotificationLog(UUIDPkMixin, Base):
     __tablename__ = "notification_logs"
 
+    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    scope: Mapped[str] = mapped_column(String(20), default="TENANT", index=True)
     event_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         ForeignKey("events.id", ondelete="SET NULL"), nullable=True, index=True
     )
@@ -104,11 +108,18 @@ class NotificationLog(UUIDPkMixin, TenantOwnedMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     recipient_address: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    sender_address: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     channel: Mapped[str] = mapped_column(String(30), default="IN_APP")
     category: Mapped[str] = mapped_column(String(50), default="STATUS_UPDATE")
+    template_key: Mapped[Optional[str]] = mapped_column(String(80), nullable=True, index=True)
+    subject: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     title: Mapped[str] = mapped_column(String(255))
     content: Mapped[str] = mapped_column(Text)
     delivery_status: Mapped[str] = mapped_column(String(40), default="DELIVERED")
     provider_message_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    error_detail: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    metadata_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     is_read: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

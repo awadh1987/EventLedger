@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams, usePathname, useRouter } from 'next/navigation';
 import { useTheme } from 'next-themes';
@@ -9,7 +9,7 @@ import { useNavigationHistory } from '@/components/navigation/NavigationHistoryP
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { useTenantBranding } from '@/components/providers/theme-branding-provider';
 import { BackButton } from '@/components/ui/BackButton';
-import { apiFetch, getAccessToken, localizedVenueName, tenantPath } from '@/lib/api';
+import { apiFetch, getAccessToken, getExplicitTenantSlugFromLocation, localizedVenueName, tenantPath } from '@/lib/api';
 
 interface NavTab {
   key: string;
@@ -34,6 +34,8 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
     { id: string; title: string; subtitle?: string; badge?: string; href: string; isRead?: boolean }[]
   >([]);
   const [unreadCount, setUnreadCount] = useState(0);
+  const notifTriggerRef = useRef<HTMLButtonElement>(null);
+  const notifPanelRef = useRef<HTMLDivElement>(null);
 
   const params = useParams<{ locale?: string }>();
   const locale: 'ar' | 'en' = propLocale || (params?.locale === 'en' ? 'en' : 'ar');
@@ -55,15 +57,48 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setNotifOpen(false);
         setQuickJumpOpen((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        setNotifOpen(false);
+        setQuickJumpOpen(false);
       }
     };
+    const onNavChange = () => {
+      setNotifOpen(false);
+      setQuickJumpOpen(false);
+    };
     window.addEventListener('keydown', onKey);
+    window.addEventListener('el:navchange', onNavChange);
     return () => {
       window.removeEventListener('hashchange', sync);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('el:navchange', onNavChange);
     };
   }, []);
+
+  useEffect(() => {
+    setNotifOpen(false);
+    setQuickJumpOpen(false);
+  }, [pathname, currentSearch]);
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (notifTriggerRef.current?.contains(target) || notifPanelRef.current?.contains(target)) {
+        return;
+      }
+      setNotifOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [notifOpen]);
+
+  const explicitSlug = mounted ? getExplicitTenantSlugFromLocation(pathname) : pathname.match(/^\/(?:ar|en)\/t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() ?? null;
+  const activeTenantSlug =
+    explicitSlug || user?.tenant_slug || (user?.user_type !== 'SUPER_ADMIN' ? tenantSlug : '') || '';
 
   useEffect(() => {
     if (!mounted || !user || !getAccessToken()) {
@@ -72,18 +107,31 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
       return;
     }
     let alive = true;
+    const resolvedSlug = activeTenantSlug || undefined;
     const baseHref =
-      user.user_type === 'SUPER_ADMIN'
+      user.user_type === 'SUPER_ADMIN' && !activeTenantSlug
         ? `/${locale}/admin?tab=GOVERNANCE`
-        : user.user_type === 'INTERNAL_STAFF'
-          ? tenantPath(locale, tenantSlug, '/erp/dashboard?tab=GOVERNANCE')
-          : tenantPath(locale, tenantSlug, '/portal/dashboard');
+        : user.user_type === 'INTERNAL_STAFF' || (user.user_type === 'SUPER_ADMIN' && activeTenantSlug)
+          ? tenantPath(locale, activeTenantSlug, '/erp/dashboard?tab=GOVERNANCE')
+          : tenantPath(locale, activeTenantSlug, '/portal/dashboard');
     Promise.allSettled([
       apiFetch<{ unread_count: number; items: { id: string; title: string; content: string; channel: string; delivery_status: string; is_read: boolean }[] }>(
-        '/api/v1/notifications?limit=8'
+        '/api/v1/notifications?limit=8',
+        {},
+        resolvedSlug
       ),
-      apiFetch<{ id: string; draft_type?: string; event_code?: string }[]>('/api/v1/approvals?status=PENDING'),
-      apiFetch<{ id: string; request_title?: string; status?: string }[]>('/api/v1/governance/change-requests?status=PENDING'),
+      activeTenantSlug
+        ? apiFetch<{ id: string; draft_type?: string; event_code?: string }[]>(
+            '/api/v1/approvals?status=PENDING',
+            {},
+            activeTenantSlug
+          )
+        : Promise.resolve([] as { id: string; draft_type?: string; event_code?: string }[]),
+      apiFetch<{ id: string; request_title?: string; status?: string }[]>(
+        '/api/v1/governance/change-requests?status=PENDING',
+        {},
+        resolvedSlug
+      ),
     ]).then(([notifRes, appsRes, govRes]) => {
       if (!alive) return;
       const items: { id: string; title: string; subtitle?: string; badge?: string; href: string; isRead?: boolean }[] = [];
@@ -96,7 +144,10 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
             title: n.title,
             subtitle: n.content,
             badge: `${n.channel} · ${n.delivery_status}`,
-            href: user.user_type === 'INTERNAL_STAFF' ? tenantPath(locale, tenantSlug, '/erp/dashboard?tab=INVOICING') : baseHref,
+            href:
+              user.user_type === 'INTERNAL_STAFF' && activeTenantSlug
+                ? tenantPath(locale, activeTenantSlug, '/erp/dashboard?tab=INVOICING')
+                : baseHref,
             isRead: n.is_read,
           });
         }
@@ -119,13 +170,14 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
     return () => {
       alive = false;
     };
-  }, [locale, mounted, tenantSlug, user]);
+  }, [activeTenantSlug, locale, mounted, user]);
 
   const targetLocale = isRtl ? 'en' : 'ar';
   const switchedPath = `${pathname.replace(/^\/(ar|en)(?=\/|$)/, `/${targetLocale}`)}${currentSearch || ''}`;
 
-  const isTenantCtx = TENANT_PATH_RE.test(pathname) || WORKSPACE_PATH_RE.test(pathname);
-  const slug = isTenantCtx ? tenantSlug : null;
+  const isTenantCtx =
+    TENANT_PATH_RE.test(pathname) || (WORKSPACE_PATH_RE.test(pathname) && Boolean(activeTenantSlug));
+  const slug = isTenantCtx ? activeTenantSlug : null;
   const isStaff = user?.user_type === 'INTERNAL_STAFF' || user?.user_type === 'SUPER_ADMIN';
   const hasSidebar = SIDEBAR_ROUTE_RE.test(pathname);
 
@@ -171,6 +223,8 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
           { labelAr: 'دفتر الأستاذ والمحاسبة', labelEn: 'General Ledger & Trial Balance', href: tenantPath(locale, s, '/erp/finance/ledger') },
           { labelAr: 'أمر التشغيل الحي BEO', labelEn: 'Live Kitchen & Ops BEO', href: tenantPath(locale, s, '/erp/ops/beo') },
           { labelAr: 'المستخدمون والصلاحيات RBAC', labelEn: 'Users & RBAC', href: tenantPath(locale, s, '/erp/settings/users') },
+          { labelAr: 'الحسابات البنكية وطرق الدفع', labelEn: 'Bank Accounts & Wallets', href: tenantPath(locale, s, '/erp/settings/payments') },
+          { labelAr: 'الواتساب والرسائل والبريد وسجل التسليم', labelEn: 'WhatsApp, SMS, Email & Comms Logs', href: tenantPath(locale, s, '/erp/settings/communications') },
           { labelAr: 'استوديو الهوية البصرية والثيمات', labelEn: 'Multi-Theme Branding Studio', href: tenantPath(locale, s, '/erp/settings/branding') },
           { labelAr: 'إدارة صور وفيديوهات القاعات', labelEn: 'Media & Gallery Manager', href: tenantPath(locale, s, '/erp/settings/media') },
           { labelAr: 'القوائم المرجعية SystemLookups', labelEn: 'System Lookups', href: tenantPath(locale, s, '/erp/settings/lookups') },
@@ -225,12 +279,13 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
     });
 
   return (
+    <>
     <header
       dir={isRtl ? 'rtl' : 'ltr'}
-      className="sticky top-0 z-40 border-b border-slate-200/80 bg-white/90 backdrop-blur-md dark:border-slate-800 dark:bg-slate-950/90"
+      className="sticky top-0 z-40 w-full max-w-full border-b border-slate-200/80 bg-white/90 backdrop-blur-md dark:border-slate-800 dark:bg-slate-950/90"
     >
-      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-2 px-3 sm:px-6">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="mx-auto flex min-h-[64px] max-w-7xl flex-wrap items-center justify-between gap-2 px-3 py-2 sm:flex-nowrap sm:px-6">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           {hasSidebar && (
             <>
               <button
@@ -265,15 +320,15 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
             ) : mounted && logoSrc ? (
               <>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={logoSrc} alt={tenantName} className="h-8 w-auto max-w-[100px] rounded-md object-contain" />
-                <span className="max-w-[140px] truncate text-start text-sm sm:text-base">{brandLabel}</span>
+                <img src={logoSrc} alt={tenantName} className="h-8 w-auto max-w-[96px] shrink-0 rounded-md object-contain" />
+                <span className="whitespace-normal break-words text-start text-xs font-bold leading-snug text-slate-900 dark:text-white sm:text-sm md:text-base">{brandLabel}</span>
               </>
             ) : (
               <>
                 <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--brand-primary,#D4AF37)] text-xs font-extrabold text-slate-950">
                   {mounted ? tenantName.trim().charAt(0).toUpperCase() || 'V' : 'EL'}
                 </span>
-                <span className="max-w-[140px] truncate text-start text-sm sm:text-base">
+                <span className="whitespace-normal break-words text-start text-xs font-bold leading-snug text-slate-900 dark:text-white sm:text-sm md:text-base">
                   {mounted ? brandLabel : 'EventLedger'}
                 </span>
               </>
@@ -285,10 +340,13 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
           {renderTabs()}
         </nav>
 
-        <div className="flex items-center gap-1.5 sm:gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
-            onClick={() => setQuickJumpOpen(true)}
+            onClick={() => {
+              setNotifOpen(false);
+              setQuickJumpOpen(true);
+            }}
             aria-label={tr('انتقال سريع', 'Quick jump navigation')}
             title={tr('انتقال سريع (Ctrl+K)', 'Quick jump (Ctrl+K)')}
             className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100 px-2.5 text-xs font-medium text-slate-600 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300"
@@ -300,8 +358,13 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
           {mounted && user && (
             <div className="relative">
               <button
+                ref={notifTriggerRef}
                 type="button"
-                onClick={() => setNotifOpen((prev) => !prev)}
+                aria-expanded={notifOpen}
+                onClick={() => {
+                  setQuickJumpOpen(false);
+                  setNotifOpen((prev) => !prev);
+                }}
                 aria-label={tr('الإشعارات والاعتمادات', 'Notifications & Approvals')}
                 className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-slate-100 text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
               >
@@ -312,53 +375,6 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
                   </span>
                 )}
               </button>
-              {notifOpen && (
-                <div className="absolute end-0 top-11 z-50 max-h-96 w-80 overflow-y-auto rounded-xl border border-slate-200 bg-white p-3 text-start text-xs shadow-xl dark:border-slate-800 dark:bg-slate-900">
-                  <div className="mb-2 flex items-center justify-between gap-2 font-bold">
-                    <span>{tr('الإشعارات والتنبيهات', 'Notifications & Alerts')}</span>
-                    <div className="flex items-center gap-2">
-                      {unreadCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await apiFetch('/api/v1/notifications/read-all', { method: 'POST' }).catch(() => null);
-                            setUnreadCount(0);
-                            setPendingAlerts((prev) => prev.map((it) => ({ ...it, isRead: true })));
-                          }}
-                          className="text-[10px] font-semibold text-[var(--brand-primary,#D4AF37)] underline"
-                        >
-                          {tr('تحديد الكل كمقروء', 'Mark read')}
-                        </button>
-                      )}
-                      <button type="button" onClick={() => setNotifOpen(false)} className="text-slate-400 hover:text-slate-600">
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                  {pendingAlerts.length === 0 ? (
-                    <p className="text-slate-500">{tr('لا توجد إشعارات معلقة حالياً.', 'No pending notifications.')}</p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {pendingAlerts.map((item) => (
-                        <Link
-                          key={item.id}
-                          href={item.href}
-                          onClick={() => setNotifOpen(false)}
-                          className={`block rounded-lg border px-2.5 py-2 hover:border-[var(--brand-primary,#D4AF37)] ${
-                            item.isRead === false
-                              ? 'border-amber-500/40 bg-amber-500/5'
-                              : 'border-slate-200 dark:border-slate-800'
-                          }`}
-                        >
-                          <div className="font-bold">{item.title}</div>
-                          {item.subtitle && <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-500">{item.subtitle}</div>}
-                          {item.badge && <div className="mt-0.5 font-mono text-[10px] text-emerald-500">{item.badge}</div>}
-                        </Link>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
           )}
 
@@ -393,8 +409,8 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
           )}
 
           {mounted && user ? (
-            <div className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100 py-1 ps-2.5 pe-1 text-xs dark:border-slate-800 dark:bg-slate-900">
-              <span className="max-w-[110px] truncate font-semibold text-slate-800 dark:text-slate-200">{user.full_name}</span>
+            <div className="flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-100 p-1 text-xs dark:border-slate-800 dark:bg-slate-900 sm:gap-1.5 sm:ps-2.5 sm:pe-1">
+              <span className="hidden max-w-[110px] truncate font-semibold text-slate-800 dark:text-slate-200 sm:inline">{user.full_name}</span>
               <button
                 type="button"
                 onClick={() => logout(locale)}
@@ -429,54 +445,127 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
       <nav className="flex gap-5 overflow-x-auto border-t border-slate-200/60 px-4 dark:border-slate-800/60 lg:hidden" aria-label="Primary mobile">
         {renderTabs('!py-3')}
       </nav>
+    </header>
 
-      {/* Quick Jump Palette Modal */}
-      {quickJumpOpen && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/70 p-4 pt-20 backdrop-blur-sm">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-4 text-start shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
-              <Search className="h-4 w-4 text-slate-400" />
-              <input
-                autoFocus
-                value={quickQuery}
-                onChange={(e) => setQuickQuery(e.target.value)}
-                placeholder={tr('ابحث للانتقال إلى أي صفحة أو لوحة...', 'Jump to any workspace route or tool...')}
-                className="w-full bg-transparent text-sm outline-none"
-              />
+    {/* Viewport-Clamped Notifications Popover (rendered outside backdrop-blur header) */}
+    {mounted && user && notifOpen && (
+      <div
+        ref={notifPanelRef}
+        dir={isRtl ? 'rtl' : 'ltr'}
+        role="region"
+        aria-label={tr('الإشعارات والتنبيهات', 'Notifications & Alerts')}
+        className="fixed inset-x-2 top-[4.25rem] z-[65] max-h-[min(24rem,calc(100vh-5.5rem))] w-auto max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl border border-slate-200 bg-white p-3 text-start text-xs shadow-2xl dark:border-slate-800 dark:bg-slate-900 sm:inset-x-auto sm:end-6 sm:w-80"
+      >
+        <div className="mb-2 flex items-center justify-between gap-2 font-bold">
+          <span className="min-w-0 truncate">{tr('الإشعارات والتنبيهات', 'Notifications & Alerts')}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            {unreadCount > 0 && (
               <button
+                type="button"
+                onClick={async () => {
+                  await apiFetch('/api/v1/notifications/read-all', { method: 'POST' }).catch(() => null);
+                  setUnreadCount(0);
+                  setPendingAlerts((prev) => prev.map((it) => ({ ...it, isRead: true })));
+                }}
+                className="text-[10px] font-semibold text-[var(--brand-primary,#D4AF37)] underline"
+              >
+                {tr('تحديد الكل كمقروء', 'Mark read')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setNotifOpen(false)}
+              aria-label={tr('إغلاق الإشعارات', 'Close notifications')}
+              className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+        {pendingAlerts.length === 0 ? (
+          <p className="text-slate-500">{tr('لا توجد إشعارات معلقة حالياً.', 'No pending notifications.')}</p>
+        ) : (
+          <div className="space-y-1.5">
+            {pendingAlerts.map((item) => (
+              <Link
+                key={item.id}
+                href={item.href}
+                onClick={() => setNotifOpen(false)}
+                className={`block min-w-0 break-words rounded-lg border px-2.5 py-2 hover:border-[var(--brand-primary,#D4AF37)] ${
+                  item.isRead === false
+                    ? 'border-amber-500/40 bg-amber-500/5'
+                    : 'border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                <div className="break-words font-bold">{item.title}</div>
+                {item.subtitle && <div className="mt-0.5 line-clamp-2 break-words text-[11px] text-slate-500">{item.subtitle}</div>}
+                {item.badge && <div className="mt-0.5 font-mono text-[10px] text-emerald-500">{item.badge}</div>}
+              </Link>
+            ))}
+          </div>
+        )}
+      </div>
+    )}
+
+    {/* Quick Jump Palette Modal */}
+    {quickJumpOpen && (
+      <div
+        dir={isRtl ? 'rtl' : 'ltr'}
+        role="dialog"
+        aria-modal="true"
+        aria-label={tr('انتقال سريع', 'Quick jump navigation')}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) {
+            setQuickJumpOpen(false);
+            setQuickQuery('');
+          }
+        }}
+        className="fixed inset-0 z-[70] flex items-start justify-center overflow-y-auto bg-slate-950/70 px-3 pb-6 pt-16 backdrop-blur-sm sm:p-4 sm:pt-20"
+      >
+        <div className="max-h-[calc(100vh-5.5rem)] w-full max-w-[calc(100vw-1rem)] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 text-start shadow-2xl dark:border-slate-800 dark:bg-slate-900 sm:max-w-lg">
+          <div className="flex items-center gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
+            <Search className="h-4 w-4 shrink-0 text-slate-400" />
+            <input
+              autoFocus
+              value={quickQuery}
+              onChange={(e) => setQuickQuery(e.target.value)}
+              placeholder={tr('ابحث للانتقال إلى أي صفحة أو لوحة...', 'Jump to any workspace route or tool...')}
+              className="min-w-0 w-full bg-transparent text-sm outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setQuickJumpOpen(false);
+                setQuickQuery('');
+              }}
+              aria-label={tr('إغلاق', 'Close')}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-400 hover:text-slate-700 dark:border-slate-700 dark:hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="mt-3 max-h-72 space-y-1 overflow-y-auto">
+            {quickDestinations.map((dest) => (
+              <button
+                key={dest.href}
                 type="button"
                 onClick={() => {
                   setQuickJumpOpen(false);
                   setQuickQuery('');
+                  router.push(dest.href);
                 }}
-                aria-label="Close"
-                className="rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                className="flex w-full min-w-0 items-center justify-between gap-2 rounded-lg px-3 py-2 text-start text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
               >
-                <X className="h-4 w-4" />
+                <span className="min-w-0 truncate">{tr(dest.labelAr, dest.labelEn)}</span>
+                <span dir="ltr" className="max-w-[45%] shrink-0 truncate font-mono text-[10px] text-slate-400">
+                  {dest.href}
+                </span>
               </button>
-            </div>
-            <div className="mt-3 max-h-72 space-y-1 overflow-y-auto">
-              {quickDestinations.map((dest) => (
-                <button
-                  key={dest.href}
-                  type="button"
-                  onClick={() => {
-                    setQuickJumpOpen(false);
-                    setQuickQuery('');
-                    router.push(dest.href);
-                  }}
-                  className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-start text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  <span>{tr(dest.labelAr, dest.labelEn)}</span>
-                  <span dir="ltr" className="font-mono text-[10px] text-slate-400">
-                    {dest.href}
-                  </span>
-                </button>
-              ))}
-            </div>
+            ))}
           </div>
         </div>
-      )}
-    </header>
+      </div>
+    )}
+    </>
   );
 }

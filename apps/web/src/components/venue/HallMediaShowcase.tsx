@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { apiFetch } from "@/lib/api";
 import { resolveTenantSlug } from "@/lib/tenant-slug";
 
 type MediaItem = {
@@ -39,22 +40,20 @@ export default function HallMediaShowcase({
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
   const [logoUrl, setLogoUrl] = useState<string | null>(null);
   const [halls, setHalls] = useState<HallMediaEntry[]>([]);
-  const apiBase = process.env.NEXT_PUBLIC_API_URL || "/api/v1";
-
   useEffect(() => {
     const slug = (tenantSlug || resolveTenantSlug() || "").trim();
     if (!slug) return;
-    fetch(`${apiBase}/public/venue/media`, {
-      headers: { "X-Tenant-Slug": slug },
-    })
-      .then((r) => (r.ok ? r.json() : null))
+    apiFetch<{
+      profile_media?: { logo_dark_url?: string | null; logo_light_url?: string | null };
+      halls?: HallMediaEntry[];
+    }>("/api/v1/public/venue/media", { skipAuth: true }, slug)
       .then((data) => {
         if (!data) return;
         setLogoUrl(data.profile_media?.logo_dark_url || data.profile_media?.logo_light_url || null);
         setHalls(data.halls || []);
       })
       .catch(() => {});
-  }, [apiBase, tenantSlug]);
+  }, [tenantSlug]);
 
   const hasAnyMedia =
     Boolean(logoUrl) ||

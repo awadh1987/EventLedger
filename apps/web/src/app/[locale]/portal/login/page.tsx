@@ -3,11 +3,15 @@
 import React, { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { KeyRound, UserRound } from 'lucide-react';
-import { apiFetch, setTenantSlug, tenantPath } from '@/lib/api';
+import { KeyRound, Loader2, MessageSquare, RefreshCw, UserRound, X } from 'lucide-react';
+import { apiFetch, createIdempotencyKey, setTenantSlug, tenantPath } from '@/lib/api';
+import { sanitizePhoneInput, validatePhoneClient } from '@/lib/validation';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { useAuth } from '@/components/providers/auth-provider';
 import { useTenantBranding } from '@/components/providers/theme-branding-provider';
 import { AppHeader } from '@/components/layout/AppHeader';
+import { BackButton } from '@/components/ui/BackButton';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import type { AuthUser } from '@/lib/types';
 
@@ -18,6 +22,11 @@ interface AuthResponse {
   access_token?: string;
   user?: AuthUser;
   dev_otp?: string;
+  otp_channel?: string;
+  delivery_status?: string;
+  masked_phone?: string;
+  masked_destination?: string;
+  resend_cooldown_seconds?: number;
 }
 
 const showDemo = process.env.NEXT_PUBLIC_ENABLE_DEMO === 'true';
@@ -79,13 +88,28 @@ function ClientPortalLoginInner() {
   const [companyName, setCompanyName] = useState('');
   const [taxId, setTaxId] = useState('');
   const [otpSent, setOtpSent] = useState(false);
+  const [twoFaRequired, setTwoFaRequired] = useState(false);
   const [otpCode, setOtpCode] = useState('');
+  const [otpChannel, setOtpChannel] = useState<string>('WHATSAPP');
+  const [otpDeliveryStatus, setOtpDeliveryStatus] = useState<string>('');
+  const [maskedDestination, setMaskedDestination] = useState<string>('');
+  const [resendCooldown, setResendCooldown] = useState<number>(0);
   const [newPassword, setNewPassword] = useState('');
   const [devOtp, setDevOtp] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [bookingCode, setBookingCode] = useState<string | null>(null);
+  const { busy, isBusy, runLocked } = useActionLock();
+  const isSubmitting = loading || busy;
+
+  useAutoDismiss(info, () => setInfo(null), 4000, Boolean(info && !twoFaRequired && !otpSent));
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = window.setTimeout(() => setResendCooldown((prev) => Math.max(0, prev - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [resendCooldown]);
 
   useEffect(() => {
     if (searchParams.get('tab') === 'register') setTab('REGISTER');
@@ -109,6 +133,10 @@ function ClientPortalLoginInner() {
 
   const switchTab = (next: Tab) => {
     setTab(next);
+    setTwoFaRequired(false);
+    setOtpSent(false);
+    setOtpCode('');
+    setDevOtp(null);
     setError(null);
     setInfo(null);
   };
@@ -125,21 +153,23 @@ function ClientPortalLoginInner() {
     }
     const targetSlug = user.tenant_slug || effectiveSlug;
     loginSession(token, user, targetSlug);
-    router.push(tenantPath(locale, targetSlug, '/portal/dashboard'));
+    router.replace(tenantPath(locale, targetSlug, '/portal/dashboard'));
     return true;
   };
 
   const run = async (fn: () => Promise<void>) => {
-    setError(null);
-    setInfo(null);
-    setLoading(true);
-    try {
-      await fn();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('حدث خطأ', 'Something went wrong'));
-    } finally {
-      setLoading(false);
-    }
+    await runLocked('portal-auth', async () => {
+      setError(null);
+      setInfo(null);
+      setLoading(true);
+      try {
+        await fn();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('حدث خطأ', 'Something went wrong'));
+      } finally {
+        setLoading(false);
+      }
+    });
   };
 
   const onSignIn = (e: React.FormEvent) => {
@@ -155,11 +185,71 @@ function ClientPortalLoginInner() {
         effectiveSlug
       );
       if (res.status === 'OTP_REQUIRED') {
-        setTab('RESET');
-        setOtpSent(true);
+        setTwoFaRequired(true);
+        setOtpCode('');
+        setOtpChannel((res.otp_channel || 'WHATSAPP').toUpperCase());
+        setOtpDeliveryStatus(res.delivery_status || 'SIMULATED_FALLBACK');
+        setMaskedDestination(res.masked_destination || res.masked_phone || '');
+        setResendCooldown(Math.max(15, res.resend_cooldown_seconds || 30));
         if (res.dev_otp) setDevOtp(res.dev_otp);
-        setInfo(tr('أدخل رمز التحقق المرسل إليك.', 'Enter the verification code sent to you.'));
+        const dest = res.masked_destination || res.masked_phone || '';
+        setInfo(
+          tr(
+            `تم إرسال رمز التحقق الثنائي (OTP) عبر واتساب${dest ? ` إلى ${dest}` : ''}. أدخله لإكمال تسجيل الدخول.`,
+            `A 2FA verification code (OTP) has been dispatched via WhatsApp${dest ? ` to ${dest}` : ''}. Enter it to complete sign-in.`
+          )
+        );
       } else if (res.access_token && res.user) {
+        finish(res.access_token, res.user);
+      }
+    });
+  };
+
+  const onResend2faOtp = () => {
+    if (resendCooldown > 0) return;
+    return runLocked('portal-resend-2fa', async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<AuthResponse>(
+          '/api/v1/auth/otp-request',
+          {
+            method: 'POST',
+            body: { identifier: identifier.trim(), password, purpose: '2FA' },
+            skipAuth: true,
+            idempotencyKey: createIdempotencyKey('portal2fa'),
+          },
+          effectiveSlug
+        );
+        setOtpChannel((res.otp_channel || 'WHATSAPP').toUpperCase());
+        setOtpDeliveryStatus(res.delivery_status || 'SIMULATED_FALLBACK');
+        setMaskedDestination(res.masked_destination || res.masked_phone || '');
+        setResendCooldown(Math.max(15, res.resend_cooldown_seconds || 30));
+        setDevOtp(res.dev_otp ?? null);
+        setInfo(
+          tr(
+            `تمت إعادة إرسال رمز التحقق عبر ${res.otp_channel || 'WHATSAPP'}.`,
+            `Verification code re-sent via ${res.otp_channel || 'WHATSAPP'}.`
+          )
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('تعذر إعادة الإرسال', 'Resend failed'));
+      }
+    });
+  };
+
+  const onVerify2faOtp = (e: React.FormEvent) => {
+    e.preventDefault();
+    void run(async () => {
+      const res = await apiFetch<AuthResponse>(
+        '/api/v1/auth/otp-login',
+        {
+          method: 'POST',
+          body: { identifier: identifier.trim(), otp_code: otpCode.trim() },
+          skipAuth: true,
+        },
+        effectiveSlug
+      );
+      if (res.access_token && res.user) {
         finish(res.access_token, res.user);
       }
     });
@@ -167,6 +257,11 @@ function ClientPortalLoginInner() {
 
   const onRegister = (e: React.FormEvent) => {
     e.preventDefault();
+    const phoneCheck = validatePhoneClient(phone, locale);
+    if (!phoneCheck.valid) {
+      setError(phoneCheck.error || tr('رقم الجوال غير صالح', 'Invalid phone number'));
+      return;
+    }
     void run(async () => {
       const res = await apiFetch<AuthResponse>(
         '/api/v1/auth/register-client',
@@ -174,7 +269,7 @@ function ClientPortalLoginInner() {
           method: 'POST',
           body: {
             full_name: fullName.trim(),
-            phone: phone.trim(),
+            phone: phoneCheck.normalized,
             email: email.trim() || null,
             password,
             client_category: clientCategory,
@@ -189,22 +284,34 @@ function ClientPortalLoginInner() {
     });
   };
 
+  const dispatchResetOtp = async () => {
+    const res = await apiFetch<AuthResponse>(
+      '/api/v1/auth/otp-request',
+      {
+        method: 'POST',
+        body: { identifier: identifier.trim(), purpose: 'PASSWORD_RESET' },
+        skipAuth: true,
+        idempotencyKey: createIdempotencyKey('portalrst'),
+      },
+      effectiveSlug
+    );
+    setOtpSent(true);
+    setOtpChannel((res.otp_channel || 'WHATSAPP').toUpperCase());
+    setOtpDeliveryStatus(res.delivery_status || 'SIMULATED_FALLBACK');
+    setMaskedDestination(res.masked_destination || res.masked_phone || '');
+    setResendCooldown(Math.max(15, res.resend_cooldown_seconds || 30));
+    setDevOtp(res.dev_otp ?? null);
+    setInfo(
+      tr(
+        `تم إرسال رمز التحقق عبر ${res.otp_channel || 'WHATSAPP'} (${res.delivery_status || 'SENT'}).`,
+        `Verification code dispatched via ${res.otp_channel || 'WHATSAPP'} (${res.delivery_status || 'SENT'}).`
+      )
+    );
+  };
+
   const onRequestOtp = (e: React.FormEvent) => {
     e.preventDefault();
-    void run(async () => {
-      const res = await apiFetch<AuthResponse>(
-        '/api/v1/auth/otp-request',
-        {
-          method: 'POST',
-          body: { identifier: identifier.trim() },
-          skipAuth: true,
-        },
-        effectiveSlug
-      );
-      setOtpSent(true);
-      setDevOtp(res.dev_otp ?? null);
-      setInfo(tr('تم إرسال رمز التحقق.', 'Verification code sent.'));
-    });
+    void run(dispatchResetOtp);
   };
 
   const onResetPassword = (e: React.FormEvent) => {
@@ -235,17 +342,52 @@ function ClientPortalLoginInner() {
     { key: 'RESET', label: tr('نسيت كلمة المرور / OTP', 'Forgot Password / OTP Reset') },
   ];
 
+  const handlePortalStepBack = () => {
+    if (isSubmitting) return;
+    setError(null);
+    if (tab === 'SIGN_IN' && twoFaRequired) {
+      setTwoFaRequired(false);
+      setOtpCode('');
+      setDevOtp(null);
+      setInfo(null);
+      return;
+    }
+    if (tab === 'RESET' && otpSent) {
+      setOtpSent(false);
+      setOtpCode('');
+      setDevOtp(null);
+      setInfo(null);
+      return;
+    }
+    switchTab('SIGN_IN');
+  };
+
+  const hasSubStep = (tab === 'SIGN_IN' && twoFaRequired) || tab === 'REGISTER' || tab === 'RESET';
+
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 dark:bg-slate-950">
       <AppHeader locale={locale} />
-      <main className="mx-auto flex max-w-md flex-col gap-4 px-4 py-12">
-        <SpotlightCard className="space-y-5 p-6">
-          <div className="flex items-center gap-2">
-            <UserRound className="h-6 w-6 text-[var(--brand-primary,#D4AF37)]" />
-            <SpotlightHeading as="h1" className="text-xl">
-              {tr('بوابة العميل', 'Client Portal')}
-              {hasSlugInPath ? ` — ${branding.venueName}` : ''}
-            </SpotlightHeading>
+      <main className="mx-auto flex w-full max-w-md min-w-0 flex-col gap-4 px-3 py-8 sm:px-4 sm:py-12">
+        <SpotlightCard className="space-y-5 p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <UserRound className="h-6 w-6 shrink-0 text-[var(--brand-primary,#D4AF37)]" />
+              <SpotlightHeading as="h1" className="text-lg sm:text-xl">
+                {tr('بوابة العميل', 'Client Portal')}
+                {hasSlugInPath ? ` — ${branding.venueName}` : ''}
+              </SpotlightHeading>
+            </div>
+            {hasSubStep && (
+              <BackButton
+                locale={locale}
+                showLabel
+                compact
+                disabled={isSubmitting}
+                labelAr="رجوع"
+                labelEn="Back"
+                onClick={handlePortalStepBack}
+              />
+            )}
           </div>
 
           {!hasSlugInPath && venues.length > 0 && (
@@ -299,29 +441,40 @@ function ClientPortalLoginInner() {
               )}
             </div>
           )}
-          {info && <p className="rounded-lg bg-emerald-500/10 p-2.5 text-xs text-emerald-600">{info}</p>}
+          {info && (
+            <div className="flex items-start justify-between gap-2 rounded-lg bg-emerald-500/10 p-2.5 text-xs text-emerald-600 dark:text-emerald-300">
+              <span className="min-w-0 flex-1 break-words">{info}</span>
+              <button type="button" onClick={() => setInfo(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           {error && (
-            <p role="alert" className="rounded-lg bg-red-500/10 p-2.5 text-xs text-red-500">
-              {error}
-            </p>
+            <div role="alert" className="flex items-start justify-between gap-2 rounded-lg bg-red-500/10 p-2.5 text-xs text-red-500">
+              <span className="min-w-0 flex-1 break-words">{error}</span>
+              <button type="button" onClick={() => setError(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           )}
 
-          {tab === 'SIGN_IN' && (
+          {tab === 'SIGN_IN' && !twoFaRequired && (
             <form onSubmit={onSignIn} className="space-y-4">
               <div>
                 <label className={labelCls} htmlFor="cp-id">
                   {tr('البريد الإلكتروني أو رقم الجوال', 'Email or Phone')}
                 </label>
-                <input id="cp-id" dir="ltr" required value={identifier} onChange={(e) => setIdentifier(e.target.value)} className={inputCls} />
+                <input id="cp-id" dir="ltr" disabled={isSubmitting} required value={identifier} onChange={(e) => setIdentifier(e.target.value)} className={inputCls} />
               </div>
               <div>
                 <label className={labelCls} htmlFor="cp-pw">
                   {tr('كلمة المرور', 'Password')}
                 </label>
-                <input id="cp-pw" type="password" required value={password} onChange={(e) => setPassword(e.target.value)} className={inputCls} />
+                <input id="cp-pw" type="password" disabled={isSubmitting} required value={password} onChange={(e) => setPassword(e.target.value)} className={inputCls} />
               </div>
-              <button type="submit" disabled={loading} className={btnCls}>
-                {loading ? tr('جارٍ الدخول...', 'Signing in...') : tr('دخول', 'Sign In')}
+              <button type="submit" disabled={isSubmitting} className={`${btnCls} inline-flex items-center justify-center gap-1.5`}>
+                {isSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}
+                <span>{isSubmitting ? tr('جارٍ الدخول...', 'Signing in...') : tr('دخول', 'Sign In')}</span>
               </button>
               {showDemo && DEMO_CLIENT.id && DEMO_CLIENT.pw && (
                 <button
@@ -339,11 +492,89 @@ function ClientPortalLoginInner() {
             </form>
           )}
 
+          {tab === 'SIGN_IN' && twoFaRequired && (
+            <form onSubmit={onVerify2faOtp} className="space-y-4">
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-start text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-300">
+                    <MessageSquare className="h-4 w-4" />
+                    {otpChannel === 'WHATSAPP'
+                      ? tr('التحقق عبر واتساب (WhatsApp 2FA)', 'WhatsApp 2FA Verification')
+                      : `${otpChannel} 2FA`}
+                  </span>
+                  {otpDeliveryStatus && (
+                    <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                      {otpDeliveryStatus}
+                    </span>
+                  )}
+                </div>
+                {maskedDestination && (
+                  <div dir="ltr" className="mt-1.5 inline-block rounded bg-white/80 px-2 py-0.5 font-mono text-[11px] font-bold text-slate-800 dark:bg-slate-900 dark:text-slate-100">
+                    {maskedDestination}
+                  </div>
+                )}
+              </div>
+              {devOtp && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-500">
+                  {tr('رمز التطوير', 'Dev OTP')}: {devOtp}
+                </div>
+              )}
+              <div>
+                <label className={labelCls} htmlFor="cp-2fa-otp">
+                  {tr('رمز التحقق الثنائي عبر واتساب (6 أرقام)', 'WhatsApp 2FA OTP Code (6 digits)')}
+                </label>
+                <input
+                  id="cp-2fa-otp"
+                  dir="ltr"
+                  required
+                  maxLength={6}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value)}
+                  className={`${inputCls} text-center font-mono text-lg tracking-widest`}
+                />
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+                <button type="submit" disabled={isSubmitting} className={`${btnCls} inline-flex flex-1 items-center justify-center gap-1.5`}>
+                  {isSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}
+                  <span>{isSubmitting ? tr('جارٍ التحقق...', 'Verifying...') : tr('تأكيد ودخول البوابة', 'Verify WhatsApp OTP')}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={resendCooldown > 0 || isSubmitting || isBusy('portal-resend-2fa')}
+                  onClick={() => void onResend2faOtp()}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 px-3 text-xs font-semibold text-slate-700 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200"
+                >
+                  {isBusy('portal-resend-2fa') ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {resendCooldown > 0
+                      ? tr(`إعادة إرسال (${resendCooldown}ث)`, `Resend (${resendCooldown}s)`)
+                      : tr('إعادة إرسال واتساب', 'Resend WhatsApp')}
+                  </span>
+                </button>
+                <BackButton
+                  locale={locale}
+                  showLabel
+                  disabled={isSubmitting}
+                  labelAr="رجوع"
+                  labelEn="Back"
+                  onClick={handlePortalStepBack}
+                  className="!min-h-[44px] px-3"
+                />
+              </div>
+            </form>
+          )}
+
           {tab === 'REGISTER' && (
             <form onSubmit={onRegister} className="space-y-3.5">
               <div>
                 <label className={labelCls}>{tr('نوع الحساب', 'Client Type')}</label>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <button
                     type="button"
                     onClick={() => setClientCategory('INDIVIDUAL_B2C')}
@@ -396,22 +627,38 @@ function ClientPortalLoginInner() {
                 <label className={labelCls} htmlFor="cp-phone">
                   {tr('الجوال / واتساب', 'Phone / WhatsApp')}
                 </label>
-                <input id="cp-phone" dir="ltr" required minLength={7} value={phone} onChange={(e) => setPhone(e.target.value)} className={inputCls} />
+                <input
+                  id="cp-phone"
+                  dir="ltr"
+                  type="tel"
+                  inputMode="tel"
+                  maxLength={16}
+                  required
+                  disabled={isSubmitting}
+                  value={phone}
+                  onChange={(e) => setPhone(sanitizePhoneInput(e.target.value))}
+                  placeholder="+967770000000"
+                  className={inputCls}
+                />
+                {phone.trim().length > 0 && !validatePhoneClient(phone, locale).valid && (
+                  <p className="mt-1 text-[10px] text-rose-500">{validatePhoneClient(phone, locale).error}</p>
+                )}
               </div>
               <div>
                 <label className={labelCls} htmlFor="cp-email">
                   {tr('البريد الإلكتروني (اختياري)', 'Email (optional)')}
                 </label>
-                <input id="cp-email" type="email" dir="ltr" value={email} onChange={(e) => setEmail(e.target.value)} className={inputCls} />
+                <input id="cp-email" type="email" maxLength={160} dir="ltr" disabled={isSubmitting} value={email} onChange={(e) => setEmail(e.target.value)} className={inputCls} />
               </div>
               <div>
                 <label className={labelCls} htmlFor="cp-newpw">
                   {tr('كلمة المرور (8 أحرف على الأقل)', 'Password (min 8 characters)')}
                 </label>
-                <input id="cp-newpw" type="password" required minLength={8} value={password} onChange={(e) => setPassword(e.target.value)} className={inputCls} />
+                <input id="cp-newpw" type="password" required minLength={8} disabled={isSubmitting} value={password} onChange={(e) => setPassword(e.target.value)} className={inputCls} />
               </div>
-              <button type="submit" disabled={loading} className={btnCls}>
-                {loading ? tr('جارٍ التسجيل...', 'Creating Account...') : tr('إنشاء حساب والدخول للبوابة', 'Create Account & Enter Portal')}
+              <button type="submit" disabled={isSubmitting} className={`${btnCls} inline-flex items-center justify-center gap-1.5`}>
+                {isSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}
+                <span>{isSubmitting ? tr('جارٍ التسجيل...', 'Creating Account...') : tr('إنشاء حساب والدخول للبوابة', 'Create Account & Enter Portal')}</span>
               </button>
             </form>
           )}
@@ -426,6 +673,26 @@ function ClientPortalLoginInner() {
               </div>
               {otpSent && (
                 <>
+                  <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-start text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-300">
+                        <MessageSquare className="h-4 w-4" />
+                        {otpChannel === 'WHATSAPP'
+                          ? tr('رمز استعادة عبر واتساب (WhatsApp OTP)', 'WhatsApp Reset OTP')
+                          : `${otpChannel} OTP`}
+                      </span>
+                      {otpDeliveryStatus && (
+                        <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                          {otpDeliveryStatus}
+                        </span>
+                      )}
+                    </div>
+                    {maskedDestination && (
+                      <div dir="ltr" className="mt-1.5 inline-block rounded bg-white/80 px-2 py-0.5 font-mono text-[11px] font-bold text-slate-800 dark:bg-slate-900 dark:text-slate-100">
+                        {maskedDestination}
+                      </div>
+                    )}
+                  </div>
                   {devOtp && (
                     <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-500">
                       {tr('رمز التطوير', 'Dev OTP')}: {devOtp}
@@ -433,13 +700,15 @@ function ClientPortalLoginInner() {
                   )}
                   <div>
                     <label className={labelCls} htmlFor="cp-otp">
-                      {tr('رمز التحقق (6 أرقام)', '6-digit OTP Code')}
+                      {tr('رمز التحقق عبر واتساب (6 أرقام)', 'WhatsApp OTP Code (6 digits)')}
                     </label>
                     <input
                       id="cp-otp"
+                      dir="ltr"
                       required
                       maxLength={6}
                       inputMode="numeric"
+                      autoComplete="one-time-code"
                       value={otpCode}
                       onChange={(e) => setOtpCode(e.target.value)}
                       className={`${inputCls} text-center font-mono text-lg tracking-widest`}
@@ -453,9 +722,36 @@ function ClientPortalLoginInner() {
                   </div>
                 </>
               )}
-              <button type="submit" disabled={loading} className={btnCls}>
-                {otpSent ? tr('تعيين كلمة المرور', 'Reset Password') : tr('إرسال رمز التحقق', 'Send OTP')}
-              </button>
+              <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+                <button type="submit" disabled={isSubmitting} className={`${btnCls} inline-flex flex-1 items-center justify-center gap-1.5`}>
+                  {isSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}
+                  <span>{otpSent ? tr('تعيين كلمة المرور', 'Reset Password') : tr('إرسال رمز واتساب OTP', 'Send WhatsApp OTP')}</span>
+                </button>
+                {otpSent && (
+                  <button
+                    type="button"
+                    disabled={resendCooldown > 0 || isSubmitting || isBusy('portal-resend-reset')}
+                    onClick={() => void runLocked('portal-resend-reset', async () => { setError(null); try { await dispatchResetOtp(); } catch (err) { setError(err instanceof Error ? err.message : tr('تعذر إعادة الإرسال', 'Resend failed')); } })}
+                    className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 px-3 text-xs font-semibold text-slate-700 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>
+                      {resendCooldown > 0
+                        ? tr(`إعادة إرسال (${resendCooldown}ث)`, `Resend (${resendCooldown}s)`)
+                        : tr('إعادة إرسال', 'Resend')}
+                    </span>
+                  </button>
+                )}
+                <BackButton
+                  locale={locale}
+                  showLabel
+                  disabled={isSubmitting}
+                  labelAr={otpSent ? 'تعديل الرقم/البريد' : 'رجوع للدخول'}
+                  labelEn={otpSent ? 'Edit ID' : 'Back to Sign In'}
+                  onClick={handlePortalStepBack}
+                  className="!min-h-[44px] px-3"
+                />
+              </div>
             </form>
           )}
 

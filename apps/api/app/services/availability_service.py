@@ -159,6 +159,7 @@ class AvailabilityService:
         *,
         hall_ids: Optional[list[uuid.UUID]] = None,
         merge_combinable_hall: bool = False,
+        exclude_event_id: Optional[uuid.UUID] = None,
     ) -> dict:
         naive_start = start_time.replace(tzinfo=None) if start_time.tzinfo else start_time
         naive_end = end_time.replace(tzinfo=None) if end_time.tzinfo else end_time
@@ -203,12 +204,14 @@ class AvailabilityService:
 
         conflicts = []
         for ev in candidates:
+            if exclude_event_id and ev.id == exclude_event_id:
+                continue
             overlap_halls = target_set & set(ev_halls_map.get(ev.id, [ev.hall_id]))
             if not overlap_halls:
                 continue
             conflict_buf = max((hall_map[hid].cleaning_buffer_minutes or 0 for hid in overlap_halls if hid in hall_map), default=0)
             pad = timedelta(minutes=conflict_buf)
-            if (naive_start - pad) < (ev.end_time + pad) and (naive_end + pad) > (ev.start_time - pad):
+            if naive_start < (ev.end_time + pad) and naive_end > (ev.start_time - pad):
                 conflicts.append(
                     {
                         "event_id": str(ev.id),
@@ -225,6 +228,29 @@ class AvailabilityService:
         }
 
     @staticmethod
+    def resolve_hall_slot_base_price(
+        hall: Hall,
+        start_time: datetime,
+        end_time: Optional[datetime] = None,
+    ) -> Decimal:
+        naive_start = start_time.replace(tzinfo=None) if start_time.tzinfo else start_time
+        naive_end = end_time.replace(tzinfo=None) if end_time and end_time.tzinfo else end_time
+        if naive_end is not None:
+            dur_hours = (naive_end - naive_start).total_seconds() / 3600.0
+            full_day_p = getattr(hall, "full_day_price", None)
+            if dur_hours >= 10 and full_day_p is not None:
+                return Decimal(str(full_day_p))
+        if naive_start.hour < 14:
+            morning_p = getattr(hall, "morning_price", None)
+            if morning_p is not None:
+                return Decimal(str(morning_p))
+        else:
+            evening_p = getattr(hall, "evening_price", None)
+            if evening_p is not None:
+                return Decimal(str(evening_p))
+        return Decimal(str(hall.base_price))
+
+    @staticmethod
     async def calculate_dynamic_quote(
         db: AsyncSession,
         tenant_id: uuid.UUID,
@@ -232,8 +258,10 @@ class AvailabilityService:
         start_time: datetime,
         addon_amount: Decimal = Decimal("0.00"),
         discount_amount: Decimal = Decimal("0.00"),
+        end_time: Optional[datetime] = None,
     ) -> dict:
         naive_start = start_time.replace(tzinfo=None) if start_time.tzinfo else start_time
+        naive_end = end_time.replace(tzinfo=None) if end_time and end_time.tzinfo else end_time
         hall = (
             await db.execute(select(Hall).where(Hall.id == hall_id, Hall.tenant_id == tenant_id))
         ).scalar_one_or_none()
@@ -256,11 +284,13 @@ class AvailabilityService:
         applied_rules: list[dict] = []
         for r in rules:
             if not r.days_of_week or sun_dow in r.days_of_week:
-                if (not r.start_date or naive_start >= r.start_date) and (not r.end_date or naive_start <= r.end_date):
+                if (not r.start_date or naive_start.date() >= r.start_date.date()) and (
+                    not r.end_date or naive_start.date() <= r.end_date.date()
+                ):
                     multiplier *= Decimal(str(r.multiplier))
                     applied_rules.append({"name": r.name, "multiplier": float(r.multiplier)})
 
-        base_price = Decimal(str(hall.base_price))
+        base_price = AvailabilityService.resolve_hall_slot_base_price(hall, naive_start, naive_end)
         adjusted = (base_price * multiplier).quantize(Decimal("0.01"))
         subtotal = max(Decimal("0.00"), adjusted + addon_amount - discount_amount)
         tax_amount = (subtotal * (Decimal(str(tenant.tax_rate)) / Decimal("100.00"))).quantize(Decimal("0.01"))

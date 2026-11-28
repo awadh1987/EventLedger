@@ -97,10 +97,57 @@ export interface HallInfo {
   capacity_banquet: number;
   capacity_theater: number;
   base_price: number;
+  morning_price?: number | null;
+  evening_price?: number | null;
+  full_day_price?: number | null;
+  combined_hall_rate_percent?: number;
   cleaning_buffer_minutes: number;
   combinable_with_hall_id: string | null;
   lifecycle?: RecordLifecycle;
   events_count?: number;
+}
+
+export interface PaymentMethodRecord {
+  id: string;
+  code: string;
+  method?: string;
+  provider_type: 'BANK_ACCOUNT' | 'DIGITAL_WALLET' | 'CASH' | 'CUSTOM' | string;
+  label_ar: string;
+  label_en: string;
+  labelAr?: string;
+  labelEn?: string;
+  account_holder_name?: string | null;
+  account_name?: string | null;
+  account_number?: string | null;
+  account?: string | null;
+  iban?: string | null;
+  merchant_code?: string | null;
+  currency?: string | null;
+  instructions_ar?: string | null;
+  instructions_en?: string | null;
+  supports_booking_payment?: boolean;
+  supports_refund?: boolean;
+  is_active: boolean;
+  sort_order: number;
+}
+
+export interface PlatformInvoiceRecord {
+  id: string;
+  tenant_id: string;
+  tenant_name?: string | null;
+  tenant_slug?: string | null;
+  invoice_number: string;
+  subscription_tier: string;
+  billing_cycle: string;
+  amount: number;
+  currency: string;
+  status: string;
+  payment_method_code?: string | null;
+  transfer_reference?: string | null;
+  notes?: string | null;
+  issued_at: string;
+  due_date?: string | null;
+  paid_at?: string | null;
 }
 
 export interface MilestoneInfo {
@@ -130,6 +177,7 @@ export interface PortalEvent {
   created_at?: string;
   hold_expires_at?: string | null;
   guest_count: number;
+  client_phone?: string | null;
   is_locked: boolean;
   closed_at?: string | null;
   closing_remarks?: string | null;
@@ -171,6 +219,96 @@ export interface SystemLookupItem {
   sort_order: number;
   lifecycle: RecordLifecycle;
   usage_count?: number;
+}
+
+export interface CommunicationTemplateEntry {
+  label_ar?: string;
+  label_en?: string;
+  title_ar: string;
+  title_en: string;
+  body_ar: string;
+  body_en: string;
+}
+
+export interface CommunicationSettingsRecord {
+  id: string;
+  scope: 'TENANT' | 'PLATFORM';
+  tenant_id: string | null;
+  tenant_slug: string | null;
+  tenant_name: string | null;
+  whatsapp_enabled: boolean;
+  sms_enabled: boolean;
+  email_enabled: boolean;
+  in_app_enabled: boolean;
+  use_platform_fallback: boolean;
+  whatsapp_provider: string;
+  whatsapp_sender_number: string;
+  whatsapp_phone_number_id: string;
+  whatsapp_business_account_id: string;
+  whatsapp_api_url: string;
+  whatsapp_access_token_masked: string;
+  has_whatsapp_token: boolean;
+  sms_provider: string;
+  sms_sender_id: string;
+  sms_api_url: string;
+  sms_api_key_masked: string;
+  has_sms_api_key: boolean;
+  email_provider: string;
+  email_from_address: string;
+  email_from_name_ar: string;
+  email_from_name_en: string;
+  email_reply_to: string;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_username: string;
+  smtp_password_masked: string;
+  has_smtp_password: boolean;
+  smtp_use_tls: boolean;
+  email_api_url: string;
+  email_api_key_masked: string;
+  has_email_api_key: boolean;
+  alert_whatsapp_numbers: string[];
+  alert_emails: string[];
+  signature_ar: string;
+  signature_en: string;
+  templates_json: Record<string, CommunicationTemplateEntry>;
+  triggers_json: Record<string, boolean>;
+  monthly_whatsapp_quota?: number;
+  whatsapp_used_this_month?: number;
+  updated_at?: string | null;
+}
+
+export interface CommunicationLogsSummary {
+  total: number;
+  sent: number;
+  simulated_fallback: number;
+  failed: number;
+  in_app: number;
+}
+
+export interface CommunicationLogItem {
+  id: string;
+  tenant_id: string | null;
+  tenant_slug?: string | null;
+  scope: 'TENANT' | 'PLATFORM';
+  event_id: string | null;
+  recipient_user_id: string | null;
+  recipient_address: string | null;
+  sender_address: string | null;
+  channel: string;
+  category: string;
+  template_key: string | null;
+  subject: string | null;
+  title: string;
+  content: string;
+  delivery_status: string;
+  provider_message_id: string | null;
+  error_detail: string | null;
+  retry_count: number;
+  last_attempt_at: string | null;
+  whatsapp_url: string | null;
+  is_read: boolean;
+  created_at: string;
 }
 
 export interface FloorPlanElement {

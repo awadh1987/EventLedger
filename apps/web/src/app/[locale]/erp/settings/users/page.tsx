@@ -6,6 +6,7 @@ import { useParams } from 'next/navigation';
 import {
   CheckCircle2,
   KeyRound,
+  Loader2,
   Plus,
   Search,
   ShieldCheck,
@@ -18,10 +19,15 @@ import {
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
 import { useAuthSession } from '@/components/providers/auth-provider';
+import { useActionLock } from '@/hooks/useActionLock';
+import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { BackButton } from '@/components/ui/BackButton';
+import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
+import { ModalOverlay } from '@/components/ui/ModalOverlay';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, getAccessToken, tenantPath } from '@/lib/api';
+import { clampNumber, sanitizePhoneInput, validatePhoneClient } from '@/lib/validation';
 import type { StaffRole } from '@/lib/types';
 
 interface StaffUserRow {
@@ -87,6 +93,8 @@ export default function TenantUsersRbacPage() {
   // Create/Edit modal state
   const [showModal, setShowModal] = useState(false);
   const [editingUser, setEditingUser] = useState<StaffUserRow | null>(null);
+  const [modalSubView, setModalSubView] = useState<'FORM' | 'PASSWORD'>('FORM');
+  const [inlineNewPassword, setInlineNewPassword] = useState('');
   const [form, setForm] = useState({
     full_name: '',
     phone: '',
@@ -107,6 +115,10 @@ export default function TenantUsersRbacPage() {
   // Password Reset modal
   const [pwUser, setPwUser] = useState<StaffUserRow | null>(null);
   const [newPassword, setNewPassword] = useState('');
+  const { busy, runLocked } = useActionLock();
+  const [confirmUserAction, setConfirmUserAction] = useState<{ kind: 'SUSPEND' | 'DELETE'; user: StaffUserRow } | null>(null);
+
+  useAutoDismiss(notice, () => setNotice(null), 4000);
 
   const load = useCallback(async () => {
     if (!getAccessToken()) {
@@ -141,6 +153,8 @@ export default function TenantUsersRbacPage() {
 
   const openCreate = () => {
     setEditingUser(null);
+    setModalSubView('FORM');
+    setInlineNewPassword('');
     setForm({
       full_name: '',
       phone: '',
@@ -161,6 +175,8 @@ export default function TenantUsersRbacPage() {
 
   const openEdit = (u: StaffUserRow) => {
     setEditingUser(u);
+    setModalSubView('FORM');
+    setInlineNewPassword('');
     const knownDept = DEPARTMENTS.includes(u.department) ? u.department : 'OTHER';
     setForm({
       full_name: u.full_name,
@@ -192,106 +208,130 @@ export default function TenantUsersRbacPage() {
     });
   };
 
-  const submitUser = async (e: React.FormEvent) => {
+  const submitUser = (e: React.FormEvent) => {
     e.preventDefault();
-    setSaving(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const resolvedDept =
-        form.department === 'OTHER' ? form.custom_department.trim() || 'OTHER' : form.department;
-      if (editingUser) {
-        await apiFetch(`/api/v1/tenant/users/${editingUser.id}`, {
-          method: 'PATCH',
-          body: {
-            full_name: form.full_name.trim(),
-            phone: form.phone.trim(),
-            email: form.email.trim() || null,
-            staff_role: form.staff_role,
-            custom_role_title: form.custom_role_title.trim() || null,
-            department: resolvedDept,
-            max_discount_percent: Number(form.max_discount_percent) || 0,
-            commission_rate: Number(form.commission_rate) || 0,
-            is_2fa_enabled: form.is_2fa_enabled,
-            is_active: form.is_active,
-            permissions: permMatrix,
-          },
-        });
-        setNotice(tr('تم تحديث بيانات المستخدم والصلاحيات بنجاح.', 'Staff user & RBAC permissions updated.'));
-      } else {
-        await apiFetch('/api/v1/tenant/users', {
-          method: 'POST',
-          body: {
-            full_name: form.full_name.trim(),
-            phone: form.phone.trim(),
-            email: form.email.trim() || null,
-            password: form.password,
-            staff_role: form.staff_role,
-            custom_role_title: form.custom_role_title.trim() || null,
-            department: resolvedDept,
-            max_discount_percent: Number(form.max_discount_percent) || 0,
-            commission_rate: Number(form.commission_rate) || 0,
-            is_2fa_enabled: form.is_2fa_enabled,
-            is_active: form.is_active,
-            permissions: permMatrix,
-          },
-        });
-        setNotice(tr('تم إنشاء حساب الموظف وتعيين صلاحياته بنجاح.', 'Staff member created with RBAC matrix.'));
+    const phoneCheck = validatePhoneClient(form.phone, locale);
+    if (!phoneCheck.valid) {
+      setError(phoneCheck.error || tr('رقم الجوال غير صالح', 'Invalid phone number'));
+      return;
+    }
+    return runLocked('save-staff', async () => {
+      setSaving(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const resolvedDept =
+          form.department === 'OTHER' ? form.custom_department.trim() || 'OTHER' : form.department;
+        const clampedDisc = clampNumber(form.max_discount_percent || 0, 0, 100);
+        const clampedComm = clampNumber(form.commission_rate || 0, 0, 100);
+        if (editingUser) {
+          await apiFetch(`/api/v1/tenant/users/${editingUser.id}`, {
+            method: 'PATCH',
+            body: {
+              full_name: form.full_name.trim(),
+              phone: phoneCheck.normalized,
+              email: form.email.trim() || null,
+              staff_role: form.staff_role,
+              custom_role_title: form.custom_role_title.trim() || null,
+              department: resolvedDept,
+              max_discount_percent: clampedDisc,
+              commission_rate: clampedComm,
+              is_2fa_enabled: form.is_2fa_enabled,
+              is_active: form.is_active,
+              permissions: permMatrix,
+            },
+          });
+          setNotice(tr('تم تحديث بيانات المستخدم والصلاحيات بنجاح.', 'Staff user & RBAC permissions updated.'));
+        } else {
+          await apiFetch('/api/v1/tenant/users', {
+            method: 'POST',
+            body: {
+              full_name: form.full_name.trim(),
+              phone: phoneCheck.normalized,
+              email: form.email.trim() || null,
+              password: form.password,
+              staff_role: form.staff_role,
+              custom_role_title: form.custom_role_title.trim() || null,
+              department: resolvedDept,
+              max_discount_percent: clampedDisc,
+              commission_rate: clampedComm,
+              is_2fa_enabled: form.is_2fa_enabled,
+              is_active: form.is_active,
+              permissions: permMatrix,
+            },
+          });
+          setNotice(tr('تم إنشاء حساب الموظف وتعيين صلاحياته بنجاح.', 'Staff member created with RBAC matrix.'));
+        }
+        setShowModal(false);
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل حفظ المستخدم', 'Failed to save user'));
+      } finally {
+        setSaving(false);
       }
-      setShowModal(false);
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : tr('فشل حفظ المستخدم', 'Failed to save user'));
-    } finally {
-      setSaving(false);
+    });
+  };
+
+  const executeToggleActive = (u: StaffUserRow) =>
+    runLocked(`toggle:${u.id}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/tenant/users/${u.id}`, {
+          method: 'PATCH',
+          body: { is_active: !u.is_active },
+        });
+        setNotice(
+          u.is_active
+            ? tr(`تم إيقاف ${u.full_name}`, `Suspended ${u.full_name}`)
+            : tr(`تم تفعيل ${u.full_name}`, `Activated ${u.full_name}`)
+        );
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Status update failed');
+      }
+    });
+
+  const toggleActive = (u: StaffUserRow) => {
+    if (u.is_active) {
+      setConfirmUserAction({ kind: 'SUSPEND', user: u });
+    } else {
+      void executeToggleActive(u);
     }
   };
 
-  const toggleActive = async (u: StaffUserRow) => {
-    try {
-      await apiFetch(`/api/v1/tenant/users/${u.id}`, {
-        method: 'PATCH',
-        body: { is_active: !u.is_active },
-      });
-      setNotice(
-        u.is_active
-          ? tr(`تم إيقاف ${u.full_name}`, `Suspended ${u.full_name}`)
-          : tr(`تم تفعيل ${u.full_name}`, `Activated ${u.full_name}`)
-      );
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Status update failed');
-    }
-  };
+  const removeOrDeactivate = (u: StaffUserRow) =>
+    runLocked(`delete:${u.id}`, async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ status: string }>(`/api/v1/tenant/users/${u.id}`, { method: 'DELETE' });
+        setNotice(
+          res.status === 'DEACTIVATED_WITH_HISTORY'
+            ? tr('تم تعطيل المستخدم مع الحفاظ على سجلاته المالية', 'User deactivated (history preserved)')
+            : tr('تم حذف المستخدم', 'User deleted')
+        );
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Delete failed');
+      }
+    });
 
-  const removeOrDeactivate = async (u: StaffUserRow) => {
-    try {
-      const res = await apiFetch<{ status: string }>(`/api/v1/tenant/users/${u.id}`, { method: 'DELETE' });
-      setNotice(
-        res.status === 'DEACTIVATED_WITH_HISTORY'
-          ? tr('تم تعطيل المستخدم مع الحفاظ على سجلاته المالية', 'User deactivated (history preserved)')
-          : tr('تم حذف المستخدم', 'User deleted')
-      );
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Delete failed');
-    }
-  };
-
-  const submitResetPassword = async (e: React.FormEvent) => {
+  const submitResetPassword = (e: React.FormEvent) => {
     e.preventDefault();
     if (!pwUser || newPassword.length < 8) return;
-    try {
-      await apiFetch(`/api/v1/tenant/users/${pwUser.id}/reset-password`, {
-        method: 'POST',
-        body: { new_password: newPassword },
-      });
-      setNotice(tr(`تم تغيير كلمة مرور ${pwUser.full_name}`, `Password reset for ${pwUser.full_name}`));
-      setPwUser(null);
-      setNewPassword('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Password reset failed');
-    }
+    return runLocked(`pw:${pwUser.id}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/tenant/users/${pwUser.id}/reset-password`, {
+          method: 'POST',
+          body: { new_password: newPassword },
+        });
+        setNotice(tr(`تم تغيير كلمة مرور ${pwUser.full_name}`, `Password reset for ${pwUser.full_name}`));
+        setPwUser(null);
+        setNewPassword('');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Password reset failed');
+      }
+    });
   };
 
   const filtered = useMemo(() => {
@@ -318,9 +358,9 @@ export default function TenantUsersRbacPage() {
   const actions = meta?.actions || ['view', 'create', 'edit', 'delete', 'approve', 'export'];
 
   return (
-    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
+    <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
       <AppHeader locale={locale} />
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+      <main className="mx-auto max-w-7xl min-w-0 space-y-6 px-4 py-6 sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-3 text-start">
           <div>
             <SpotlightHeading as="h1" className="flex items-center gap-2 text-2xl">
@@ -385,12 +425,22 @@ export default function TenantUsersRbacPage() {
 
         {notice && (
           <SpotlightCard className="border-emerald-500/40 bg-emerald-500/10 py-3 text-start text-xs text-emerald-600 dark:text-emerald-300">
-            {notice}
+            <div className="flex items-start justify-between gap-2">
+              <span className="min-w-0 flex-1 break-words">{notice}</span>
+              <button type="button" onClick={() => setNotice(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5 opacity-70 hover:opacity-100">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </SpotlightCard>
         )}
         {error && (
-          <SpotlightCard className="border-rose-500/40 bg-rose-500/10 py-3 text-start text-xs text-rose-500">
-            {error}
+          <SpotlightCard role="alert" className="border-rose-500/40 bg-rose-500/10 py-3 text-start text-xs text-rose-500">
+            <div className="flex items-start justify-between gap-2">
+              <span className="min-w-0 flex-1 break-words">{error}</span>
+              <button type="button" onClick={() => setError(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5 opacity-70 hover:opacity-100">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </SpotlightCard>
         )}
 
@@ -531,9 +581,10 @@ export default function TenantUsersRbacPage() {
                     {u.staff_role !== 'OWNER' && (
                       <button
                         type="button"
-                        onClick={() => removeOrDeactivate(u)}
+                        disabled={busy}
+                        onClick={() => setConfirmUserAction({ kind: 'DELETE', user: u })}
                         aria-label="Delete user"
-                        className="rounded-lg border border-rose-500/40 p-1 text-rose-500"
+                        className="rounded-lg border border-rose-500/40 p-1 text-rose-500 disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -546,100 +597,174 @@ export default function TenantUsersRbacPage() {
         </SpotlightCard>
       </main>
 
-      {/* Create / Edit Staff + RBAC Matrix Modal */}
-      {showModal && (
-        <div
-          dir={isRtl ? 'rtl' : 'ltr'}
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/75 p-4 backdrop-blur-sm"
-        >
-          <SpotlightCard className="my-8 max-h-[90vh] w-full max-w-4xl space-y-4 overflow-y-auto text-start">
-            <div className="flex items-center justify-between">
-              <SpotlightHeading as="h2" className="text-lg">
-                {editingUser
-                  ? tr(`تعديل المستخدم والصلاحيات (${editingUser.full_name})`, `Edit Staff & RBAC (${editingUser.full_name})`)
-                  : tr('إضافة مستخدم جديد وتعيين الصلاحيات', 'Add Staff Member & RBAC Matrix')}
-              </SpotlightHeading>
-              <div className="flex items-center gap-2">
-                <BackButton locale={locale} compact onClick={() => setShowModal(false)} />
-                <button type="button" onClick={() => setShowModal(false)} className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white">
-                  <X className="h-5 w-5" />
-                </button>
+      {/* Create / Edit Staff + RBAC Matrix Modal (with Password Subform) */}
+      <ModalOverlay
+        open={showModal}
+        onClose={() => {
+          setShowModal(false);
+          setModalSubView('FORM');
+        }}
+        onBack={modalSubView === 'PASSWORD' ? () => setModalSubView('FORM') : undefined}
+        backLabelAr="العودة لبيانات الموظف"
+        backLabelEn="Back to Staff Details"
+        busy={saving || busy}
+        locale={locale}
+        maxWidthClass="max-w-4xl"
+        title={
+          editingUser
+            ? modalSubView === 'PASSWORD'
+              ? tr(`تعيين كلمة مرور مؤقتة (${editingUser.full_name})`, `Reset Temporary Password (${editingUser.full_name})`)
+              : tr(`تعديل المستخدم والصلاحيات (${editingUser.full_name})`, `Edit Staff & RBAC (${editingUser.full_name})`)
+            : tr('إضافة مستخدم جديد وتعيين الصلاحيات', 'Add Staff Member & RBAC Matrix')
+        }
+      >
+        {editingUser && modalSubView === 'PASSWORD' ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (inlineNewPassword.length < 8) return;
+              void runLocked(`pw:${editingUser.id}`, async () => {
+                setError(null);
+                try {
+                  await apiFetch(`/api/v1/tenant/users/${editingUser.id}/reset-password`, {
+                    method: 'POST',
+                    body: { new_password: inlineNewPassword },
+                  });
+                  setNotice(tr(`تم تغيير كلمة مرور ${editingUser.full_name}`, `Password reset for ${editingUser.full_name}`));
+                  setInlineNewPassword('');
+                  setModalSubView('FORM');
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Password reset failed');
+                }
+              });
+            }}
+            className="space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950">
+              <BackButton
+                locale={locale}
+                showLabel
+                compact
+                disabled={saving || busy}
+                labelAr="العودة لبيانات الموظف"
+                labelEn="Back to Staff Details"
+                onClick={() => setModalSubView('FORM')}
+              />
+              <span dir="ltr" className="font-mono text-[11px] text-slate-500">{editingUser.phone}</span>
+            </div>
+            <div>
+              <label className={labelCls}>{tr('كلمة المرور المؤقتة الجديدة (8+ أحرف)', 'New Temporary Password (8+ chars)')}</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                disabled={busy}
+                value={inlineNewPassword}
+                onChange={(e) => setInlineNewPassword(e.target.value)}
+                placeholder={tr('كلمة المرور الجديدة (8+ أحرف)', 'New password (8+ chars)')}
+                className={inputCls}
+              />
+            </div>
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <BackButton locale={locale} showLabel disabled={busy} labelAr="رجوع" labelEn="Back" onClick={() => setModalSubView('FORM')} className="!min-h-[38px] px-4" />
+              <button
+                type="submit"
+                disabled={inlineNewPassword.length < 8 || busy}
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950 disabled:opacity-50"
+              >
+                {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{tr('حفظ كلمة المرور', 'Reset Password')}</span>
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={submitUser} className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="min-w-0">
+                <label className={labelCls}>{tr('الاسم الكامل', 'Full Name')}</label>
+                <input required minLength={2} maxLength={120} value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} className={inputCls} />
+              </div>
+              <div className="min-w-0">
+                <label className={labelCls}>{tr('رقم الجوال', 'Phone')}</label>
+                <input
+                  dir="ltr"
+                  type="tel"
+                  inputMode="tel"
+                  maxLength={16}
+                  required
+                  value={form.phone}
+                  onChange={(e) => setForm({ ...form, phone: sanitizePhoneInput(e.target.value) })}
+                  placeholder="+967770000000"
+                  className={inputCls}
+                />
+                {form.phone.trim().length > 0 && !validatePhoneClient(form.phone, locale).valid && (
+                  <p className="mt-1 text-[10px] text-rose-500">{validatePhoneClient(form.phone, locale).error}</p>
+                )}
+              </div>
+              <div className="min-w-0">
+                <label className={labelCls}>{tr('البريد الإلكتروني', 'Email')}</label>
+                <input dir="ltr" type="email" maxLength={160} value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} className={inputCls} />
+              </div>
+              {!editingUser && (
+                <div className="min-w-0">
+                  <label className={labelCls}>{tr('كلمة المرور (8+ أحرف)', 'Password (8+ chars)')}</label>
+                  <input type="password" required minLength={8} value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} className={inputCls} />
+                </div>
+              )}
+              <div className="min-w-0">
+                <label className={labelCls}>{tr('الدور (RBAC Role)', 'Role Preset')}</label>
+                <select
+                  value={form.staff_role}
+                  onChange={(e) => {
+                    const nextRole = e.target.value as StaffRole;
+                    setForm({ ...form, staff_role: nextRole });
+                    applyPreset(nextRole);
+                  }}
+                  className={inputCls}
+                >
+                  {(meta?.roles || ['OWNER', 'ADMIN', 'FINANCE', 'OPS_MANAGER', 'SALES', 'SECURITY', 'STAFF', 'OTHER']).map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="min-w-0">
+                <label className={labelCls}>{tr('المسمى الوظيفي المخصص', 'Custom Role Title')}</label>
+                <input
+                  value={form.custom_role_title}
+                  onChange={(e) => setForm({ ...form, custom_role_title: e.target.value })}
+                  placeholder={form.staff_role === 'OTHER' ? tr('أدخل المسمى المخصص...', 'Enter custom role title...') : tr('اختياري', 'Optional')}
+                  className={inputCls}
+                />
+              </div>
+              <div className="min-w-0">
+                <label className={labelCls}>{tr('القسم', 'Department')}</label>
+                <select value={form.department} onChange={(e) => setForm({ ...form, department: e.target.value })} className={inputCls}>
+                  {DEPARTMENTS.map((d) => (
+                    <option key={d} value={d}>
+                      {d}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {form.department === 'OTHER' && (
+                <div className="min-w-0">
+                  <label className={labelCls}>{tr('اسم القسم المخصص', 'Custom Department')}</label>
+                  <input value={form.custom_department} onChange={(e) => setForm({ ...form, custom_department: e.target.value })} className={inputCls} />
+                </div>
+              )}
+              <div className="min-w-0">
+                <label className={labelCls}>{tr('أقصى نسبة خصم %', 'Max Discount %')}</label>
+                <input type="number" min={0} max={100} step="0.5" value={form.max_discount_percent} onChange={(e) => setForm({ ...form, max_discount_percent: e.target.value })} className={inputCls} />
+              </div>
+              <div className="min-w-0">
+                <label className={labelCls}>{tr('نسبة العمولة %', 'Commission %')}</label>
+                <input type="number" min={0} max={100} step="0.5" value={form.commission_rate} onChange={(e) => setForm({ ...form, commission_rate: e.target.value })} className={inputCls} />
               </div>
             </div>
 
-            <form onSubmit={submitUser} className="space-y-4 text-xs">
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                <div>
-                  <label className={labelCls}>{tr('الاسم الكامل', 'Full Name')}</label>
-                  <input required value={form.full_name} onChange={(e) => setForm({ ...form, full_name: e.target.value })} className={inputCls} />
-                </div>
-                <div>
-                  <label className={labelCls}>{tr('رقم الجوال', 'Phone')}</label>
-                  <input dir="ltr" required value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} className={inputCls} />
-                </div>
-                <div>
-                  <label className={labelCls}>{tr('البريد الإلكتروني', 'Email')}</label>
-                  <input dir="ltr" type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} className={inputCls} />
-                </div>
-                {!editingUser && (
-                  <div>
-                    <label className={labelCls}>{tr('كلمة المرور (8+ أحرف)', 'Password (8+ chars)')}</label>
-                    <input type="password" required minLength={8} value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} className={inputCls} />
-                  </div>
-                )}
-                <div>
-                  <label className={labelCls}>{tr('الدور (RBAC Role)', 'Role Preset')}</label>
-                  <select
-                    value={form.staff_role}
-                    onChange={(e) => {
-                      const nextRole = e.target.value as StaffRole;
-                      setForm({ ...form, staff_role: nextRole });
-                      applyPreset(nextRole);
-                    }}
-                    className={inputCls}
-                  >
-                    {(meta?.roles || ['OWNER', 'ADMIN', 'FINANCE', 'OPS_MANAGER', 'SALES', 'SECURITY', 'STAFF', 'OTHER']).map((r) => (
-                      <option key={r} value={r}>
-                        {r}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className={labelCls}>{tr('المسمى الوظيفي المخصص', 'Custom Role Title')}</label>
-                  <input
-                    value={form.custom_role_title}
-                    onChange={(e) => setForm({ ...form, custom_role_title: e.target.value })}
-                    placeholder={form.staff_role === 'OTHER' ? tr('أدخل المسمى المخصص...', 'Enter custom role title...') : tr('اختياري', 'Optional')}
-                    className={inputCls}
-                  />
-                </div>
-                <div>
-                  <label className={labelCls}>{tr('القسم', 'Department')}</label>
-                  <select value={form.department} onChange={(e) => setForm({ ...form, department: e.target.value })} className={inputCls}>
-                    {DEPARTMENTS.map((d) => (
-                      <option key={d} value={d}>
-                        {d}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                {form.department === 'OTHER' && (
-                  <div>
-                    <label className={labelCls}>{tr('اسم القسم المخصص', 'Custom Department')}</label>
-                    <input value={form.custom_department} onChange={(e) => setForm({ ...form, custom_department: e.target.value })} className={inputCls} />
-                  </div>
-                )}
-                <div>
-                  <label className={labelCls}>{tr('أقصى نسبة خصم %', 'Max Discount %')}</label>
-                  <input type="number" min={0} max={100} step="0.5" value={form.max_discount_percent} onChange={(e) => setForm({ ...form, max_discount_percent: e.target.value })} className={inputCls} />
-                </div>
-                <div>
-                  <label className={labelCls}>{tr('نسبة العمولة %', 'Commission %')}</label>
-                  <input type="number" min={0} max={100} step="0.5" value={form.commission_rate} onChange={(e) => setForm({ ...form, commission_rate: e.target.value })} className={inputCls} />
-                </div>
-              </div>
-
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap gap-4">
                 <label className="flex items-center gap-2 font-semibold">
                   <input type="checkbox" checked={form.is_active} onChange={(e) => setForm({ ...form, is_active: e.target.checked })} />
@@ -650,114 +775,141 @@ export default function TenantUsersRbacPage() {
                   <span>{tr('تفعيل التحقق الثنائي (2FA)', 'Require 2FA OTP')}</span>
                 </label>
               </div>
-
-              {/* Module x Action RBAC Matrix */}
-              <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-bold text-[var(--brand-primary,#D4AF37)]">
-                    {tr('مصفوفة الصلاحيات (الوحدات × الإجراءات)', 'Module × Action Permissions Matrix')}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => applyPreset(form.staff_role)}
-                    className="rounded border border-slate-300 px-2.5 py-1 text-[11px] font-semibold dark:border-slate-700"
-                  >
-                    {tr('استعادة صلاحيات الدور الافتراضية', 'Reset to Role Preset')}
-                  </button>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-start text-[11px]">
-                    <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-800">
-                        <th className="py-2 pe-3">{tr('الوحدة', 'Module')}</th>
-                        {actions.map((act) => (
-                          <th key={act} className="px-2 py-2 text-center uppercase">
-                            {act}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {modules.map((mod) => {
-                        const lbl = MODULE_LABELS[mod];
-                        return (
-                          <tr key={mod} className="border-b border-slate-100 dark:border-slate-900">
-                            <td className="py-2 pe-3 font-semibold">{lbl ? (isRtl ? lbl.ar : lbl.en) : mod}</td>
-                            {actions.map((act) => {
-                              const checked = (permMatrix[mod] || []).includes(act);
-                              return (
-                                <td key={act} className="px-2 py-2 text-center">
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    disabled={form.staff_role === 'OWNER'}
-                                    onChange={() => togglePerm(mod, act)}
-                                  />
-                                </td>
-                              );
-                            })}
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setShowModal(false)} className="min-h-[38px] rounded-lg border border-slate-300 px-4 dark:border-slate-700">
-                  {tr('إلغاء', 'Cancel')}
+              {editingUser && (
+                <button
+                  type="button"
+                  disabled={saving || busy}
+                  onClick={() => setModalSubView('PASSWORD')}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 font-bold text-amber-600 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>{tr('تعيين كلمة مرور مؤقتة ›', 'Temporary Password ›')}</span>
                 </button>
-                <button type="submit" disabled={saving} className="min-h-[38px] rounded-lg bg-[var(--brand-primary,#D4AF37)] px-5 font-bold text-slate-950 disabled:opacity-50">
-                  {saving ? tr('جارٍ الحفظ...', 'Saving...') : tr('حفظ المستخدم والصلاحيات', 'Save User & RBAC')}
+              )}
+            </div>
+
+            {/* Module x Action RBAC Matrix */}
+            <div className="min-w-0 space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-[var(--brand-primary,#D4AF37)]">
+                  {tr('مصفوفة الصلاحيات (الوحدات × الإجراءات)', 'Module × Action Permissions Matrix')}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => applyPreset(form.staff_role)}
+                  className="rounded border border-slate-300 px-2.5 py-1 text-[11px] font-semibold dark:border-slate-700"
+                >
+                  {tr('استعادة صلاحيات الدور الافتراضية', 'Reset to Role Preset')}
                 </button>
               </div>
-            </form>
-          </SpotlightCard>
-        </div>
-      )}
-
-      {/* Password Reset Modal */}
-      {pwUser && (
-        <div
-          dir={isRtl ? 'rtl' : 'ltr'}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
-        >
-          <SpotlightCard className="w-full max-w-md space-y-4 text-start">
-            <div className="flex items-center justify-between">
-              <SpotlightHeading as="h3" className="text-base">
-                {tr(`تعيين كلمة مرور (${pwUser.full_name})`, `Reset Password (${pwUser.full_name})`)}
-              </SpotlightHeading>
-              <div className="flex items-center gap-2">
-                <BackButton locale={locale} compact onClick={() => setPwUser(null)} />
-                <button type="button" onClick={() => setPwUser(null)} className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white">
-                  <X className="h-5 w-5" />
-                </button>
+              <div className="w-full max-w-full overflow-x-auto">
+                <table className="w-full text-start text-[11px]">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800">
+                      <th className="py-2 pe-3">{tr('الوحدة', 'Module')}</th>
+                      {actions.map((act) => (
+                        <th key={act} className="px-2 py-2 text-center uppercase">
+                          {act}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {modules.map((mod) => {
+                      const lbl = MODULE_LABELS[mod];
+                      return (
+                        <tr key={mod} className="border-b border-slate-100 dark:border-slate-900">
+                          <td className="py-2 pe-3 font-semibold">{lbl ? (isRtl ? lbl.ar : lbl.en) : mod}</td>
+                          {actions.map((act) => {
+                            const checked = (permMatrix[mod] || []).includes(act);
+                            return (
+                              <td key={act} className="px-2 py-2 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={form.staff_role === 'OWNER'}
+                                  onChange={() => togglePerm(mod, act)}
+                                />
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             </div>
-            <form onSubmit={submitResetPassword} className="space-y-3 text-xs">
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder={tr('كلمة المرور الجديدة (8+ أحرف)', 'New password (8+ chars)')}
-                className={inputCls}
-              />
-              <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setPwUser(null)} className="min-h-[38px] rounded-lg border border-slate-300 px-4 dark:border-slate-700">
-                  {tr('إلغاء', 'Cancel')}
-                </button>
-                <button type="submit" disabled={newPassword.length < 8} className="min-h-[38px] rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950 disabled:opacity-50">
-                  {tr('حفظ كلمة المرور', 'Reset Password')}
-                </button>
-              </div>
-            </form>
-          </SpotlightCard>
-        </div>
-      )}
 
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <button type="button" disabled={saving || busy} onClick={() => setShowModal(false)} className="min-h-[38px] rounded-lg border border-slate-300 px-4 disabled:opacity-50 dark:border-slate-700">
+                {tr('إلغاء', 'Cancel')}
+              </button>
+              <button type="submit" disabled={saving || busy} className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-5 font-bold text-slate-950 disabled:opacity-50">
+                {(saving || busy) && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{saving ? tr('جارٍ الحفظ...', 'Saving...') : tr('حفظ المستخدم والصلاحيات', 'Save User & RBAC')}</span>
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalOverlay>
+
+      {/* Password Reset Modal */}
+      <ModalOverlay
+        open={Boolean(pwUser)}
+        onClose={() => setPwUser(null)}
+        onBack={() => setPwUser(null)}
+        busy={busy}
+        locale={locale}
+        maxWidthClass="max-w-md"
+        title={pwUser ? tr(`تعيين كلمة مرور (${pwUser.full_name})`, `Reset Password (${pwUser.full_name})`) : ''}
+      >
+        <form onSubmit={submitResetPassword} className="space-y-3 text-xs">
+          <input
+            type="password"
+            required
+            minLength={8}
+            disabled={busy}
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            placeholder={tr('كلمة المرور الجديدة (8+ أحرف)', 'New password (8+ chars)')}
+            className={inputCls}
+          />
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <button type="button" disabled={busy} onClick={() => setPwUser(null)} className="min-h-[38px] rounded-lg border border-slate-300 px-4 disabled:opacity-50 dark:border-slate-700">
+              {tr('إلغاء', 'Cancel')}
+            </button>
+            <button type="submit" disabled={newPassword.length < 8 || busy} className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950 disabled:opacity-50">
+              {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>{tr('حفظ كلمة المرور', 'Reset Password')}</span>
+            </button>
+          </div>
+        </form>
+      </ModalOverlay>
+
+      <ConfirmActionModal
+        open={Boolean(confirmUserAction)}
+        locale={locale}
+        tone="danger"
+        loading={busy}
+        title={
+          confirmUserAction?.kind === 'DELETE'
+            ? tr(`تعطيل / حذف الموظف (${confirmUserAction.user.full_name})`, `Deactivate / Delete Staff (${confirmUserAction.user.full_name})`)
+            : tr(`إيقاف حساب الموظف (${confirmUserAction?.user.full_name || ''})`, `Suspend Staff (${confirmUserAction?.user.full_name || ''})`)
+        }
+        description={
+          confirmUserAction?.kind === 'DELETE'
+            ? tr('سيتم حذف الموظف إذا لم يكن لديه سجل حركات، أو تعطيله مع حفظ السجل التاريخي.', 'Unused staff will be removed; staff with audit/ledger history will be safely deactivated.')
+            : tr('سيتم إيقاف صلاحية دخول الموظف فوراً.', 'This immediately revokes the staff member’s login access.')
+        }
+        onCancel={() => setConfirmUserAction(null)}
+        onConfirm={async () => {
+          if (!confirmUserAction) return;
+          if (confirmUserAction.kind === 'DELETE') await removeOrDeactivate(confirmUserAction.user);
+          else await executeToggleActive(confirmUserAction.user);
+          setConfirmUserAction(null);
+        }}
+      />
       <MobileBottomNav persona="ERP_STAFF" locale={locale} />
     </div>
   );

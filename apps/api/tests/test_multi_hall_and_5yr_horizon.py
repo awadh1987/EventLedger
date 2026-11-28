@@ -125,7 +125,7 @@ async def _seed_tenant(db, slug: str):
     admin_u = User(
         tenant_id=tenant.id,
         user_type=UserType.INTERNAL_STAFF,
-        phone=f"+967770{uuid.uuid4().hex[:6]}",
+        phone=f"+967770{uuid.uuid4().int % 1000000:06d}",
         email=f"admin@{slug}.test",
         password_hash=hash_password("Pass12345!"),
         full_name="Tenant Admin",

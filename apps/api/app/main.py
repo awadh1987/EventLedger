@@ -1,6 +1,6 @@
 import os
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
@@ -14,6 +14,7 @@ from app.routers import (
     approvals,
     auth,
     bookings,
+    comms_settings,
     contracts_ai,
     finance,
     governance,
@@ -22,6 +23,7 @@ from app.routers import (
     phase6_ops,
     portal,
     public_onboarding,
+    releases,
     security_ops,
     tenant_settings,
     users_rbac,
@@ -46,6 +48,7 @@ app.add_middleware(TenantResolverMiddleware)
 os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
 
 app.include_router(public_onboarding.router)
+app.include_router(releases.router)
 app.include_router(admin.router)
 app.include_router(auth.auth_router)
 app.include_router(portal.portal_router)
@@ -57,12 +60,42 @@ app.include_router(phase6_ops.router)
 app.include_router(tenant_settings.router)
 app.include_router(security_ops.router)
 app.include_router(contracts_ai.router)
+app.include_router(comms_settings.router)
 app.include_router(users_rbac.router)
 app.include_router(governance.router)
 app.include_router(offline_sync.router)
 
 
+_PROTECTED_CACHE_PREFIXES = (
+    "/api/v1/auth",
+    "/api/v1/portal",
+    "/api/v1/admin",
+    "/api/v1/finance",
+    "/api/v1/security",
+    "/api/v1/governance",
+    "/api/v1/ops",
+    "/api/v1/gate",
+    "/api/v1/sync",
+    "/api/v1/comms",
+    "/api/v1/users",
+    "/api/v1/erp",
+)
+
+
+@app.middleware("http")
+async def security_headers_and_no_store_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if request.headers.get("authorization") or request.url.path.startswith(_PROTECTED_CACHE_PREFIXES):
+        response.headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
 @app.get("/health")
+@app.get("/api/v1/health/ready")
 async def health_check():
     db_status = "ok"
     try:
@@ -70,7 +103,29 @@ async def health_check():
             await db.execute(text("SELECT 1"))
     except Exception:
         db_status = "unavailable"
-    return {"status": "ok", "service": "EventLedger Python FastAPI", "database": db_status}
+
+    if settings.APP_ENV == "test":
+        redis_status = "test_mode"
+    else:
+        redis_status = "unavailable"
+        try:
+            import redis.asyncio as aioredis
+
+            r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=0.4, socket_timeout=0.4)
+            pong = await r.ping()
+            await r.aclose()
+            redis_status = "ok" if pong else "unavailable"
+        except Exception:
+            redis_status = "unavailable"
+
+    return {
+        "status": "ok" if db_status == "ok" else "degraded",
+        "service": "EventLedger Python FastAPI",
+        "database": db_status,
+        "redis": redis_status,
+        "worker_broker": "configured" if settings.REDIS_URL else "unconfigured",
+        "version": "3.0.0",
+    }
 
 from app.routers import media as media_router
 app.include_router(media_router.router, prefix="/api/v1")

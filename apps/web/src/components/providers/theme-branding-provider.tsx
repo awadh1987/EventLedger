@@ -3,7 +3,12 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { usePathname } from 'next/navigation';
 import { ThemeProvider as NextThemesProvider } from 'next-themes';
-import { apiFetch } from '@/lib/api';
+import {
+  apiFetch,
+  getExplicitTenantSlugFromLocation,
+  getTenantSlug,
+  isApexOrLocalPlatformHost,
+} from '@/lib/api';
 import type { BrandingTokens, PublicTenant } from '@/lib/types';
 
 export interface ThemeTokensState {
@@ -248,8 +253,8 @@ export function useTenantBranding() {
   return useContext(BrandingContext);
 }
 
-/** Root platform routes: /ar, /en, /saas-portal, /admin, /login (with optional locale prefix). */
-const PLATFORM_ROOT_RE = /^\/(?:(?:ar|en)\/?|(?:(?:ar|en)\/)?(?:saas-portal|admin|login)(?:\/.*)?)$/i;
+/** Root platform routes: /ar, /en, /saas-portal, /onboarding, /admin, /login, /staff-login (with optional locale prefix). */
+const PLATFORM_ROOT_RE = /^\/(?:(?:ar|en)\/?|(?:(?:ar|en)\/)?(?:saas-portal|onboarding|admin|login|staff-login)(?:\/.*)?)$/i;
 const TENANT_PATH_RE = /^\/(?:ar|en)\/t\/([a-z0-9-]+)/i;
 
 interface PublicTenantBySlug {
@@ -294,8 +299,9 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
   const pathname = usePathname() || '/';
   const [config, setConfig] = useState<TenantBrandingConfig>(DEFAULT_BRANDING);
 
-  const tenantSlug = pathname.match(TENANT_PATH_RE)?.[1]?.toLowerCase() ?? null;
-  const isPlatformRoot = !tenantSlug && PLATFORM_ROOT_RE.test(pathname);
+  const explicitSlug = getExplicitTenantSlugFromLocation(pathname);
+  const tenantSlug = explicitSlug ?? pathname.match(TENANT_PATH_RE)?.[1]?.toLowerCase() ?? null;
+  const isPlatformRoot = !explicitSlug && isApexOrLocalPlatformHost() && PLATFORM_ROOT_RE.test(pathname);
   const scope: BrandingScope = tenantSlug ? 'TENANT' : 'PLATFORM';
 
   const loadBranding = useCallback(
@@ -305,11 +311,12 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
         return;
       }
       try {
-        if (tenantSlug) {
+        const resolvedSlug = tenantSlug || getTenantSlug();
+        if (resolvedSlug) {
           const data = await apiFetch<PublicTenantBySlug>(
-            `/api/v1/public/tenants/${tenantSlug}`,
+            `/api/v1/public/tenants/${resolvedSlug}`,
             { skipAuth: true, signal },
-            tenantSlug
+            resolvedSlug
           );
           if (signal?.aborted) return;
           const b = data.branding ?? {};
@@ -331,6 +338,10 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
             themePreset: b.themePreset || b.tokens?.theme_preset || 'OBSIDIAN_GOLD',
             tokens: toTokensState(b.tokens),
           });
+          return;
+        }
+        if (isApexOrLocalPlatformHost()) {
+          setConfig(DEFAULT_BRANDING);
           return;
         }
         const data = await apiFetch<PublicTenant>('/api/v1/public/tenant', { skipAuth: true, signal });

@@ -1,22 +1,32 @@
 import re
+import secrets
+from datetime import timedelta
 from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_access_token, hash_password
+from app.core.validators import (
+    SLUG_REGEX,
+    validate_email_strict,
+    validate_slug_strict,
+    validate_strict_phone,
+)
 from app.models.accounting import AccountingConfig, AccountType, ChartOfAccount, default_normal_balance
 from app.models.base import utcnow
-from app.models.tenant import RecordLifecycle, SubscriptionTier, SystemLookup, Tenant, TenantBranding
+from app.models.tenant import PlatformInvoice, RecordLifecycle, SubscriptionTier, SystemLookup, Tenant, TenantBranding
 from app.models.users import StaffProfile, StaffRole, User, UserType
 from app.models.venue import CateringMenuItem, Hall, InventoryItem, PricingRule
 from app.services.accounting_service import DoubleEntryService
 from app.services.availability_service import AvailabilityService
+from app.services.comms_service import CommsService
+from app.services.payment_methods_service import PaymentMethodsService
 from app.routers.tenant_settings import resolve_branding_tokens
 
 router = APIRouter(prefix="/api/v1/public", tags=["Public & SaaS Onboarding"])
@@ -195,20 +205,61 @@ async def seed_tenant_defaults(db: AsyncSession, tenant_id) -> None:
     )
 
     await DoubleEntryService.ensure_fiscal_year_with_periods(db, tenant_id, utcnow().year)
-    currency = (await db.execute(select(Tenant.currency).where(Tenant.id == tenant_id))).scalar_one_or_none() or "YER"
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
+    currency = tenant.currency if tenant else "YER"
     await ensure_tenant_catalog_defaults(db, tenant_id, currency)
+    if tenant:
+        await PaymentMethodsService.ensure_tenant_payment_methods(db, tenant)
+        await CommsService.ensure_tenant_comm_settings(db, tenant)
 
 
 class TenantRegisterRequest(BaseModel):
-    venue_name: str = Field(..., min_length=2, max_length=200)
-    slug: str = Field(..., min_length=3, max_length=50)
-    owner_name: str = Field(..., min_length=2, max_length=150)
-    owner_phone: str = Field(..., min_length=7, max_length=30)
-    owner_email: Optional[str] = None
-    owner_password: str = Field(default="VenueOwner@2026", min_length=8)
-    currency: str = Field(default="YER")
+    venue_name: str = Field(..., min_length=2, max_length=120)
+    slug: str = Field(..., min_length=3, max_length=40)
+    owner_name: str = Field(..., min_length=2, max_length=120)
+    owner_phone: str = Field(..., min_length=7, max_length=32)
+    owner_email: Optional[str] = Field(default=None, max_length=160)
+    owner_password: str = Field(default="VenueOwner@2026", min_length=8, max_length=128)
+    currency: str = Field(default="YER", max_length=10)
     subscription_tier: SubscriptionTier = Field(default=SubscriptionTier.PRO)
-    preferred_lang: str = Field(default="ar")
+    preferred_lang: str = Field(default="ar", max_length=10)
+    selected_platform_payment_method: Optional[str] = Field(default=None, max_length=60)
+    payment_transfer_reference: Optional[str] = Field(default=None, max_length=120)
+    billing_currency: Optional[str] = Field(default=None, max_length=10)
+
+    @field_validator("venue_name", "owner_name")
+    @classmethod
+    def _clean_names(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم يجب أن يكون بين 2 و 120 حرفاً | Name must be 2–120 characters")
+        return s
+
+    @field_validator("slug")
+    @classmethod
+    def _check_slug(cls, v: str) -> str:
+        return validate_slug_strict(v)
+
+    @field_validator("owner_phone")
+    @classmethod
+    def _check_owner_phone(cls, v: str) -> str:
+        return validate_strict_phone(v)
+
+    @field_validator("owner_email")
+    @classmethod
+    def _check_owner_email(cls, v: Optional[str]) -> Optional[str]:
+        return validate_email_strict(v)
+
+
+@router.get("/platform/payment-methods")
+async def list_public_platform_payment_methods(db: AsyncSession = Depends(get_db)):
+    methods = await PaymentMethodsService.ensure_platform_payment_methods(db)
+    await db.commit()
+    return {
+        "methods": [PaymentMethodsService.serialize_platform_method(m) for m in methods if m.is_active],
+        "billing_note_ar": "يرجى اختيار وسيلة السداد المناسبة لمنصة إيفنت ليدجر وإدخال رقم الحوالة لتسريع التفعيل.",
+        "billing_note_en": "Select an EventLedger platform payment account and provide your transfer reference to activate your subscription.",
+    }
 
 
 @router.get("/plans")
@@ -219,7 +270,7 @@ async def list_plans():
             "name_ar": "الباقة الأساسية",
             "name_en": "Basic",
             "price_monthly_usd": 79,
-            "max_halls": 2,
+            "max_halls": 1,
             "max_staff": 5,
             "features_ar": ["إدارة الحجوزات والتقويم", "بوابة العميل ومخطط القاعة", "فواتير PDF ثنائية اللغة"],
             "features_en": ["Bookings & smart calendar", "Client portal & floor plan", "Bilingual PDF invoices"],
@@ -229,17 +280,17 @@ async def list_plans():
             "name_ar": "الباقة الاحترافية",
             "name_en": "Pro",
             "price_monthly_usd": 199,
-            "max_halls": 8,
+            "max_halls": 1,
             "max_staff": 25,
-            "features_ar": ["القيد المزدوج وميزان المراجعة", "دمج القاعات والتسعير الديناميكي", "أمر التشغيل BEO والواتساب"],
-            "features_en": ["Double-entry ledger & trial balance", "Partition halls & dynamic pricing", "Live BEO & WhatsApp sync"],
+            "features_ar": ["القيد المزدوج وميزان المراجعة", "تسعير الفترات (صباحي/مسائي/يوم كامل) ومعرض الوسائط", "أمر التشغيل BEO والواتساب"],
+            "features_en": ["Double-entry ledger & trial balance", "Slot pricing (Morning/Evening/Full-Day) & media gallery", "Live BEO & WhatsApp sync"],
         },
         {
             "tier": "ENTERPRISE",
             "name_ar": "باقة المؤسسات",
             "name_en": "Enterprise",
             "price_monthly_usd": 499,
-            "max_halls": 99,
+            "max_halls": 1,
             "max_staff": 999,
             "features_ar": ["نطاق مخصص وهوية بيضاء كاملة", "تطبيق سطح المكتب والأندرويد دون إنترنت", "دعم الأولوية والتدقيق المتقدم"],
             "features_en": ["Custom domain & full white-label", "Offline desktop .exe & Android .apk", "Priority SLA & audit suite"],
@@ -248,10 +299,10 @@ async def list_plans():
 
 
 @router.get("/tenants/check-slug")
-async def check_slug(slug: str = Query(..., min_length=2), db: AsyncSession = Depends(get_db)):
-    clean_slug = re.sub(r"[^a-z0-9-]", "", slug.lower().strip())
+async def check_slug(slug: str = Query(..., min_length=2, max_length=40), db: AsyncSession = Depends(get_db)):
+    clean_slug = slug.lower().strip()
     reserved = {"www", "admin", "api", "app", "mail", "static"}
-    if len(clean_slug) < 3 or clean_slug in reserved:
+    if len(clean_slug) < 3 or not SLUG_REGEX.fullmatch(clean_slug) or clean_slug in reserved:
         return {"slug": clean_slug, "available": False}
     exists = (await db.execute(select(Tenant.id).where(Tenant.slug == clean_slug))).scalar_one_or_none()
     return {"slug": clean_slug, "available": exists is None}
@@ -271,6 +322,7 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
         slug=clean_slug,
         currency=payload.currency,
         subscription_tier=payload.subscription_tier,
+        max_halls=1,
         settings={
             "cateringLockHours": 72,
             "floorPlanLockHours": 24,
@@ -303,6 +355,40 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
             max_discount_percent=Decimal("100.00"),
         )
     )
+
+    tier_usd = {
+        SubscriptionTier.BASIC: Decimal("79.00"),
+        SubscriptionTier.PRO: Decimal("199.00"),
+        SubscriptionTier.ENTERPRISE: Decimal("499.00"),
+    }.get(payload.subscription_tier, Decimal("199.00"))
+    bill_curr = (payload.billing_currency or "USD").strip().upper()
+    if bill_curr == "SAR":
+        bill_amount = (tier_usd * Decimal("3.75")).quantize(Decimal("0.01"))
+    elif bill_curr == "YER":
+        bill_amount = (tier_usd * Decimal("530.00")).quantize(Decimal("0.01"))
+    else:
+        bill_curr = "USD"
+        bill_amount = tier_usd
+
+    now = utcnow()
+    ref_clean = (payload.payment_transfer_reference or "").strip()[:120] or None
+    pm_clean = (payload.selected_platform_payment_method or "").strip().upper()[:60] or None
+    plat_inv = PlatformInvoice(
+        tenant_id=tenant.id,
+        invoice_number=f"SUB-{now.year}-{secrets.randbelow(9000) + 1000}",
+        subscription_tier=payload.subscription_tier.value,
+        billing_cycle="MONTHLY",
+        amount=bill_amount,
+        currency=bill_curr,
+        status="UNDER_REVIEW" if ref_clean else "ISSUED",
+        payment_method_code=pm_clean,
+        transfer_reference=ref_clean,
+        issued_at=now,
+        due_date=now + timedelta(days=7),
+    )
+    db.add(plat_inv)
+    await db.flush()
+    await CommsService.send_tenant_onboarded_notifications(db, tenant, owner, plat_inv)
     await db.commit()
 
     token = create_access_token(owner.id, tenant.id, UserType.INTERNAL_STAFF, StaffRole.OWNER)
@@ -313,6 +399,16 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
         "workspace_url": f"https://{tenant.slug}.{root_domain}",
         "owner_id": str(owner.id),
         "access_token": token,
+        "platform_invoice": {
+            "id": str(plat_inv.id),
+            "invoice_number": plat_inv.invoice_number,
+            "subscription_tier": plat_inv.subscription_tier,
+            "amount": float(plat_inv.amount),
+            "currency": plat_inv.currency,
+            "status": plat_inv.status,
+            "payment_method_code": plat_inv.payment_method_code,
+            "transfer_reference": plat_inv.transfer_reference,
+        },
         "user": {
             "id": str(owner.id),
             "tenant_id": str(tenant.id),
@@ -377,6 +473,10 @@ async def list_public_halls(request: Request, db: AsyncSession = Depends(get_db)
             "capacity_banquet": h.capacity_banquet,
             "capacity_theater": h.capacity_theater,
             "base_price": float(h.base_price),
+            "morning_price": float(h.morning_price) if getattr(h, "morning_price", None) is not None else None,
+            "evening_price": float(h.evening_price) if getattr(h, "evening_price", None) is not None else None,
+            "full_day_price": float(h.full_day_price) if getattr(h, "full_day_price", None) is not None else None,
+            "combined_hall_rate_percent": float(getattr(h, "combined_hall_rate_percent", 85) or 85),
             "cleaning_buffer_minutes": h.cleaning_buffer_minutes,
             "combinable_with_hall_id": (
                 lambda pids: str(pids[0]) if pids else None

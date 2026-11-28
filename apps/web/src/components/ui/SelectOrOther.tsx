@@ -66,7 +66,7 @@ export function SelectOrOther({
     'min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950';
   const baseInputCls =
     inputClassName ||
-    'min-h-[40px] w-full rounded-lg border border-amber-500/50 bg-white px-3 text-sm dark:border-amber-500/40 dark:bg-slate-950';
+    'min-h-[40px] w-full min-w-0 flex-1 rounded-lg border border-amber-500/50 bg-white px-3 text-sm dark:border-amber-500/40 dark:bg-slate-950';
 
   const handleSelectChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const v = e.target.value;
@@ -111,7 +111,7 @@ export function SelectOrOther({
   };
 
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 space-y-1.5">
       <select
         value={selectValue}
         onChange={handleSelectChange}
@@ -132,7 +132,7 @@ export function SelectOrOther({
       </select>
 
       {isCustomActive && (
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 sm:flex-nowrap">
           <input
             type="text"
             value={value === OTHER_SENTINEL ? '' : value}
@@ -143,7 +143,7 @@ export function SelectOrOther({
             required={required}
             disabled={disabled}
             placeholder={tr(otherPlaceholderAr, otherPlaceholderEn)}
-            className={baseInputCls}
+            className={`${baseInputCls} min-w-0 flex-1`}
           />
           {allowPromoteCategory && value.trim().length > 1 && (
             <button
