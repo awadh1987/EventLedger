@@ -599,7 +599,7 @@ async def list_lookups(
             "label_ar": r.label_ar,
             "label_en": r.label_en,
             "sort_order": r.sort_order,
-            "lifecycle": r.lifecycle.value,
+            "lifecycle": (r.lifecycle.value if hasattr(r.lifecycle, "value") else r.lifecycle),
             "usage_count": usage_map.get((r.category, r.code), 0),
         }
         for r in rows
@@ -664,7 +664,7 @@ async def create_lookup(
         "label_ar": row.label_ar,
         "label_en": row.label_en,
         "sort_order": row.sort_order,
-        "lifecycle": row.lifecycle.value,
+        "lifecycle": (row.lifecycle.value if hasattr(row.lifecycle, "value") else row.lifecycle),
     }
 
 
@@ -737,7 +737,7 @@ async def promote_custom_lookup(
         "label_ar": row.label_ar,
         "label_en": row.label_en,
         "sort_order": row.sort_order,
-        "lifecycle": row.lifecycle.value,
+        "lifecycle": (row.lifecycle.value if hasattr(row.lifecycle, "value") else row.lifecycle),
     }
 
 
@@ -775,7 +775,7 @@ async def update_lookup(
         )
     )
     await db.commit()
-    return {"status": "UPDATED", "id": str(row.id), "lifecycle": row.lifecycle.value}
+    return {"status": "UPDATED", "id": str(row.id), "lifecycle": (row.lifecycle.value if hasattr(row.lifecycle, "value") else row.lifecycle)}
 
 
 @router.delete("/lookups/{lookup_id}")
@@ -1239,7 +1239,7 @@ async def list_venue_halls(
             "combined_hall_rate_percent": float(getattr(h, "combined_hall_rate_percent", 85) or 85),
             "cleaning_buffer_minutes": h.cleaning_buffer_minutes,
             "combinable_with_hall_id": str(h.combinable_with_hall_id) if h.combinable_with_hall_id else None,
-            "lifecycle": h.lifecycle.value,
+            "lifecycle": (h.lifecycle.value if hasattr(h.lifecycle, "value") else h.lifecycle),
             "events_count": int(ev_counts.get(h.id, 0)),
         }
         for h in rows
@@ -1317,7 +1317,7 @@ async def create_venue_hall(
         "combined_hall_rate_percent": float(hall.combined_hall_rate_percent or 85),
         "cleaning_buffer_minutes": hall.cleaning_buffer_minutes,
         "combinable_with_hall_id": str(hall.combinable_with_hall_id) if hall.combinable_with_hall_id else None,
-        "lifecycle": hall.lifecycle.value,
+        "lifecycle": (hall.lifecycle.value if hasattr(hall.lifecycle, "value") else hall.lifecycle),
         "events_count": 0,
     }
 
@@ -1383,11 +1383,11 @@ async def update_venue_hall(
             tenant_id=auth.tenant_id,
             actor_id=auth.user.id,
             action="HALL_UPDATED",
-            new_value={"hall_id": str(hall.id), "lifecycle": hall.lifecycle.value},
+            new_value={"hall_id": str(hall.id), "lifecycle": (hall.lifecycle.value if hasattr(hall.lifecycle, "value") else hall.lifecycle) if hasattr(hall.lifecycle, "value") else hall.lifecycle},
         )
     )
     await db.commit()
-    return {"status": "UPDATED", "id": str(hall.id), "lifecycle": hall.lifecycle.value}
+    return {"status": "UPDATED", "id": str(hall.id), "lifecycle": (hall.lifecycle.value if hasattr(hall.lifecycle, "value") else hall.lifecycle) if hasattr(hall.lifecycle, "value") else hall.lifecycle}
 
 
 @router.delete("/venue/halls/{hall_id}")
@@ -1471,7 +1471,7 @@ async def list_venue_inventory(
             "category": i.category,
             "total_stock": i.total_stock,
             "unit_addon_price": float(i.unit_addon_price),
-            "lifecycle": i.lifecycle.value,
+            "lifecycle": (i.lifecycle.value if hasattr(i.lifecycle, "value") else i.lifecycle),
             "allocated_count": int(alloc_counts.get(i.id, 0)),
         }
         for i in rows
@@ -1516,7 +1516,7 @@ async def create_venue_inventory(
         "category": item.category,
         "total_stock": item.total_stock,
         "unit_addon_price": float(item.unit_addon_price),
-        "lifecycle": item.lifecycle.value,
+        "lifecycle": (item.lifecycle.value if hasattr(item.lifecycle, "value") else item.lifecycle),
         "allocated_count": 0,
     }
 
@@ -1550,11 +1550,11 @@ async def update_venue_inventory(
             tenant_id=auth.tenant_id,
             actor_id=auth.user.id,
             action="INVENTORY_ITEM_UPDATED",
-            new_value={"item_id": str(item.id), "lifecycle": item.lifecycle.value},
+            new_value={"item_id": str(item.id), "lifecycle": (item.lifecycle.value if hasattr(item.lifecycle, "value") else item.lifecycle)},
         )
     )
     await db.commit()
-    return {"status": "UPDATED", "id": str(item.id), "lifecycle": item.lifecycle.value}
+    return {"status": "UPDATED", "id": str(item.id), "lifecycle": (item.lifecycle.value if hasattr(item.lifecycle, "value") else item.lifecycle)}
 
 
 @router.delete("/venue/inventory/{item_id}")
@@ -1625,7 +1625,7 @@ async def list_venue_catering(
             "price_per_guest": float(c.price_per_guest),
             "cost_per_guest": float(c.cost_per_guest),
             "recipe_bom": c.recipe_bom,
-            "lifecycle": c.lifecycle.value,
+            "lifecycle": (c.lifecycle.value if hasattr(c.lifecycle, "value") else c.lifecycle),
         }
         for c in rows
     ]
@@ -1669,7 +1669,7 @@ async def create_venue_catering(
         "price_per_guest": float(cat.price_per_guest),
         "cost_per_guest": float(cat.cost_per_guest),
         "recipe_bom": cat.recipe_bom,
-        "lifecycle": cat.lifecycle.value,
+        "lifecycle": (cat.lifecycle.value if hasattr(cat.lifecycle, "value") else cat.lifecycle) if hasattr(cat.lifecycle, "value") else cat.lifecycle,
     }
 
 
@@ -1699,11 +1699,11 @@ async def update_venue_catering(
             tenant_id=auth.tenant_id,
             actor_id=auth.user.id,
             action="CATERING_ITEM_UPDATED",
-            new_value={"catering_id": str(cat.id), "lifecycle": cat.lifecycle.value},
+            new_value={"catering_id": str(cat.id), "lifecycle": (cat.lifecycle.value if hasattr(cat.lifecycle, "value") else cat.lifecycle) if hasattr(cat.lifecycle, "value") else cat.lifecycle if hasattr(cat.lifecycle, "value") else cat.lifecycle},
         )
     )
     await db.commit()
-    return {"status": "UPDATED", "id": str(cat.id), "lifecycle": cat.lifecycle.value}
+    return {"status": "UPDATED", "id": str(cat.id), "lifecycle": (cat.lifecycle.value if hasattr(cat.lifecycle, "value") else cat.lifecycle) if hasattr(cat.lifecycle, "value") else cat.lifecycle}
 
 
 @router.delete("/venue/catering/{item_id}")
