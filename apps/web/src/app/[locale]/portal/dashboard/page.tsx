@@ -47,6 +47,7 @@ import { apiFetch, createIdempotencyKey, downloadAuthorizedFile, getAccessToken,
 import { buildSanitizedWhatsAppUrl, sanitizePhoneInput } from '@/lib/validation';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import type { PortalEvent } from '@/lib/types';
+import { GatePassQrModal, type GatePassPreviewData } from '@/components/security/GatePassQrModal';
 
 type PortalTab =
   | 'EVENTS_APPROVALS'
@@ -714,6 +715,47 @@ export default function ClientPortalDashboard() {
 
   const inputCls =
     'min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950';
+
+  const [selectedPortalQrPass, setSelectedPortalQrPass] = React.useState<GatePassPreviewData | null>(null);
+  const [portalBrandName, setPortalBrandName] = React.useState<string>('');
+  const [portalBrandLogoUrl, setPortalBrandLogoUrl] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    let active = true;
+    const slugMatch = typeof window !== 'undefined' ? window.location.pathname.match(/\/t\/([^/]+)/) : null;
+    const slug = slugMatch?.[1] || 'qasralomara';
+    const apiBase = process.env.NEXT_PUBLIC_API_URL || '/api/v1';
+
+    Promise.all([
+      fetch(`${apiBase}/public/tenants/${encodeURIComponent(slug)}`, { headers: { 'X-Tenant-Slug': slug } })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`${apiBase}/public/venue/media`, { headers: { 'X-Tenant-Slug': slug } })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]).then(([tenantData, mediaData]) => {
+      if (!active) return;
+      const name = tenantData?.name || mediaData?.venue_name || '';
+      const rawLogo =
+        mediaData?.profile_media?.logo_dark_url ||
+        mediaData?.profile_media?.logo_light_url ||
+        mediaData?.profile_media?.owner_avatar_url ||
+        tenantData?.branding?.logoDarkUrl ||
+        tenantData?.branding?.logoLightUrl ||
+        tenantData?.branding?.faviconUrl ||
+        null;
+      const resolvedLogo =
+        rawLogo && typeof window !== 'undefined' && rawLogo.startsWith('/')
+          ? `${window.location.origin}${rawLogo}`
+          : rawLogo;
+      if (name) setPortalBrandName(name);
+      if (resolvedLogo) setPortalBrandLogoUrl(resolvedLogo);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   return (
     <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
@@ -1792,10 +1834,35 @@ export default function ClientPortalDashboard() {
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => copyValue(`qr-${r.id}`, r.qr_token!)}
+                            onClick={() =>
+                              setSelectedPortalQrPass({
+                                qrToken: r.qr_token!,
+                                holderName: r.full_name,
+                                passType: r.vip_tier,
+                                eventCode: activeEvent?.event_code,
+                                brandName: portalBrandName,
+                                brandLogoUrl: portalBrandLogoUrl,
+                              })
+                            }
                             className="font-mono text-xs text-amber-500 underline"
                           >
                             {copiedKey === `qr-${r.id}` ? '✓' : r.qr_token}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedPortalQrPass({
+                                qrToken: r.qr_token!,
+                                holderName: r.full_name,
+                                passType: r.vip_tier,
+                                eventCode: activeEvent?.event_code,
+                                brandName: portalBrandName,
+                                brandLogoUrl: portalBrandLogoUrl,
+                              })
+                            }
+                            className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-300 hover:bg-amber-500/20"
+                          >
+                            {isRtl ? 'عرض QR' : 'Show QR'}
                           </button>
                           <a
                             href={buildSanitizedWhatsAppUrl(
@@ -2032,6 +2099,13 @@ export default function ClientPortalDashboard() {
           else await resolveApproval(confirmPortalOp.id, 'REJECTED');
           setConfirmPortalOp(null);
         }}
+      />
+      <GatePassQrModal
+        pass={selectedPortalQrPass}
+        locale={isRtl ? 'ar' : 'en'}
+        brandName={portalBrandName}
+        brandLogoUrl={portalBrandLogoUrl}
+        onClose={() => setSelectedPortalQrPass(null)}
       />
       <MobileBottomNav persona="CLIENT" locale={locale} />
     </div>
