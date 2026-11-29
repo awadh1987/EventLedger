@@ -302,7 +302,7 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
   const explicitSlug = getExplicitTenantSlugFromLocation(pathname);
   const tenantSlug = explicitSlug ?? pathname.match(TENANT_PATH_RE)?.[1]?.toLowerCase() ?? null;
   const isPlatformRoot = !explicitSlug && isApexOrLocalPlatformHost() && PLATFORM_ROOT_RE.test(pathname);
-  const scope: BrandingScope = tenantSlug ? 'TENANT' : 'PLATFORM';
+  const scope: BrandingScope = !isPlatformRoot && Boolean(tenantSlug || config.slug || getTenantSlug()) ? 'TENANT' : 'PLATFORM';
 
   const loadBranding = useCallback(
     async (signal?: AbortSignal) => {
