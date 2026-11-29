@@ -415,16 +415,16 @@ export default function TenantPaymentSettingsPage() {
               <div>
                 <div>
                   <label className="block text-xs font-semibold">
-                    {tr('عملة المنشأة (UAS / YER / SAR)', 'Tenant Currency (UAS / YER / SAR)')}
+                    {tr('عملة المنشأة (USD / YER / SAR)', 'Tenant Currency (USD / YER / SAR)')}
                   </label>
                   <select
-                    value={['UAS', 'YER', 'SAR'].includes(currency) ? currency : 'YER'}
+                    value={['USD', 'YER', 'SAR'].includes(currency) ? currency : 'YER'}
                     onChange={(e) => setCurrency(e.target.value)}
                     className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold dark:border-slate-700 dark:bg-slate-950"
                   >
                     <option value="YER">YER — {tr('ريال يمني', 'Yemeni Rial')}</option>
                     <option value="SAR">SAR — {tr('ريال سعودي', 'Saudi Riyal')}</option>
-                    <option value="UAS">UAS</option>
+                    <option value="USD">USD — {tr('دولار أمريكي', 'US Dollar')}</option>
                   </select>
                 </div>
                 <label className={labelCls}>
