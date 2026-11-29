@@ -267,8 +267,8 @@ export default function TenantVenueStorefrontPage() {
               </div>
               <p className="leading-relaxed text-slate-300">
                 {tr(
-                  'استعرض القاعات، طبّق العروض الموسمية، واحصل على تسعيرة فورية أو حجز مبدئي لمدة 48 ساعة.',
-                  'Explore halls, apply seasonal packages, and lock a 48-hour tentative hold or deposit immediately.'
+                  'استعرض القاعات، طبّق العروض الموسمية، واحصل على تسعيرة فورية أو حجز مبدئي لمدة 12 ساعة.',
+                  'Explore halls, apply seasonal packages, and lock a 12-hour tentative hold or deposit immediately.'
                 )}
               </p>
               <Link

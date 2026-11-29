@@ -151,10 +151,10 @@ export default function SaasMarketingLandingPage() {
     },
     {
       num: '03',
-      title: tr('ثبّت بحجز 48 ساعة أو ادفع وأصدر QR', '48h Hold or Instant Deposit & VIP QR Passes'),
+      title: tr('ثبّت بحجز 12 ساعة أو ادفع وأصدر QR', '12h Hold or Instant Deposit & VIP QR Passes'),
       desc: tr(
-        'احجز فوراً لمدة 48 ساعة أو ارفع إيصال العربون، ووقّع عقدك إلكترونياً وأصدر تصاريح الضيوف.',
-        'Lock a 48-hour hold or submit deposit immediately, e-sign your contract, and generate guest QR gate passes.'
+        'احجز فوراً لمدة 12 ساعة أو ارفع إيصال العربون، ووقّع عقدك إلكترونياً وأصدر تصاريح الضيوف.',
+        'Lock a 12-hour hold or submit deposit immediately, e-sign your contract, and generate guest QR gate passes.'
       ),
     },
   ];
@@ -214,7 +214,7 @@ export default function SaasMarketingLandingPage() {
             <p className="text-start text-sm text-slate-600 dark:text-slate-400 sm:text-base">
               {tr(
                 'استعرض التوفر الفوري لثلاثة أشهر عبر جميع القاعات المسجلة، احسب التكلفة بالضيافة والتجهيزات، وثبّت حجزك المبدئي خلال ثوانٍ.',
-                'Browse 3 months of live availability across all registered venues, calculate catering and decor packages, and lock a 48-hour hold in seconds.'
+                'Browse 3 months of live availability across all registered venues, calculate catering and decor packages, and lock a 12-hour hold in seconds.'
               )}
             </p>
 

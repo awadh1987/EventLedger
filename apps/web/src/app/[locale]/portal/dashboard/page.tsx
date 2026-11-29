@@ -889,7 +889,7 @@ export default function ClientPortalDashboard() {
                         ? tr('إثبات الدفع قيد المراجعة المالية (UNDER_REVIEW)', 'Deposit Proof Submitted — Under Finance Review')
                         : isReturned
                           ? tr('إيصال الدفعة مرتجع للتعديل — يرجى إعادة الرفع قبل انتهاء المهلة', 'Deposit Receipt Returned for Amendment — Re-upload Required')
-                          : tr('حجز مؤقت لمدة 48 ساعة (بانتظار إثبات دفع العربون)', '48-Hour Provisional Hold (Awaiting Deposit Proof)')}
+                          : tr('حجز مؤقت لمدة 12 ساعة (بانتظار إثبات دفع العربون)', '12-Hour Provisional Hold (Awaiting Deposit Proof)')}
                     </div>
                     <div className="text-xs text-slate-600 dark:text-slate-300">
                       {activeEvent.hold_expires_at

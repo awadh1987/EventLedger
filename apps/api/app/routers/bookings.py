@@ -672,7 +672,7 @@ async def _execute_booking_hold(
     seq_year = utcnow().year
     event_code = await DoubleEntryService.next_sequence_number(db, tenant.id, "EVT", seq_year)
     invoice_number = await DoubleEntryService.next_sequence_number(db, tenant.id, "INV", seq_year)
-    hold_expires = utcnow() + timedelta(hours=48)
+    hold_expires = utcnow() + timedelta(hours=12)
     event = Event(
         tenant_id=tenant.id,
         hall_id=body.hall_id,
@@ -885,9 +885,9 @@ async def _execute_booking_hold(
         from app.workers.celery_tasks import expire_unpaid_48h_hold
 
         r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=0.2, socket_timeout=0.2)
-        await r.setex(f"hold:event:{event.id}", 48 * 3600, event_code)
+        await r.setex(f"hold:event:{event.id}", 12 * 3600, event_code)
         await r.aclose()
-        expire_unpaid_48h_hold.apply_async(args=[str(event.id)], countdown=48 * 3600, retry=False)
+        expire_unpaid_48h_hold.apply_async(args=[str(event.id)], countdown=12 * 3600, retry=False)
     except Exception:
         pass
 
@@ -915,7 +915,7 @@ async def _execute_booking_hold(
             if issued_token
             else None
         ),
-        "expires_in_hours": 48,
+        "expires_in_hours": 12,
         "hold_expires_at": hold_expires.isoformat(),
         "hall_ids": [str(h.id) for h in requested_halls],
         "quote": quote,

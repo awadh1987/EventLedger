@@ -182,7 +182,7 @@ const TXT = {
   next: { ar: 'الأشهر الثلاثة التالية ›', en: 'Next 3 Months ›' },
   today: { ar: 'اليوم', en: 'Today' },
   green: { ar: 'أخضر = متاح', en: 'Green = Available' },
-  amber: { ar: 'عنبري = حجز مؤقت 48 ساعة / محدود', en: 'Amber = 48h Hold / Limited' },
+  amber: { ar: 'عنبري = حجز مؤقت 12 ساعة / محدود', en: 'Amber = 12h Hold / Limited' },
   rose: { ar: 'وردي = محجوز / غير متاح', en: 'Rose = Booked / Unavailable' },
   selectedHall: { ar: '✔ القاعة المختارة', en: '✔ Selected Hall' },
   loading: { ar: 'جارٍ التحميل…', en: 'Loading…' },
@@ -215,7 +215,7 @@ const TXT = {
   company: { ar: 'اسم الشركة', en: 'Company Name' },
   taxId: { ar: 'الرقم الضريبي', en: 'Tax ID' },
   portalNote: { ar: 'سيتم إنشاء حسابك في بوابة العميل تلقائياً.', en: 'A client portal account is created for you automatically.' },
-  holdOpt: { ar: 'حجز مؤقت لمدة 48 ساعة', en: '48-Hour Tentative Hold' },
+  holdOpt: { ar: 'حجز مؤقت لمدة 12 ساعة', en: '12-Hour Tentative Hold' },
   payNowOpt: { ar: 'دفع العربون الآن', en: 'Immediate Deposit Payment' },
   copy: { ar: 'نسخ', en: 'Copy' },
   copied: { ar: 'تم النسخ', en: 'Copied' },
@@ -224,7 +224,7 @@ const TXT = {
   noAddons: { ar: 'لم تنشر هذه القاعة أي إضافات بعد.', en: 'This venue has not published any add-ons yet.' },
   noCatering: { ar: 'لا توجد باقات ضيافة منشورة.', en: 'No catering packages published yet.' },
   transferRef: { ar: 'رقم الحوالة / المرجع', en: 'Transfer reference' },
-  holdDesc: { ar: 'نثبّت التاريخ لمدة 48 ساعة دون دفع الآن.', en: 'We keep the date for 48 hours with no payment now.' },
+  holdDesc: { ar: 'نثبّت التاريخ لمدة 12 ساعة دون دفع الآن.', en: 'We keep the date for 12 hours with no payment now.' },
   payNowDesc: { ar: 'ادفع العربون الآن وأرفق الإيصال ليراجعه الحسابات فوراً.', en: 'Pay the deposit now and attach the receipt so Finance can review it immediately.' },
   receiptUploaded: { ar: 'تم رفع الإيصال — الحالة: قيد المراجعة (UNDER_REVIEW)', en: 'Receipt uploaded — status: UNDER_REVIEW' },
   receiptUploading: { ar: 'جارٍ رفع الإيصال بأمان…', en: 'Uploading receipt…' },
@@ -1327,13 +1327,13 @@ export default function ThreeMonthBookingEngine({
                   <p className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs text-sky-800 dark:text-sky-200">
                     {isAr
                       ? 'تم تسجيل إثبات دفع العربون وهو قيد المراجعة من قسم المالية (UNDER_REVIEW)، ما يحمي الموعد من الإلغاء التلقائي أثناء المراجعة.'
-                      : 'Immediate deposit proof is submitted and UNDER_REVIEW with Finance, protecting this slot from 48-hour auto-expiry during verification.'}
+                      : 'Immediate deposit proof is submitted and UNDER_REVIEW with Finance, protecting this slot from 12-hour auto-expiry during verification.'}
                   </p>
                 ) : (
                   <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
                     {isAr
                       ? `حجز مؤقت (HOLD_48H): يرجى رفع إيصال دفعة التأكيد قبل ${new Date(result.hold_expires_at + 'Z').toLocaleString('ar-YE-u-nu-latn')} لتجنب تحرير الموعد تلقائياً.`
-                      : `48-Hour Provisional Hold: upload your confirmation deposit receipt before ${new Date(result.hold_expires_at + 'Z').toLocaleString('en-US')} to avoid automatic release.`}
+                      : `12-Hour Provisional Hold: upload your confirmation deposit receipt before ${new Date(result.hold_expires_at + 'Z').toLocaleString('en-US')} to avoid automatic release.`}
                   </p>
                 )}
                 {result.portal_auth_hint === 'OTP_LOGIN_REQUIRED' && (

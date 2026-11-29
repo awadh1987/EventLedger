@@ -395,7 +395,7 @@ export default function TenantPaymentSettingsPage() {
                 rows={2}
                 value={generalAr}
                 onChange={(e) => setGeneralAr(e.target.value)}
-                placeholder={tr('مثال: يرجى إرسال الحوالة خلال 48 ساعة ورفع الإيصال في بوابة العميل...', 'e.g. Complete transfer within 48h and attach slip...')}
+                placeholder={tr('مثال: يرجى إرسال الحوالة خلال 12 ساعة ورفع الإيصال في بوابة العميل...', 'e.g. Complete transfer within 12h and attach slip...')}
                 className={inputCls}
               />
             </div>

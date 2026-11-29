@@ -1790,7 +1790,7 @@ class CommsService:
             )
             reminded_holds += 1
 
-        window_end = now + timedelta(hours=48)
+        window_end = now + timedelta(hours=12)
         upcoming = (
             await db.execute(
                 select(Event).where(

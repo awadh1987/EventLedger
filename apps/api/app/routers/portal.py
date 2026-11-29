@@ -328,7 +328,7 @@ async def list_portal_events(auth: AuthContext = Depends(get_current_auth), db: 
                 "status": ev.status.value,
                 "created_at": ev.created_at.isoformat(),
                 "hold_expires_at": (
-                    (ev.created_at + timedelta(hours=48)).isoformat()
+                    (ev.created_at + timedelta(hours=12)).isoformat()
                     if ev.status == EventStatus.HOLD_48H
                     else None
                 ),

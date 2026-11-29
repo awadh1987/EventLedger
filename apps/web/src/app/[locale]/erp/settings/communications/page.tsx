@@ -45,9 +45,9 @@ const STATUS_BADGE: Record<string, string> = {
 
 const TRIGGER_LABELS: { key: string; ar: string; en: string }[] = [
   { key: 'client_welcome', ar: 'ترحيب العميل الجديد عبر واتساب وإيميل المنشأة', en: 'New client welcome via venue WhatsApp & email' },
-  { key: 'booking_created_client', ar: 'تأكيد الحجز المؤقت 48 ساعة للعميل', en: '48h provisional hold confirmation to client' },
+  { key: 'booking_created_client', ar: 'تأكيد الحجز المؤقت 12 ساعة للعميل', en: '12h provisional hold confirmation to client' },
   { key: 'booking_created_staff', ar: 'تنبيه داخلي + واتساب للإدارة والمبيعات عند حجز جديد', en: 'Staff in-app + owner/admin WhatsApp alert on new booking' },
-  { key: 'hold_48h_reminders', ar: 'تذكيرات مهلة 48 ساعة وانتهاء الصلاحية', en: '48h hold payment reminders & expiration alerts' },
+  { key: 'hold_12h_reminders', ar: 'تذكيرات مهلة 12 ساعة وانتهاء الصلاحية', en: '12h hold payment reminders & expiration alerts' },
   { key: 'payment_receipt_uploaded', ar: 'تنبيه المالية والإدارة عند رفع إيصال سداد', en: 'Finance/Admin alert when client uploads receipt' },
   { key: 'payment_verified_or_returned', ar: 'إشعار العميل عند اعتماد الدفعة أو إعادة الإيصال', en: 'Client notification on payment verify or return' },
   { key: 'contract_lifecycle', ar: 'إشعارات تجهيز وتوقيع واعتماد العقود', en: 'Contract ready, client sign & management countersign' },
@@ -217,7 +217,7 @@ export default function TenantCommunicationsSettingsPage() {
         );
         setNotice(
           tr(
-            `تمت معالجة التذكيرات: ${res.reminded_holds} تذكير مهلة 48 ساعة · ${res.reminded_events} تذكير فعالية`,
+            `تمت معالجة التذكيرات: ${res.reminded_holds} تذكير مهلة 12 ساعة · ${res.reminded_events} تذكير فعالية`,
             `Processed reminders: ${res.reminded_holds} hold reminders · ${res.reminded_events} event reminders`
           )
         );
@@ -654,7 +654,7 @@ export default function TenantCommunicationsSettingsPage() {
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-bold text-amber-600 dark:text-amber-300"
                 >
                   {isBusy('run-reminders') ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-                  <span>{tr('تشغيل فحص وتذكيرات 48 ساعة والفعاليات الآن', 'Process 48h Hold & Event Reminders Now')}</span>
+                  <span>{tr('تشغيل فحص وتذكيرات 12 ساعة والفعاليات الآن', 'Process 12h Hold & Event Reminders Now')}</span>
                 </button>
               </div>
 
