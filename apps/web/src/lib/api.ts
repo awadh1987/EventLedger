@@ -390,13 +390,29 @@ export async function apiFetch<T = any>(
     body = JSON.stringify(opts.body);
   }
 
-  const res = await fetch(url, {
+  const __elApiMethod = String(opts.method || (body ? 'POST' : 'GET')).toUpperCase();
+  const __elApiStop =
+    typeof window !== 'undefined' && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(__elApiMethod)
+      ? beginActionProgress({
+          titleAr: 'جاري تنفيذ العملية...',
+          titleEn: 'Running action...',
+          detailAr: 'جاري حفظ البيانات وإرسال التحديثات',
+          detailEn: 'Saving changes and sending updates',
+          delayMs: 0,
+        })
+      : null;
+  let res: Response;
+  try {
+    res = await fetch(url, {
     method: opts.method || (body ? 'POST' : 'GET'),
     headers,
     body,
     cache: opts.cache,
     signal: opts.signal,
   });
+  } finally {
+    __elApiStop?.();
+  }
 
   if (!res.ok) {
     if (
