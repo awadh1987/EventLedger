@@ -194,22 +194,51 @@ export default function SecurityGatePage() {
   };
 
   const scanWithCapacitor = async () => {
-    const w = window as unknown as { Capacitor?: unknown };
-    if (!w.Capacitor) {
+    const w = window as unknown as {
+      Capacitor?: {
+        isNativePlatform?: () => boolean;
+        Plugins?: {
+          BarcodeScanning?: {
+            checkPermissions?: () => Promise<{ camera?: string }>;
+            requestPermissions?: () => Promise<{ camera?: string }>;
+            scan?: () => Promise<{ barcodes?: { rawValue?: string; displayValue?: string }[] }>;
+          };
+        };
+      };
+    };
+
+    const isNative = Boolean(w.Capacitor?.isNativePlatform?.() ?? w.Capacitor);
+    const scanner = w.Capacitor?.Plugins?.BarcodeScanning;
+
+    if (!isNative || !scanner?.scan) {
       setValidationState({
         tone: 'AMBER',
         title: isRtl ? 'الماسح بالكاميرا' : 'Camera Scanner',
-        detail: isRtl ? 'الماسح بالكاميرا متاح في تطبيق الأندرويد (.apk)' : 'Camera scanner is active inside Android .apk',
+        detail: isRtl
+          ? 'الماسح بالكاميرا متاح في تطبيق الأندرويد (.apk) أو أدخل الرمز يدوياً'
+          : 'Camera scanner is active inside Android .apk or enter the code manually',
       });
       return;
     }
+
     try {
-      const modName = '@capacitor-mlkit/barcode-scanning';
-      const scannerMod = (await import(/* webpackIgnore: true */ modName)) as {
-        BarcodeScanner: { scan: () => Promise<{ barcodes: { rawValue?: string }[] }> };
-      };
-      const { barcodes } = await scannerMod.BarcodeScanner.scan();
-      const raw = barcodes?.[0]?.rawValue;
+      if (scanner.checkPermissions) {
+        const perm = await scanner.checkPermissions();
+        if (perm?.camera !== 'granted' && scanner.requestPermissions) {
+          const req = await scanner.requestPermissions();
+          if (req?.camera !== 'granted') {
+            setValidationState({
+              tone: 'AMBER',
+              title: isRtl ? 'إذن الكاميرا مطلوب' : 'Camera Permission Required',
+              detail: isRtl ? 'يرجى السماح بالوصول إلى الكاميرا لمسح رمز QR' : 'Please allow camera access to scan QR codes',
+            });
+            return;
+          }
+        }
+      }
+
+      const result = await scanner.scan();
+      const raw = result?.barcodes?.[0]?.rawValue || result?.barcodes?.[0]?.displayValue;
       if (raw) {
         setQrToken(raw);
         await verifyToken(raw);
