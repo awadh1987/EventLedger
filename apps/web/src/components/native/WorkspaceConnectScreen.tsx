@@ -24,11 +24,18 @@ export function WorkspaceConnectScreen({
     e.preventDefault();
     setError(null);
     setTesting(true);
-    const cleanSlug = slug.toLowerCase().trim();
-    const apiOrigin =
-      mode === 'CLOUD'
-        ? `https://${cleanSlug}.${rootDomain}`
-        : lanIp.trim().replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
+    const rawSlug = slug.trim().toLowerCase();
+    const tenantMatch = rawSlug.match(/\/t\/([a-z0-9_-]+)/);
+    const extractedSlug = tenantMatch
+      ? tenantMatch[1]
+      : rawSlug
+          .replace(/^https?:\/\//, '')
+          .split(/[/?#]/)[0]
+          .split('.')[0]
+          .replace(/[^a-z0-9_-]/g, '');
+    const cleanSlug = extractedSlug || rawSlug.replace(/[^a-z0-9_-]/g, '');
+    const cleanLan = lanIp.trim().replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
+    const apiOrigin = mode === 'CLOUD' ? `https://${cleanSlug}.${rootDomain}` : cleanLan;
 
     try {
       await apiFetch<{ status: string }>('/health', { originOverride: apiOrigin, skipAuth: true });
@@ -66,7 +73,7 @@ export function WorkspaceConnectScreen({
             <label className="mb-1 block text-xs text-slate-400">{isRtl ? 'معرف القاعة (Slug)' : 'Venue Slug'}</label>
             <input
               value={slug}
-              onChange={(e) => setSlug(e.target.value)}
+              onChange={(e) => { const v = e.target.value; const m = v.toLowerCase().match(/\/t\/([a-z0-9_-]+)/); setSlug(m ? m[1] : v); }}
               placeholder="your-venue-slug"
               required
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
@@ -77,7 +84,7 @@ export function WorkspaceConnectScreen({
               type="button"
               onClick={() => setMode('CLOUD')}
               className={`min-h-[44px] flex-1 rounded-lg border py-2 text-xs font-semibold ${
-                mode === 'CLOUD' ? 'border-[var(--brand-primary,#D4AF37)] text-[var(--brand-primary,#D4AF37)]' : 'border-slate-700'
+                mode === 'CLOUD' ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/15 text-slate-900 dark:text-[var(--brand-primary,#D4AF37)]' : 'border-slate-300 bg-slate-100 text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
               }`}
             >
               {isRtl ? 'السحابة (Cloud)' : 'Cloud'}
@@ -86,7 +93,7 @@ export function WorkspaceConnectScreen({
               type="button"
               onClick={() => setMode('LAN')}
               className={`min-h-[44px] flex-1 rounded-lg border py-2 text-xs font-semibold ${
-                mode === 'LAN' ? 'border-[var(--brand-primary,#D4AF37)] text-[var(--brand-primary,#D4AF37)]' : 'border-slate-700'
+                mode === 'LAN' ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/15 text-slate-900 dark:text-[var(--brand-primary,#D4AF37)]' : 'border-slate-300 bg-slate-100 text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
               }`}
             >
               {isRtl ? 'شبكة محلية (LAN)' : 'Local LAN'}
@@ -96,7 +103,7 @@ export function WorkspaceConnectScreen({
             <input
               value={lanIp}
               onChange={(e) => setLanIp(e.target.value)}
-              placeholder="http://192.168.x.x:8000/api/v1"
+              placeholder="http://192.168.1.50:8100"
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs"
             />
           )}
