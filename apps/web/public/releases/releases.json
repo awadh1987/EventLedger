@@ -9,8 +9,8 @@
       "version": "3.0.0",
       "format": "PE32+ / Tauri v2 Workspace Bundle (.exe)",
       "identifier": "cloud.eventledger.desktop",
-      "size_bytes": 2970,
-      "sha256": "ec0bb3efeee61e475525bf5f95f061bc6b65670faa8af1bb97625929bfe61be2",
+      "size_bytes": 5569209,
+      "sha256": "a5568b180179b4fb67958fa52e2756d468d6a7a9c5967324439c192557afaae0",
       "url": "/releases/EventLedger-Setup-3.0.0-x64.exe",
       "download_url": "/api/v1/public/releases/download/windows",
       "built_at": "2026-11-28T16:51:29+00:00",
@@ -23,8 +23,8 @@
       "format": "Capacitor 6 Signed APK Bundle (.apk)",
       "identifier": "cloud.eventledger.mobile",
       "signed_with": "jarsigner-SHA256withRSA",
-      "size_bytes": 4953,
-      "sha256": "fb16f32e24616209d11cd390af42c8d1fdb5bb502d31a25613eeb64eaf05a60a",
+      "size_bytes": 17059015,
+      "sha256": "9c155084092407ac4e530856b97715b2b8381f781777bc217897db0aacc2c6cd",
       "url": "/releases/EventLedger-Mobile-3.0.0.apk",
       "download_url": "/api/v1/public/releases/download/android",
       "built_at": "2026-11-28T16:51:29+00:00",
@@ -34,15 +34,15 @@
   "windows": {
     "filename": "EventLedger-Setup-3.0.0-x64.exe",
     "url": "/releases/EventLedger-Setup-3.0.0-x64.exe",
-    "sha256": "ec0bb3efeee61e475525bf5f95f061bc6b65670faa8af1bb97625929bfe61be2",
-    "size_bytes": 2970,
+    "sha256": "a5568b180179b4fb67958fa52e2756d468d6a7a9c5967324439c192557afaae0",
+    "size_bytes": 5569209,
     "updated_at": "2026-11-28T17:55:00.218992+00:00"
   },
   "android": {
     "filename": "EventLedger-Mobile-3.0.0.apk",
     "url": "/releases/EventLedger-Mobile-3.0.0.apk",
-    "sha256": "fb16f32e24616209d11cd390af42c8d1fdb5bb502d31a25613eeb64eaf05a60a",
-    "size_bytes": 4953,
+    "sha256": "9c155084092407ac4e530856b97715b2b8381f781777bc217897db0aacc2c6cd",
+    "size_bytes": 17059015,
     "updated_at": "2026-11-28T17:55:00.219140+00:00"
   },
   "updated_at": "2026-11-28T17:55:00.219147+00:00"

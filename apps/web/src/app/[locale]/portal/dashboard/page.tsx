@@ -222,6 +222,9 @@ export default function ClientPortalDashboard() {
   // Contract E-Sign & Return for Amendment
   const [signatureName, setSignatureName] = useState('');
   const [contractAmendNote, setContractAmendNote] = useState('');
+  const [editingContractTerms, setEditingContractTerms] = useState(false);
+  const [contractTermsDraft, setContractTermsDraft] = useState('');
+  const isStaffUser = false;
 
   // Guest form
   const [guestName, setGuestName] = useState('');
@@ -1712,9 +1715,78 @@ export default function ClientPortalDashboard() {
                       <strong>{tr('ملاحظات التعديل:', 'Amendment Remarks:')}</strong> {contract.amendment_remarks}
                     </div>
                   )}
-                  <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-3 font-sans text-xs leading-relaxed dark:border-slate-800 dark:bg-slate-950">
-                    {isRtl ? contract.terms_ar : contract.terms_en}
-                  </pre>
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        {tr('بنود العقد والمهلة (12 ساعة)', 'Contract & Hold Terms (12 Hours)')}
+                      </span>
+                      {!contract.client_signed_at && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const raw = isRtl ? (contract.terms_ar || '') : (contract.terms_en || '');
+                            const normalized = raw
+                              .replace(/48 ساعة/g, '12 ساعة')
+                              .replace(/48-hour/gi, '12-hour')
+                              .replace(/48 hours/gi, '12 hours');
+                            setContractTermsDraft(normalized);
+                            setEditingContractTerms((prev) => !prev);
+                          }}
+                          className="rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          {editingContractTerms
+                            ? tr('إلغاء التعديل', 'Cancel Edit')
+                            : tr('تعديل البنود', 'Edit Terms')}
+                        </button>
+                      )}
+                    </div>
+                    {editingContractTerms && !contract.client_signed_at ? (
+                      <div className="space-y-2">
+                        <textarea
+                          rows={6}
+                          value={contractTermsDraft}
+                          onChange={(e) => setContractTermsDraft(e.target.value)}
+                          className="w-full rounded-xl border border-amber-500/50 bg-white p-3 text-xs leading-relaxed text-slate-900 focus:outline-none dark:bg-slate-950 dark:text-slate-100"
+                        />
+                        {isStaffUser && activeEvent && (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                runLocked(`contract-terms:${activeEvent.id}`, async () => {
+                                  setErrorMsg(null);
+                                  try {
+                                    await apiFetch(`/api/v1/events/${activeEvent.id}/contract`, {
+                                      method: 'PATCH',
+                                      body: isRtl
+                                        ? { terms_ar: contractTermsDraft }
+                                        : { terms_en: contractTermsDraft },
+                                    });
+                                    setEditingContractTerms(false);
+                                    setStatusMsg(tr('تم حفظ بنود العقد بنجاح', 'Contract terms saved'));
+                                    await loadEventScopedData(activeEvent.id);
+                                  } catch (err) {
+                                    setErrorMsg(err instanceof Error ? err.message : tr('فشل حفظ البنود', 'Failed to save terms'));
+                                  }
+                                })
+                              }
+                              className="rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3.5 py-1.5 text-xs font-bold text-slate-950 disabled:opacity-50"
+                            >
+                              {tr('حفظ البنود', 'Save Terms')}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-3 font-sans text-xs leading-relaxed dark:border-slate-800 dark:bg-slate-950">
+                        {(isRtl ? contract.terms_ar : contract.terms_en)
+                          .replace(/48 ساعة/g, '12 ساعة')
+                          .replace(/48-hour/gi, '12-hour')
+                          .replace(/48 hours/gi, '12 hours')}
+                      </pre>
+                    )}
+                  </div>
                   {contract.client_signed_at ? (
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-xs text-emerald-600 dark:text-emerald-300">
                       <div className="flex items-center gap-2">
@@ -1760,7 +1832,12 @@ export default function ClientPortalDashboard() {
                               try {
                                 await apiFetch(`/api/v1/events/${activeEvent.id}/contract`, {
                                   method: 'PATCH',
-                                  body: { status: 'RETURNED_FOR_AMENDMENT', amendment_remarks: contractAmendNote.trim() },
+                                  body: {
+                                    status: 'RETURNED_FOR_AMENDMENT',
+                                    amendment_remarks: editingContractTerms && contractTermsDraft.trim()
+                                      ? `${contractAmendNote.trim()}\n[النص المعدل المقترح]: ${contractTermsDraft.trim()}`
+                                      : contractAmendNote.trim(),
+                                  },
                                 });
                                 setContractAmendNote('');
                                 setStatusMsg(tr('تم إرسال طلب تعديل العقد لإدارة المنشأة.', 'Contract amendment request sent to venue.'));
