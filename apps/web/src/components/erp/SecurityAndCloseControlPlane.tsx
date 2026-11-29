@@ -28,6 +28,7 @@ import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SelectOrOther } from '@/components/ui/SelectOrOther';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import type { CalendarEventRow } from '@/components/erp/OutlookHallCalendar';
+import { GatePassQrModal, type GatePassPreviewData } from '@/components/security/GatePassQrModal';
 
 export type SecuritySubTab = 'READINESS' | 'PASSES' | 'DEPOSIT_CLOSE';
 
@@ -178,6 +179,9 @@ export function SecurityAndCloseControlPlane({
     vehicle_plate: '',
     remarks: '',
   });
+  const [selectedQrPass, setSelectedQrPass] = useState<GatePassPreviewData | null>(null);
+  const [tenantBrandName, setTenantBrandName] = useState<string>('');
+  const [tenantBrandLogoUrl, setTenantBrandLogoUrl] = useState<string | null>(null);
   const [passRemarksMap, setPassRemarksMap] = useState<Record<string, string>>({});
 
   // Deposit inspection & itemized deductions + close state
@@ -461,6 +465,59 @@ export function SecurityAndCloseControlPlane({
     (p) => passFilter === 'ALL' || p.clearance_status === passFilter || p.clearance_category === passFilter
   );
 
+
+  React.useEffect(() => {
+    let active = true;
+    const slugMatch = typeof window !== 'undefined' ? window.location.pathname.match(/\/t\/([^/]+)/) : null;
+    const slug = slugMatch?.[1] || 'qasralomara';
+    const apiBase = process.env.NEXT_PUBLIC_API_URL || '/api/v1';
+
+    // Immediate fallback from DOM/title while API resolves
+    if (typeof document !== 'undefined') {
+      const docTitle = document.title.split('—')[0].split('|')[0].trim();
+      if (docTitle && docTitle.toLowerCase() !== 'eventledger') {
+        setTenantBrandName((prev) => prev || docTitle);
+      }
+      const headerImg = document.querySelector('header img[src]') as HTMLImageElement | null;
+      if (headerImg?.src) {
+        setTenantBrandLogoUrl((prev) => prev || headerImg.src);
+      }
+    }
+
+    Promise.all([
+      fetch(`${apiBase}/public/tenants/${encodeURIComponent(slug)}`, { headers: { 'X-Tenant-Slug': slug } })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`${apiBase}/public/venue/media`, { headers: { 'X-Tenant-Slug': slug } })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]).then(([tenantData, mediaData]) => {
+      if (!active) return;
+      const name =
+        tenantData?.name ||
+        mediaData?.venue_name ||
+        '';
+      const rawLogo =
+        mediaData?.profile_media?.logo_dark_url ||
+        mediaData?.profile_media?.logo_light_url ||
+        mediaData?.profile_media?.owner_avatar_url ||
+        tenantData?.branding?.logoDarkUrl ||
+        tenantData?.branding?.logoLightUrl ||
+        tenantData?.branding?.faviconUrl ||
+        null;
+      const resolvedLogo =
+        rawLogo && typeof window !== 'undefined' && rawLogo.startsWith('/')
+          ? `${window.location.origin}${rawLogo}`
+          : rawLogo;
+
+      if (name) setTenantBrandName(name);
+      if (resolvedLogo) setTenantBrandLogoUrl(resolvedLogo);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, []);
   return (
     <SpotlightCard className="space-y-5 text-start">
       {/* Header + Event Selector */}
@@ -769,7 +826,25 @@ export function SecurityAndCloseControlPlane({
                 headerEn: 'QR / Clearance',
                 render: (p) => (
                   <div className="space-y-1">
-                    <div dir="ltr" className="font-mono text-[11px]">{p.qr_token}</div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedQrPass({
+                          qrToken: p.qr_token,
+                          holderName: p.holder_name,
+                          passType: p.clearance_category,
+                          status: p.clearance_status,
+                          eventCode: secData?.event?.event_code,
+                          brandName: tenantBrandName,
+                          brandLogoUrl: tenantBrandLogoUrl,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[11px] text-amber-300 hover:bg-amber-500/20"
+                      title={tr('عرض رمز QR', 'Show QR Code')}
+                    >
+                      <span>▣</span>
+                      <span dir="ltr">{p.qr_token}</span>
+                    </button>
                     <span className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-bold ${CLEARANCE_STYLE[p.clearance_status] || ''}`}>
                       {p.clearance_status}{p.is_checked_in ? ' · ✓' : ''}
                     </span>
@@ -822,6 +897,23 @@ export function SecurityAndCloseControlPlane({
                     >
                       {tr('واتساب', 'WhatsApp')}
                     </a>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedQrPass({
+                          qrToken: p.qr_token,
+                          holderName: p.holder_name,
+                          passType: p.clearance_category,
+                          status: p.clearance_status,
+                          eventCode: secData?.event?.event_code,
+                          brandName: tenantBrandName,
+                          brandLogoUrl: tenantBrandLogoUrl,
+                        })
+                      }
+                      className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] font-bold text-amber-300 hover:bg-amber-500/20"
+                    >
+                      {tr('رمز QR', 'QR Code')}
+                    </button>
                   </div>
                 ),
               },
@@ -829,6 +921,14 @@ export function SecurityAndCloseControlPlane({
           />
         </div>
       )}
+
+      <GatePassQrModal
+        pass={selectedQrPass}
+        locale={isRtl ? 'ar' : 'en'}
+        brandName={tenantBrandName}
+        brandLogoUrl={tenantBrandLogoUrl}
+        onClose={() => setSelectedQrPass(null)}
+      />
 
       {/* SUBTAB 3: SECURITY DEPOSIT & CLOSE OPERATION */}
       {subTab === 'DEPOSIT_CLOSE' && depData && (
