@@ -9,8 +9,8 @@
       "version": "3.0.0",
       "format": "NSIS x64 Installer / Tauri v2 (.exe)",
       "identifier": "cloud.eventledger.desktop",
-      "size_bytes": 5569209,
-      "sha256": "a5568b180179b4fb67958fa52e2756d468d6a7a9c5967324439c192557afaae0",
+      "size_bytes": 27554695,
+      "sha256": "f5c11897b9f6d511f1b9cb321f4cebb6900d0e999dbf803515be3bebd1196a7e",
       "url": "/releases/EventLedger-Setup-3.0.0-x64.exe",
       "download_url": "/api/v1/public/releases/download/windows",
       "built_at": "2026-11-28T16:51:29+00:00",
@@ -23,8 +23,8 @@
       "format": "Capacitor Signed Release APK (.apk)",
       "identifier": "cloud.eventledger.mobile",
       "signed_with": "apksigner-v2-v3",
-      "size_bytes": 17127926,
-      "sha256": "686f726a972cde33aea3d09dc2fd119b30486c896ea707a32b04cc1b7ea73c87",
+      "size_bytes": 39000566,
+      "sha256": "e79bdfd4de67466a8fc45a4366ac240206382758e310c9e8974b73676ddce34c",
       "url": "/releases/EventLedger-Mobile-3.0.0.apk",
       "download_url": "/api/v1/public/releases/download/android",
       "built_at": "2026-11-28T16:51:29+00:00",
@@ -34,16 +34,16 @@
   "windows": {
     "filename": "EventLedger-Setup-3.0.0-x64.exe",
     "url": "/releases/EventLedger-Setup-3.0.0-x64.exe",
-    "sha256": "a5568b180179b4fb67958fa52e2756d468d6a7a9c5967324439c192557afaae0",
-    "size_bytes": 5569209,
-    "updated_at": "2026-11-29T22:10:46.642236+00:00"
+    "sha256": "f5c11897b9f6d511f1b9cb321f4cebb6900d0e999dbf803515be3bebd1196a7e",
+    "size_bytes": 27554695,
+    "updated_at": "2026-11-29T23:06:09.485645+00:00"
   },
   "android": {
     "filename": "EventLedger-Mobile-3.0.0.apk",
     "url": "/releases/EventLedger-Mobile-3.0.0.apk",
-    "sha256": "686f726a972cde33aea3d09dc2fd119b30486c896ea707a32b04cc1b7ea73c87",
-    "size_bytes": 17127926,
-    "updated_at": "2026-11-29T22:10:46.642236+00:00"
+    "sha256": "e79bdfd4de67466a8fc45a4366ac240206382758e310c9e8974b73676ddce34c",
+    "size_bytes": 39000566,
+    "updated_at": "2026-11-29T23:06:09.485645+00:00"
   },
-  "updated_at": "2026-11-29T22:10:46.642236+00:00"
+  "updated_at": "2026-11-29T23:06:09.485645+00:00"
 }
