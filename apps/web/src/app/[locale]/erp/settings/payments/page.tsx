@@ -230,6 +230,7 @@ export default function TenantPaymentSettingsPage() {
         await apiFetch('/api/v1/erp/settings/payment-instructions', {
           method: 'PUT',
           body: {
+            currency,
             general_instructions_ar: generalAr,
             general_instructions_en: generalEn,
             default_security_deposit: Math.max(0, Number(defaultDeposit) || 0),
@@ -412,6 +413,20 @@ export default function TenantPaymentSettingsPage() {
             </div>
             <div className="flex flex-col justify-between gap-2">
               <div>
+                <div>
+                  <label className="block text-xs font-semibold">
+                    {tr('عملة المنشأة (UAS / YER / SAR)', 'Tenant Currency (UAS / YER / SAR)')}
+                  </label>
+                  <select
+                    value={['UAS', 'YER', 'SAR'].includes(currency) ? currency : 'YER'}
+                    onChange={(e) => setCurrency(e.target.value)}
+                    className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="YER">YER — {tr('ريال يمني', 'Yemeni Rial')}</option>
+                    <option value="SAR">SAR — {tr('ريال سعودي', 'Saudi Riyal')}</option>
+                    <option value="UAS">UAS</option>
+                  </select>
+                </div>
                 <label className={labelCls}>
                   {tr(`مبلغ تأمين الأضرار الافتراضي (${currency})`, `Default Security Deposit (${currency})`)}
                 </label>

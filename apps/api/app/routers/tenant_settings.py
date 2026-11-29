@@ -950,6 +950,7 @@ class UpdatePaymentInstructionsBody(BaseModel):
     general_instructions_ar: Optional[str] = Field(default=None, max_length=2000)
     general_instructions_en: Optional[str] = Field(default=None, max_length=2000)
     default_security_deposit: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    currency: Optional[str] = Field(default=None, min_length=2, max_length=10)
 
 
 class UpdatePricingRuleBody(BaseModel):
@@ -1027,6 +1028,12 @@ async def update_tenant_payment_instructions(
         s["payment_general_instructions_ar"] = body.general_instructions_ar.strip()
     if body.general_instructions_en is not None:
         s["payment_general_instructions_en"] = body.general_instructions_en.strip()
+    prev_currency = tenant.currency
+    if body.currency is not None:
+        cur = body.currency.strip().upper()
+        if cur not in {"UAS", "YER", "SAR"}:
+            raise HTTPException(status_code=400, detail="Unsupported currency. Allowed: UAS, YER, SAR")
+        tenant.currency = cur
     if body.default_security_deposit is not None:
         s["defaultSecurityDeposit"] = float(body.default_security_deposit)
     tenant.settings = s
@@ -1036,6 +1043,8 @@ async def update_tenant_payment_instructions(
             actor_id=auth.user.id,
             action="TENANT_PAYMENT_INSTRUCTIONS_UPDATED",
             new_value={
+                "currency": tenant.currency,
+                "previous_currency": prev_currency,
                 "general_instructions_ar": s.get("payment_general_instructions_ar"),
                 "general_instructions_en": s.get("payment_general_instructions_en"),
                 "defaultSecurityDeposit": s.get("defaultSecurityDeposit"),
