@@ -1,3 +1,4 @@
+import { beginActionProgress } from './action-progress';
 const TOKEN_KEY = 'el_access_token';
 const ALT_TOKEN_KEY = 'eventledger_token';
 const SLUG_KEY = 'el_tenant_slug';
@@ -281,11 +282,22 @@ export function notifyBackendLogoutBestEffort(): void {
   if (slug) {
     headers['X-Tenant-Slug'] = slug;
   }
-  fetch(`${getApiBaseUrl()}/auth/logout`, {
+  (async () => {
+    const __m = String('POST').toUpperCase();
+    const __stop = typeof window !== 'undefined' && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(__m)
+      ? beginActionProgress({
+          titleAr: 'جاري تنفيذ العملية...',
+          titleEn: 'Running action...',
+          detailAr: 'جاري حفظ البيانات وإرسال التحديثات',
+          detailEn: 'Saving changes and sending updates',
+        })
+      : null;
+    try { return await fetch(`${getApiBaseUrl()}/auth/logout`, {
     method: 'POST',
     headers,
     keepalive: true,
-  }).catch(() => undefined);
+  }); } finally { __stop?.(); }
+  })().catch(() => undefined);
 }
 
 export function isNativeBuild(): boolean {

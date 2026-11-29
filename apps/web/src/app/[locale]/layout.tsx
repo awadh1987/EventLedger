@@ -1,3 +1,4 @@
+import { GlobalActionProgressModal } from '@/components/ui/GlobalActionProgressModal';
 import React from 'react';
 import arMessages from '@/messages/ar.json';
 import enMessages from '@/messages/en.json';
