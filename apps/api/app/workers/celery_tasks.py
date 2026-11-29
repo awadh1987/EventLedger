@@ -27,8 +27,9 @@ celery_app.conf.beat_schedule = {
 }
 
 
-async def _expire_hold_async(event_id_str: str) -> str:
+async def _expire_hold_async(event_id_str: str, hold_hours: int = 12) -> str:
     event_id = uuid.UUID(event_id_str)
+    effective_hours = max(1, int(hold_hours or 12))
     async with AsyncSessionLocal() as db:
         ev = (await db.execute(select(Event).where(Event.id == event_id))).scalar_one_or_none()
         if not ev or ev.status != EventStatus.HOLD_48H:
@@ -64,7 +65,7 @@ async def _expire_hold_async(event_id_str: str) -> str:
                     tenant_id=ev.tenant_id,
                     user_id=ev.primary_client_id,
                     entry_id=accrual_je.id,
-                    reason="48h unpaid hold expired",
+                    reason=f"{effective_hours}h unpaid hold expired",
                 )
             inv.status = InvoiceStatus.VOIDED
 
@@ -77,9 +78,9 @@ async def _expire_hold_async(event_id_str: str) -> str:
                 ev.tenant_id,
                 title=f"انتهاء مهلة الحجز المؤقت · {ev.event_code}" if lang == "ar" else f"Provisional Hold Expired · {ev.event_code}",
                 content=(
-                    f"تم إلغاء الحجز المؤقت {ev.event_code} لانتهاء مهلة الـ 48 ساعة دون سداد دفعة التأكيد."
+                    f"تم إلغاء الحجز المؤقت {ev.event_code} لانتهاء مهلة الـ {effective_hours} ساعة دون سداد دفعة التأكيد."
                     if lang == "ar"
-                    else f"Provisional hold {ev.event_code} was cancelled automatically after 48 hours without deposit settlement."
+                    else f"Provisional hold {ev.event_code} was cancelled automatically after {effective_hours} hours without deposit settlement."
                 ),
                 category="HOLD_EXPIRED",
                 template_key="HOLD_EXPIRED_48H",
@@ -97,7 +98,7 @@ async def _expire_hold_async(event_id_str: str) -> str:
                 db,
                 tenant,
                 title=f"انتهاء مهلة حجز مؤقت · {ev.event_code}",
-                content=f"تم إلغاء الحجز المؤقت {ev.event_code} تلقائياً لانتهاء مهلة الـ 48 ساعة.",
+                content=f"تم إلغاء الحجز المؤقت {ev.event_code} تلقائياً لانتهاء مهلة الـ {effective_hours} ساعة.",
                 category="HOLD_EXPIRED",
                 template_key="HOLD_EXPIRED_48H",
                 event_id=ev.id,
@@ -115,10 +116,11 @@ async def sweep_overdue_48h_holds_async() -> dict:
     skipped_paid = 0
     async with AsyncSessionLocal() as db:
         tenants = (await db.execute(select(Tenant).where(Tenant.is_active == True))).scalars().all()  # noqa: E712
-        overdue_ids: list[str] = []
+        overdue_items: list[tuple[str, int]] = []
         for t in tenants:
-            hold_hours = int((t.settings or {}).get("holdExpiryHours", 48) or 48) if isinstance(t.settings, dict) else 48
-            cutoff = now - timedelta(hours=max(1, hold_hours))
+            hold_hours = int((t.settings or {}).get("holdExpiryHours", 12) or 12) if isinstance(t.settings, dict) else 12
+            eff_h = max(1, hold_hours)
+            cutoff = now - timedelta(hours=eff_h)
             rows = (
                 await db.execute(
                     select(Event.id).where(
@@ -129,10 +131,10 @@ async def sweep_overdue_48h_holds_async() -> dict:
                 )
             ).scalars().all()
             for eid in rows:
-                overdue_ids.append(str(eid))
-    for eid_str in overdue_ids:
+                overdue_items.append((str(eid), eff_h))
+    for eid_str, eff_h in overdue_items:
         checked += 1
-        outcome = await _expire_hold_async(eid_str)
+        outcome = await _expire_hold_async(eid_str, hold_hours=eff_h)
         if outcome == "EXPIRED_AND_CANCELLED":
             expired += 1
         elif outcome == "PAID_OR_UNDER_REVIEW":

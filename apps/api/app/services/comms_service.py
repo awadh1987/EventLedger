@@ -51,11 +51,11 @@ DEFAULT_TENANT_TEMPLATES: dict[str, dict[str, str]] = {
         "title_en": "Provisional Hold Created · {event_code}",
         "body_ar": (
             "تم تسجيل حجزك رقم {event_code} في {venue_name} ({hall_name}) بتاريخ {start_time}.\n"
-            "الإجمالي: {total_amount} {currency}. صلاحية الحجز المؤقت 48 ساعة حتى سداد دفعة التأكيد."
+            "الإجمالي: {total_amount} {currency}. صلاحية الحجز المؤقت 12 ساعة حتى سداد دفعة التأكيد."
         ),
         "body_en": (
             "Your booking {event_code} at {venue_name} ({hall_name}) on {start_time} is reserved on a 48-hour hold.\n"
-            "Total: {total_amount} {currency}. Please upload your deposit receipt within 48 hours."
+            "Total: {total_amount} {currency}. Please upload your deposit receipt within 12 hours."
         ),
     },
     "BOOKING_CREATED_STAFF": {
@@ -93,20 +93,20 @@ DEFAULT_TENANT_TEMPLATES: dict[str, dict[str, str]] = {
         "body_en": "Your password reset code for {brand_name} is: {otp_code} (valid for 5 minutes).",
     },
     "HOLD_REMINDER_48H": {
-        "label_ar": "تذكير مهلة الـ 48 ساعة",
-        "label_en": "48h Provisional Hold Reminder",
+        "label_ar": "تذكير مهلة الـ 12 ساعة",
+        "label_en": "12h Provisional Hold Reminder",
         "title_ar": "تذكير مهلة تثبيت الحجز · {event_code}",
-        "title_en": "48h Hold Reminder · {event_code}",
-        "body_ar": "تنبيه: يرجى سداد ورفع إيصال دفعة التأكيد للحجز {event_code} قبل انتهاء مهلة الـ 48 ساعة.",
-        "body_en": "Reminder: Please settle and upload your confirmation deposit receipt for {event_code} before the 48-hour hold expires.",
+        "title_en": "12h Hold Reminder · {event_code}",
+        "body_ar": "تنبيه: يرجى سداد ورفع إيصال دفعة التأكيد للحجز {event_code} قبل انتهاء مهلة الـ 12 ساعة.",
+        "body_en": "Reminder: Please settle and upload your confirmation deposit receipt for {event_code} before the 12-hour hold expires.",
     },
     "HOLD_EXPIRED_48H": {
-        "label_ar": "انتهاء مهلة الـ 48 ساعة",
-        "label_en": "48h Provisional Hold Expired",
+        "label_ar": "انتهاء مهلة الـ 12 ساعة",
+        "label_en": "12h Provisional Hold Expired",
         "title_ar": "انتهاء مهلة الحجز المؤقت · {event_code}",
         "title_en": "Provisional Hold Expired · {event_code}",
-        "body_ar": "تم إلغاء الحجز المؤقت {event_code} تلقائياً لانتهاء مهلة الـ 48 ساعة دون سداد دفعة التأكيد.",
-        "body_en": "Provisional hold {event_code} expired automatically after 48 hours without deposit settlement.",
+        "body_ar": "تم إلغاء الحجز المؤقت {event_code} تلقائياً لانتهاء مهلة الـ 12 ساعة دون سداد دفعة التأكيد.",
+        "body_en": "Provisional hold {event_code} expired automatically after 12 hours without deposit settlement.",
     },
     "PAYMENT_RECEIPT_UPLOADED": {
         "label_ar": "رفع إيصال دفع للمراجعة",
@@ -1740,6 +1740,12 @@ class CommsService:
         reminded_holds = 0
         reminded_events = 0
 
+        hold_hours = (
+            int((tenant.settings or {}).get("holdExpiryHours", 12) or 12)
+            if isinstance(tenant.settings, dict)
+            else 12
+        )
+        reminder_threshold_hours = max(1.0, float(hold_hours) * 0.5)
         holds = (
             await db.execute(
                 select(Event).where(Event.tenant_id == tenant.id, Event.status == EventStatus.HOLD_48H)
@@ -1747,7 +1753,7 @@ class CommsService:
         ).scalars().all()
         for ev in holds:
             age_hours = (now - ev.created_at).total_seconds() / 3600.0
-            if age_hours < 18.0:
+            if age_hours < reminder_threshold_hours:
                 continue
             already = (
                 await db.execute(
@@ -1768,10 +1774,10 @@ class CommsService:
                 t_cfg.templates_json,
                 "HOLD_REMINDER_48H",
                 lang,
-                f"48h Hold Reminder · {ev.event_code}",
+                f"{hold_hours}h Hold Reminder · {ev.event_code}",
                 "",
                 None,
-                {"event_code": ev.event_code, "venue_name": _localized_name(tenant.name, lang)},
+                {"event_code": ev.event_code, "venue_name": _localized_name(tenant.name, lang), "hold_hours": hold_hours},
             )
             await CommsService.notify_and_whatsapp(
                 db,

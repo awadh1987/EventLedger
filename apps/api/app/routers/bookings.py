@@ -778,8 +778,8 @@ async def _execute_booking_hold(
         tenant_id=tenant.id,
         event_id=event.id,
         contract_number=f"CTR-{event_code}",
-        terms_ar="يلتزم الطرف الثاني بسداد دفعة التأكيد خلال 48 ساعة لتثبيت الحجز نهائياً، ويُسترد مبلغ التأمين بعد فحص القاعة.",
-        terms_en="Second Party agrees to pay the 50% confirmation deposit within 48 hours. Security deposit is refunded post-inspection.",
+        terms_ar="يلتزم الطرف الثاني بسداد دفعة التأكيد خلال 12 ساعة لتثبيت الحجز نهائياً، ويُسترد مبلغ التأمين بعد فحص القاعة.",
+        terms_en="Second Party agrees to pay the 50% confirmation deposit within 12 hours. Security deposit is refunded post-inspection.",
     )
     db.add(contract)
     await db.flush()
@@ -879,7 +879,7 @@ async def _execute_booking_hold(
     )
     await db.commit()
 
-    # Schedule Redis TTL + Celery 48h auto-expiry without blocking if broker is offline
+    # Schedule Redis TTL + Celery hold auto-expiry without blocking if broker is offline
     try:
         import redis.asyncio as aioredis
         from app.workers.celery_tasks import expire_unpaid_48h_hold
@@ -888,8 +888,8 @@ async def _execute_booking_hold(
         await r.setex(f"hold:event:{event.id}", 12 * 3600, event_code)
         await r.aclose()
         expire_unpaid_48h_hold.apply_async(args=[str(event.id)], countdown=12 * 3600, retry=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to schedule hold expiry task for event %s: %s", event.id, exc)
 
     return {
         "event_id": str(event.id),
