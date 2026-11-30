@@ -9,13 +9,13 @@
       "version": "3.0.0",
       "format": "NSIS x64 Installer / Tauri v2 (.exe)",
       "identifier": "cloud.eventledger.desktop",
-      "size_bytes": 5558068,
-      "sha256": "3dc55f274426b31ae99f3e48bd0373092257aa58f0297fe13ca8de8df397c334",
+      "size_bytes": 5559743,
+      "sha256": "a9bfb6e6c0a02df3c17d1afc5beb1fac87b8c8d8b6ffa6e9c0f9ace329c68fe1",
       "url": "/releases/EventLedger-Setup-3.0.0-x64.exe",
       "download_url": "/api/v1/public/releases/download/windows",
       "built_at": "2026-11-28T16:51:29+00:00",
       "packaging_note": "Tauri v2 NSIS x64 installer using system WebView2.",
-      "updated_at": "2026-11-30T00:02:47.016552+00:00"
+      "updated_at": "2026-11-30T00:23:28.045312+00:00"
     },
     "android": {
       "platform": "android",
@@ -30,7 +30,7 @@
       "download_url": "/api/v1/public/releases/download/android",
       "built_at": "2026-11-28T16:51:29+00:00",
       "packaging_note": "Zipaligned and signed Capacitor release APK with ML Kit scanner.",
-      "updated_at": "2026-11-30T00:02:47.016552+00:00"
+      "updated_at": "2026-11-30T00:23:28.045312+00:00"
     }
   },
   "windows": {
@@ -47,5 +47,5 @@
     "size_bytes": 39000566,
     "updated_at": "2026-11-29T23:06:09.485645+00:00"
   },
-  "updated_at": "2026-11-30T00:02:47.016552+00:00"
+  "updated_at": "2026-11-30T00:23:28.045312+00:00"
 }
