@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">EventLedger</string>
+    <string name="title_activity_main">EventLedger</string>
+    <string name="package_name">cloud.eventledger.mobile</string>
+    <string name="custom_url_scheme">cloud.eventledger.mobile</string>
+</resources>
