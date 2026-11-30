@@ -3,6 +3,10 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, Download, Laptop, ShieldCheck, Smartphone } from 'lucide-react';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
+import { apiFetch, getApiBaseUrl } import { isNativeBuild } from '@/lib/api';
+import React, { useEffect, useState } from 'react';
+import { Check, Copy, Download, Laptop, ShieldCheck, Smartphone } from 'lucide-react';
+import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, getApiBaseUrl } from '@/lib/api';
 
 interface ArtifactMeta {
@@ -45,6 +49,15 @@ export function NativeAppDownloadsSection({
   tenantSlug?: string | null;
   tenantName?: string | null;
 }) {
+  const isNativeRuntime =
+    isNativeBuild() ||
+    (typeof window !== 'undefined' &&
+      Boolean(
+        (window as unknown as { __TAURI_INTERNALS__?: unknown; Capacitor?: unknown }).__TAURI_INTERNALS__ ||
+          (window as unknown as { __TAURI_INTERNALS__?: unknown; Capacitor?: unknown }).Capacitor
+      ));
+  if (isNativeRuntime) return null;
+
   const isRtl = locale === 'ar';
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
   const cleanSlug = (tenantSlug || '').trim().toLowerCase();
