@@ -13,6 +13,7 @@ from app.models.base import RecordLifecycle
 from app.models.events import Event, EventStatus
 from app.models.tenant import Tenant
 from app.models.venue import Hall, PricingRule
+from app.services.hold_policy_service import filter_active_blocking_events
 
 
 class AvailabilityService:
@@ -198,6 +199,8 @@ class AvailabilityService:
                 )
             )
         ).scalars().all()
+        tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
+        candidates = await filter_active_blocking_events(db, tenant, candidates)
 
         ev_halls_map = await AvailabilityService.load_event_hall_ids_map(db, tenant_id, candidates, active_halls)
         target_set = set(target_hall_ids)

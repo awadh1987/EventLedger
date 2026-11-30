@@ -50,7 +50,7 @@ export function ResponsiveDataList<T extends { id: string }>({
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
             {data.map((row) => (
-              <tr key={row.id} className="transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+              <tr key={row.id} className="transition-colors hover:bg-amber-500/[0.04] dark:hover:bg-[var(--brand-primary,#D4AF37)]/[0.05]">
                 {columns.map((c) => (
                   <td key={c.key} className="px-4 py-3 align-top">
                     {c.render(row)}

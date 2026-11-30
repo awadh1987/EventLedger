@@ -9,6 +9,7 @@ import {
   Edit3,
   FileDown,
   Globe,
+  History,
   KeyRound,
   Landmark,
   Loader2,
@@ -30,6 +31,7 @@ import {
 } from 'lucide-react';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { useNavigationHistory } from '@/components/navigation/NavigationHistoryProvider';
+import { UserProfileSettingsPanel } from '@/components/profile/UserProfileSettingsPanel';
 import { BackButton } from '@/components/ui/BackButton';
 import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { ModalOverlay } from '@/components/ui/ModalOverlay';
@@ -43,13 +45,16 @@ import type {
   CommunicationLogItem,
   CommunicationLogsSummary,
   CommunicationSettingsRecord,
+  EntitlementCatalogResponse,
+  EntitlementSnapshot,
   PaymentMethodRecord,
+  PlatformAuditLogItem,
   PlatformInvoiceRecord,
   StaffRole,
   SubscriptionTier,
 } from '@/lib/types';
 
-type AdminTab = 'TENANTS' | 'GOVERNANCE' | 'USERS' | 'PAYMENTS' | 'COMMUNICATIONS';
+type AdminTab = 'TENANTS' | 'GOVERNANCE' | 'USERS' | 'PAYMENTS' | 'COMMUNICATIONS' | 'AUDIT_LOGS' | 'PROFILE';
 
 interface AdminTenantRow {
   id: string;
@@ -131,7 +136,15 @@ export default function SuperAdminConsolePage() {
   useEffect(() => {
     if (!currentSearch) return;
     const t = new URLSearchParams(currentSearch).get('tab');
-    if (t === 'TENANTS' || t === 'GOVERNANCE' || t === 'USERS' || t === 'PAYMENTS' || t === 'COMMUNICATIONS') {
+    if (
+      t === 'TENANTS' ||
+      t === 'GOVERNANCE' ||
+      t === 'USERS' ||
+      t === 'PAYMENTS' ||
+      t === 'COMMUNICATIONS' ||
+      t === 'AUDIT_LOGS' ||
+      t === 'PROFILE'
+    ) {
       setActiveTab(t);
     }
   }, [currentSearch]);
@@ -241,8 +254,195 @@ export default function SuperAdminConsolePage() {
   const [resetTenant, setResetTenant] = useState<AdminTenantRow | null>(null);
   const [ownerNewPassword, setOwnerNewPassword] = useState('');
 
+  // Entitlements & Quota Override Drawer/Modal + Audit Viewer
+  const [entitlementCatalog, setEntitlementCatalog] = useState<EntitlementCatalogResponse | null>(null);
+  const [entitlementTenant, setEntitlementTenant] = useState<AdminTenantRow | null>(null);
+  const [entitlementSnap, setEntitlementSnap] = useState<
+    (EntitlementSnapshot & { recent_audit_logs?: PlatformAuditLogItem[] }) | null
+  >(null);
+  const [entitlementForm, setEntitlementForm] = useState<{
+    subscription_tier: SubscriptionTier;
+    subscription_status: 'TRIAL' | 'ACTIVE' | 'SUSPENDED';
+    billing_currency: 'USD' | 'SAR' | 'YER';
+    custom_monthly_price: string;
+    clear_custom_monthly_price: boolean;
+    grace_ends_at: string;
+    clear_grace_ends_at: boolean;
+    reset_to_tier_defaults: boolean;
+    quota_overrides: {
+      max_halls: string;
+      max_staff_users: string;
+      max_monthly_bookings: string;
+      monthly_whatsapp_quota: string;
+    };
+    feature_overrides: Record<string, '' | 'true' | 'false'>;
+    reason: string;
+  }>({
+    subscription_tier: 'PRO',
+    subscription_status: 'ACTIVE',
+    billing_currency: 'USD',
+    custom_monthly_price: '',
+    clear_custom_monthly_price: false,
+    grace_ends_at: '',
+    clear_grace_ends_at: false,
+    reset_to_tier_defaults: false,
+    quota_overrides: {
+      max_halls: '',
+      max_staff_users: '',
+      max_monthly_bookings: '',
+      monthly_whatsapp_quota: '',
+    },
+    feature_overrides: {},
+    reason: '',
+  });
+  const [auditLogs, setAuditLogs] = useState<PlatformAuditLogItem[]>([]);
+  const [auditTenantFilter, setAuditTenantFilter] = useState<string>('ALL');
+  const [auditActionFilter, setAuditActionFilter] = useState<string>('');
+
+  const loadAuditLogs = useCallback(async () => {
+    if (!getAccessToken(null, 'PLATFORM')) return;
+    try {
+      const qs = new URLSearchParams({ limit: '100' });
+      if (auditTenantFilter && auditTenantFilter !== 'ALL') qs.set('tenant_id', auditTenantFilter);
+      if (auditActionFilter.trim()) qs.set('action', auditActionFilter.trim().toUpperCase());
+      const res = await apiFetch<{ items: PlatformAuditLogItem[] }>(
+        `/api/v1/admin/audit-logs?${qs.toString()}`,
+        { realmOverride: 'PLATFORM' }
+      );
+      setAuditLogs(res.items || []);
+    } catch {
+      // ignore if temporarily unavailable
+    }
+  }, [auditActionFilter, auditTenantFilter]);
+
+  useEffect(() => {
+    if (activeTab === 'AUDIT_LOGS') {
+      void loadAuditLogs();
+    }
+  }, [activeTab, loadAuditLogs]);
+
+  const openEntitlementModal = (tenantRow: AdminTenantRow) =>
+    runLocked(`entitlements-open:${tenantRow.id}`, async () => {
+      setError(null);
+      try {
+        const [catalog, snap] = await Promise.all([
+          entitlementCatalog
+            ? Promise.resolve(entitlementCatalog)
+            : apiFetch<EntitlementCatalogResponse>('/api/v1/admin/entitlements/catalog', { realmOverride: 'PLATFORM' }),
+          apiFetch<EntitlementSnapshot & { recent_audit_logs?: PlatformAuditLogItem[] }>(
+            `/api/v1/admin/tenants/${tenantRow.id}/entitlements`,
+            { realmOverride: 'PLATFORM' }
+          ),
+        ]);
+        setEntitlementCatalog(catalog);
+        setEntitlementTenant(tenantRow);
+        setEntitlementSnap(snap);
+
+        const featMap: Record<string, '' | 'true' | 'false'> = {};
+        for (const key of Object.keys(catalog.feature_descriptions || {})) {
+          const ov = snap.feature_overrides?.[key];
+          featMap[key] = ov === true ? 'true' : ov === false ? 'false' : '';
+        }
+
+        setEntitlementForm({
+          subscription_tier: (snap.subscription_tier as SubscriptionTier) || tenantRow.subscription_tier,
+          subscription_status:
+            snap.subscription_status === 'TRIAL' || snap.subscription_status === 'SUSPENDED'
+              ? snap.subscription_status
+              : 'ACTIVE',
+          billing_currency:
+            snap.billing_currency === 'SAR' || snap.billing_currency === 'YER' ? snap.billing_currency : 'USD',
+          custom_monthly_price: snap.custom_monthly_price != null ? String(snap.custom_monthly_price) : '',
+          clear_custom_monthly_price: false,
+          grace_ends_at: snap.grace_ends_at ? snap.grace_ends_at.slice(0, 10) : '',
+          clear_grace_ends_at: false,
+          reset_to_tier_defaults: false,
+          quota_overrides: {
+            max_halls: snap.quota_overrides?.max_halls != null ? String(snap.quota_overrides.max_halls) : '',
+            max_staff_users:
+              snap.quota_overrides?.max_staff_users != null ? String(snap.quota_overrides.max_staff_users) : '',
+            max_monthly_bookings:
+              snap.quota_overrides?.max_monthly_bookings != null
+                ? String(snap.quota_overrides.max_monthly_bookings)
+                : '',
+            monthly_whatsapp_quota:
+              snap.quota_overrides?.monthly_whatsapp_quota != null
+                ? String(snap.quota_overrides.monthly_whatsapp_quota)
+                : '',
+          },
+          feature_overrides: featMap,
+          reason: '',
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('تعذر تحميل الحصص والصلاحيات', 'Failed to load tenant entitlements'));
+      }
+    });
+
+  const saveEntitlementOverrides = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!entitlementTenant) return;
+    if (entitlementForm.reason.trim().length < 5) {
+      setError(tr('يجب إدخال سبب واضح لا يقل عن 5 أحرف لتوثيق التعديل في السجل.', 'Please enter a reason (min 5 chars) for audit logging.'));
+      return;
+    }
+    return runLocked(`entitlements-save:${entitlementTenant.id}`, async () => {
+      setError(null);
+      try {
+        const parseOptInt = (raw: string): number | null => {
+          const clean = raw.trim();
+          if (!clean) return null;
+          const n = Number.parseInt(clean, 10);
+          return Number.isFinite(n) && n >= 0 ? n : null;
+        };
+        const featOverridesPayload: Record<string, boolean | null> = {};
+        for (const [k, v] of Object.entries(entitlementForm.feature_overrides)) {
+          featOverridesPayload[k] = v === 'true' ? true : v === 'false' ? false : null;
+        }
+        const priceNum = entitlementForm.custom_monthly_price.trim()
+          ? Number(entitlementForm.custom_monthly_price)
+          : null;
+
+        await apiFetch(`/api/v1/admin/tenants/${entitlementTenant.id}/entitlements`, {
+          method: 'PUT',
+          realmOverride: 'PLATFORM',
+          body: {
+            subscription_tier: entitlementForm.subscription_tier,
+            subscription_status: entitlementForm.subscription_status,
+            billing_currency: entitlementForm.billing_currency,
+            reset_to_tier_defaults: entitlementForm.reset_to_tier_defaults,
+            clear_custom_monthly_price: entitlementForm.clear_custom_monthly_price,
+            custom_monthly_price:
+              !entitlementForm.clear_custom_monthly_price && priceNum != null && Number.isFinite(priceNum)
+                ? priceNum
+                : undefined,
+            clear_grace_ends_at: entitlementForm.clear_grace_ends_at,
+            grace_ends_at:
+              !entitlementForm.clear_grace_ends_at && entitlementForm.grace_ends_at.trim()
+                ? `${entitlementForm.grace_ends_at.trim()}T23:59:59Z`
+                : undefined,
+            quota_overrides: {
+              max_halls: parseOptInt(entitlementForm.quota_overrides.max_halls),
+              max_staff_users: parseOptInt(entitlementForm.quota_overrides.max_staff_users),
+              max_monthly_bookings: parseOptInt(entitlementForm.quota_overrides.max_monthly_bookings),
+              monthly_whatsapp_quota: parseOptInt(entitlementForm.quota_overrides.monthly_whatsapp_quota),
+            },
+            feature_overrides: featOverridesPayload,
+            reason: entitlementForm.reason.trim(),
+          },
+        });
+        setNotice(tr(`تم حفظ الحصص والاستثناءات لمنشأة /${entitlementTenant.slug} وتوثيقها في السجل.`, `Saved entitlement overrides for /${entitlementTenant.slug}.`));
+        setEntitlementTenant(null);
+        setEntitlementSnap(null);
+        await load();
+        if (activeTab === 'AUDIT_LOGS') await loadAuditLogs();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('فشل حفظ الاستثناءات', 'Failed to update entitlements'));
+      }
+    });
+  };
+
   const load = useCallback(async () => {
-    if (!getAccessToken()) {
+    if (!getAccessToken(null, 'PLATFORM')) {
       setError('Super-admin access required');
       return;
     }
@@ -817,6 +1017,8 @@ export default function SuperAdminConsolePage() {
             { id: 'USERS', labelAr: 'مستخدمو المنصة والمستأجرون', labelEn: 'Cross-Tenant Users' },
             { id: 'PAYMENTS', labelAr: 'طرق دفع وفوترة المنصة', labelEn: 'Platform Payments & Billing' },
             { id: 'COMMUNICATIONS', labelAr: 'بوابات التواصل والسجلات', labelEn: 'Platform Comms & Logs' },
+            { id: 'AUDIT_LOGS', labelAr: 'سجل التدقيق السيادي', labelEn: 'Platform Audit Logs' },
+            { id: 'PROFILE', labelAr: 'ملفي الشخصي والأمان', labelEn: 'My Profile & Security' },
           ] as { id: AdminTab; labelAr: string; labelEn: string }[]).map((tab) => {
             const active = activeTab === tab.id;
             return (
@@ -837,6 +1039,10 @@ export default function SuperAdminConsolePage() {
             );
           })}
         </div>
+
+        {activeTab === 'PROFILE' && (
+          <UserProfileSettingsPanel locale={locale} />
+        )}
 
         {activeTab === 'PAYMENTS' && (
           <div className="space-y-6 text-start">
@@ -1608,6 +1814,14 @@ export default function SuperAdminConsolePage() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => void openEntitlementModal(r)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-600 hover:bg-sky-500/20 dark:text-sky-300"
+                    >
+                      <ShieldCheck className="h-3 w-3" />
+                      <span>{tr('الحصص والاستثناءات', 'Entitlements')}</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         setResetTenant(r);
                         setOwnerNewPassword('');
@@ -1841,6 +2055,121 @@ export default function SuperAdminConsolePage() {
                         {isBusy(`user:${u.id}`) && <Loader2 className="h-3 w-3 animate-spin" />}
                         {u.is_active ? tr('نشط', 'Active') : tr('موقوف', 'Suspended')}
                       </button>
+                    </div>
+                  ),
+                },
+              ]}
+            />
+          </SpotlightCard>
+        )}
+
+        {activeTab === 'AUDIT_LOGS' && (
+          <SpotlightCard className="space-y-4 text-start">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <History className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
+                <SpotlightHeading as="h2" className="text-lg">
+                  {tr('سجل التدقيق السيادي غير القابل للتعديل (Platform Audit Vault)', 'Append-Only Platform Audit Log')}
+                </SpotlightHeading>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={auditTenantFilter}
+                  onChange={(e) => setAuditTenantFilter(e.target.value)}
+                  className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="ALL">{tr('كل المنشآت', 'All Venues')}</option>
+                  {tenants.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} (/{t.slug})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  dir="ltr"
+                  value={auditActionFilter}
+                  onChange={(e) => setAuditActionFilter(e.target.value)}
+                  placeholder="Action (e.g. ENTITLEMENT_OVERRIDE)"
+                  className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+                <button
+                  type="button"
+                  onClick={() => void loadAuditLogs()}
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 px-3 text-xs font-semibold dark:border-slate-700"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{tr('تحديث', 'Refresh')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const qs =
+                      auditTenantFilter && auditTenantFilter !== 'ALL'
+                        ? `?tenant_id=${encodeURIComponent(auditTenantFilter)}`
+                        : '';
+                    void downloadAuthorizedFile(
+                      `/api/v1/admin/audit-logs/export.csv${qs}`,
+                      'platform-audit-logs.csv',
+                      undefined,
+                      'PLATFORM'
+                    );
+                  }}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950"
+                >
+                  <FileDown className="h-3.5 w-3.5" />
+                  <span>{tr('تصدير CSV', 'Export CSV')}</span>
+                </button>
+              </div>
+            </div>
+
+            <ResponsiveDataList
+              data={auditLogs}
+              locale={locale}
+              mobileCardHeader={(r) => `${r.action} · ${r.target_tenant_slug || 'PLATFORM'}`}
+              columns={[
+                {
+                  key: 'time',
+                  headerAr: 'التاريخ والمنفذ',
+                  headerEn: 'Timestamp & Actor',
+                  render: (r) => (
+                    <div className="text-xs">
+                      <div dir="ltr" className="font-mono text-[11px] font-bold">
+                        {r.created_at.slice(0, 19).replace('T', ' ')}
+                      </div>
+                      <div dir="ltr" className="text-[11px] text-slate-500">
+                        {r.actor_email || 'SYSTEM'} {r.ip_address ? `· ${r.ip_address}` : ''}
+                      </div>
+                    </div>
+                  ),
+                },
+                {
+                  key: 'target',
+                  headerAr: 'المنشأة / الإجراء',
+                  headerEn: 'Target & Action',
+                  render: (r) => (
+                    <div className="space-y-1 text-xs">
+                      <span dir="ltr" className="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-500">
+                        {r.action}
+                      </span>
+                      <div dir="ltr" className="font-mono text-[11px] text-slate-500">
+                        {r.target_tenant_slug ? `/${r.target_tenant_slug}` : r.target_tenant_id || 'PLATFORM'}
+                      </div>
+                    </div>
+                  ),
+                },
+                {
+                  key: 'reason',
+                  headerAr: 'السبب والتفاصيل',
+                  headerEn: 'Reason & Diff',
+                  render: (r) => (
+                    <div className="max-w-md space-y-1 text-xs">
+                      <div className="font-semibold text-slate-800 dark:text-slate-200">{r.reason}</div>
+                      {(r.previous_state || r.new_state) && (
+                        <div dir="ltr" className="truncate font-mono text-[10px] text-slate-500">
+                          {r.previous_state ? JSON.stringify(r.previous_state) : '{}'} →{' '}
+                          {r.new_state ? JSON.stringify(r.new_state) : '{}'}
+                        </div>
+                      )}
                     </div>
                   ),
                 },
@@ -2371,6 +2700,268 @@ export default function SuperAdminConsolePage() {
           setConfirmAdminOp(null);
         }}
       />
+
+      {/* Super Admin Entitlements & Quota Override Drawer/Modal */}
+      <ModalOverlay
+        open={Boolean(entitlementTenant)}
+        onClose={() => {
+          setEntitlementTenant(null);
+          setEntitlementSnap(null);
+        }}
+        busy={Boolean(entitlementTenant && isBusy(`entitlements-save:${entitlementTenant.id}`))}
+        locale={locale}
+        maxWidthClass="max-w-2xl"
+        title={
+          entitlementTenant
+            ? tr(
+                `تخصيص الباقة والحصص والصلاحيات — /${entitlementTenant.slug}`,
+                `Entitlements, Quotas & Audited Overrides — /${entitlementTenant.slug}`
+              )
+            : ''
+        }
+      >
+        {entitlementTenant && entitlementSnap && (
+          <form onSubmit={saveEntitlementOverrides} className="space-y-4 text-start text-xs">
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block font-semibold">{tr('الباقة', 'Subscription Tier')}</label>
+                <select
+                  value={entitlementForm.subscription_tier}
+                  onChange={(e) =>
+                    setEntitlementForm({
+                      ...entitlementForm,
+                      subscription_tier: e.target.value as SubscriptionTier,
+                    })
+                  }
+                  className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="BASIC">BASIC ($79/mo)</option>
+                  <option value="PRO">PRO ($199/mo)</option>
+                  <option value="ENTERPRISE">ENTERPRISE ($499/mo)</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold">{tr('حالة الاشتراك', 'Status')}</label>
+                <select
+                  value={entitlementForm.subscription_status}
+                  onChange={(e) =>
+                    setEntitlementForm({
+                      ...entitlementForm,
+                      subscription_status: e.target.value as 'TRIAL' | 'ACTIVE' | 'SUSPENDED',
+                    })
+                  }
+                  className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="TRIAL">TRIAL</option>
+                  <option value="ACTIVE">ACTIVE</option>
+                  <option value="SUSPENDED">SUSPENDED</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold">{tr('عملة الفوترة', 'Billing Currency')}</label>
+                <select
+                  value={entitlementForm.billing_currency}
+                  onChange={(e) =>
+                    setEntitlementForm({
+                      ...entitlementForm,
+                      billing_currency: e.target.value as 'USD' | 'SAR' | 'YER',
+                    })
+                  }
+                  className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-2.5 dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <option value="USD">USD</option>
+                  <option value="SAR">SAR</option>
+                  <option value="YER">YER</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <label className="block font-semibold">{tr('سعر شهري مخصص (بالدولار USD)', 'Custom Monthly Price (USD base)')}</label>
+                <input
+                  dir="ltr"
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  disabled={entitlementForm.clear_custom_monthly_price}
+                  value={entitlementForm.custom_monthly_price}
+                  onChange={(e) => setEntitlementForm({ ...entitlementForm, custom_monthly_price: e.target.value })}
+                  placeholder={tr('اتركه فارغاً للسعر الافتراضي', 'Leave blank for tier default')}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                  <input
+                    type="checkbox"
+                    checked={entitlementForm.clear_custom_monthly_price}
+                    onChange={(e) =>
+                      setEntitlementForm({ ...entitlementForm, clear_custom_monthly_price: e.target.checked })
+                    }
+                  />
+                  <span>{tr('مسح السعر المخصص', 'Clear custom price')}</span>
+                </label>
+              </div>
+
+              <div className="space-y-1">
+                <label className="block font-semibold">{tr('تمديد فترة السماح حتى تاريخ', 'Grace Period End Date')}</label>
+                <input
+                  dir="ltr"
+                  type="date"
+                  disabled={entitlementForm.clear_grace_ends_at}
+                  value={entitlementForm.grace_ends_at}
+                  onChange={(e) => setEntitlementForm({ ...entitlementForm, grace_ends_at: e.target.value })}
+                  className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 font-mono dark:border-slate-700 dark:bg-slate-950"
+                />
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                  <input
+                    type="checkbox"
+                    checked={entitlementForm.clear_grace_ends_at}
+                    onChange={(e) =>
+                      setEntitlementForm({ ...entitlementForm, clear_grace_ends_at: e.target.checked })
+                    }
+                  />
+                  <span>{tr('مسح فترة السماح', 'Clear grace date')}</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Quota Overrides */}
+            <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+              <div className="font-bold text-slate-800 dark:text-slate-200">
+                {tr('استثناءات الحصص (اترك الحقل فارغاً لاستخدام الافتراضي)', 'Quota Overrides (blank = tier default)')}
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-4">
+                {(
+                  [
+                    { key: 'max_halls', ar: 'أقصى عدد قاعات', en: 'Max Halls', defVal: entitlementSnap.quotas.max_halls },
+                    { key: 'max_staff_users', ar: 'أقصى موظفين', en: 'Max Staff', defVal: entitlementSnap.quotas.max_staff_users },
+                    { key: 'max_monthly_bookings', ar: 'حجوزات الشهر', en: 'Monthly Bookings', defVal: entitlementSnap.quotas.max_monthly_bookings },
+                    { key: 'monthly_whatsapp_quota', ar: 'رسائل واتساب', en: 'WhatsApp Quota', defVal: entitlementSnap.quotas.monthly_whatsapp_quota },
+                  ] as const
+                ).map((q) => (
+                  <div key={q.key}>
+                    <label className="mb-1 block text-[11px] font-semibold">
+                      {tr(q.ar, q.en)} ({q.defVal})
+                    </label>
+                    <input
+                      dir="ltr"
+                      type="number"
+                      min={0}
+                      value={entitlementForm.quota_overrides[q.key]}
+                      onChange={(e) =>
+                        setEntitlementForm({
+                          ...entitlementForm,
+                          quota_overrides: { ...entitlementForm.quota_overrides, [q.key]: e.target.value },
+                        })
+                      }
+                      placeholder={String(q.defVal)}
+                      className="min-h-[36px] w-full rounded-lg border border-slate-300 bg-white px-2.5 font-mono dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Tri-State Feature Overrides */}
+            {entitlementCatalog?.feature_descriptions && (
+              <div className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <div className="font-bold text-slate-800 dark:text-slate-200">
+                  {tr('صلاحيات المزايا (افتراضي الباقة / تفعيل قسري / تعطيل قسري)', 'Feature Entitlement Overrides')}
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {Object.entries(entitlementCatalog.feature_descriptions).map(([fkey, desc]) => (
+                    <div key={fkey} className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/70 px-2.5 py-1.5 dark:border-slate-800">
+                      <span className="min-w-0 truncate text-[11px] font-semibold" title={tr(desc.ar, desc.en)}>
+                        {tr(desc.ar, desc.en)}
+                      </span>
+                      <select
+                        value={entitlementForm.feature_overrides[fkey] ?? ''}
+                        onChange={(e) =>
+                          setEntitlementForm({
+                            ...entitlementForm,
+                            feature_overrides: {
+                              ...entitlementForm.feature_overrides,
+                              [fkey]: e.target.value as '' | 'true' | 'false',
+                            },
+                          })
+                        }
+                        className="min-h-[30px] shrink-0 rounded border border-slate-300 bg-white px-2 text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <option value="">{tr('افتراضي الباقة', 'Default')}</option>
+                        <option value="true">{tr('تفعيل (ON)', 'Force ON')}</option>
+                        <option value="false">{tr('تعطيل (OFF)', 'Force OFF')}</option>
+                      </select>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <label className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5 font-semibold text-amber-700 dark:text-amber-300">
+              <input
+                type="checkbox"
+                checked={entitlementForm.reset_to_tier_defaults}
+                onChange={(e) => setEntitlementForm({ ...entitlementForm, reset_to_tier_defaults: e.target.checked })}
+              />
+              <span>{tr('إعادة ضبط كل الاستثناءات للقيم الافتراضية للباقة المختارة', 'Reset all custom overrides to tier defaults')}</span>
+            </label>
+
+            <div>
+              <label className="mb-1 block font-bold text-rose-500">
+                {tr('سبب التعديل (إلزامي لسجل التدقيق السيادي — 5+ أحرف)', 'Audit Reason (Required — min 5 chars)')}
+              </label>
+              <input
+                required
+                minLength={5}
+                value={entitlementForm.reason}
+                onChange={(e) => setEntitlementForm({ ...entitlementForm, reason: e.target.value })}
+                placeholder={tr('مثال: ترقية استثنائية أو خصم تعاقدي سنوي...', 'e.g. Approved annual enterprise upgrade or quota grant...')}
+                className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+
+            {entitlementSnap.recent_audit_logs && entitlementSnap.recent_audit_logs.length > 0 && (
+              <div className="space-y-1.5 border-t border-slate-200 pt-3 dark:border-slate-800">
+                <div className="font-bold text-slate-600 dark:text-slate-300">
+                  {tr('آخر التعديلات الموثقة لهذه المنشأة:', 'Recent Audited Changes for This Venue:')}
+                </div>
+                <div className="max-h-36 space-y-1 overflow-y-auto">
+                  {entitlementSnap.recent_audit_logs.map((lg) => (
+                    <div key={lg.id} className="rounded bg-slate-100 px-2.5 py-1.5 text-[11px] dark:bg-slate-900">
+                      <div className="flex justify-between gap-2 font-mono text-[10px] text-slate-500">
+                        <span>{lg.action} · {lg.actor_email || 'ADMIN'}</span>
+                        <span>{lg.created_at.slice(0, 16).replace('T', ' ')}</span>
+                      </div>
+                      <div className="font-semibold text-slate-800 dark:text-slate-200">{lg.reason}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setEntitlementTenant(null);
+                  setEntitlementSnap(null);
+                }}
+                className="min-h-[38px] rounded-lg border border-slate-300 px-4 font-semibold dark:border-slate-700"
+              >
+                {tr('إغلاق', 'Cancel')}
+              </button>
+              <button
+                type="submit"
+                disabled={isBusy(`entitlements-save:${entitlementTenant.id}`)}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950 disabled:opacity-50"
+              >
+                {isBusy(`entitlements-save:${entitlementTenant.id}`) && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{tr('حفظ وتوثيق الاستثناءات', 'Apply & Audit Overrides')}</span>
+              </button>
+            </div>
+          </form>
+        )}
+      </ModalOverlay>
     </div>
   );
 }

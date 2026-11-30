@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import AuthContext, get_current_auth, hash_password, require_roles
+from app.core.security import AuthContext, get_current_auth, hash_password, issue_otp_code_async, require_roles
 from app.core.validators import (
     validate_account_or_iban,
     validate_email_strict,
@@ -32,7 +32,11 @@ from app.models.tenant import (
 from app.models.users import ClientCategory, ClientProfile, EventDelegate, StaffProfile, StaffRole, User, UserType
 from app.models.venue import CateringMenuItem, EventInventoryAllocation, Hall, InventoryItem, PricingRule
 from app.services.comms_service import CommsService
+from app.services.entitlement_service import enforce_hall_quota, get_entitlement_snapshot
+from app.services.hold_policy_service import HoldPolicyService, HoldPolicyUpdateBody
+from app.services.location_service import serialize_location, validate_and_resolve_gps
 from app.services.payment_methods_service import PaymentMethodsService
+from app.services.public_agenda_service import PublicAgendaPolicyUpdateBody, PublicAgendaService
 
 router = APIRouter(prefix="/api/v1", tags=["Tenant Settings, Lookups, Venue & Super Admin"])
 
@@ -251,6 +255,15 @@ class UpdateStorefrontBody(BaseModel):
     whatsappNumber: Optional[str] = Field(default=None, max_length=32)
     addressAr: Optional[str] = Field(default=None, max_length=500)
     addressEn: Optional[str] = Field(default=None, max_length=500)
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
+    map_zoom: Optional[int] = Field(default=None, ge=1, le=21)
+    google_maps_url: Optional[str] = Field(default=None, max_length=1024)
+    plus_code: Optional[str] = Field(default=None, max_length=32)
+    city_ar: Optional[str] = Field(default=None, max_length=120)
+    city_en: Optional[str] = Field(default=None, max_length=120)
+    address_ar: Optional[str] = Field(default=None, max_length=500)
+    address_en: Optional[str] = Field(default=None, max_length=500)
     socialLinks: Optional[dict[str, str]] = None
     hall_media: Optional[dict[str, HallMediaBody]] = None
     offers: Optional[list[StorefrontOfferBody]] = None
@@ -282,6 +295,7 @@ async def get_erp_storefront_settings(
         "meta": s.get("storefront_meta") or {},
         "hall_media": s.get("hall_media") or {},
         "offers": s.get("storefront_offers") or [],
+        "location": serialize_location(tenant),
     }
 
 
@@ -323,6 +337,35 @@ async def update_erp_storefront_settings(
             meta[k] = val
     s["storefront_meta"] = meta
 
+    lat_dec, lon_dec, zoom_out, clean_url = validate_and_resolve_gps(
+        latitude=body.latitude,
+        longitude=body.longitude,
+        map_zoom=body.map_zoom,
+        google_maps_url=body.google_maps_url,
+    )
+    if lat_dec is not None and lon_dec is not None:
+        tenant.latitude = lat_dec
+        tenant.longitude = lon_dec
+    if zoom_out is not None:
+        tenant.map_zoom = zoom_out
+    if body.google_maps_url is not None:
+        tenant.google_maps_url = clean_url
+    if body.plus_code is not None:
+        tenant.plus_code = body.plus_code.strip() or None
+    if body.city_ar is not None:
+        tenant.city_ar = body.city_ar.strip() or None
+    if body.city_en is not None:
+        tenant.city_en = body.city_en.strip() or None
+    eff_addr_ar = body.address_ar if body.address_ar is not None else body.addressAr
+    eff_addr_en = body.address_en if body.address_en is not None else body.addressEn
+    if eff_addr_ar is not None:
+        tenant.address_ar = eff_addr_ar.strip() or None
+        meta["addressAr"] = tenant.address_ar
+    if eff_addr_en is not None:
+        tenant.address_en = eff_addr_en.strip() or None
+        meta["addressEn"] = tenant.address_en
+    s["storefront_meta"] = meta
+
     if body.hall_media is not None:
         existing_map = dict(s.get("hall_media") or {})
         for hid, hm in body.hall_media.items():
@@ -342,7 +385,106 @@ async def update_erp_storefront_settings(
 
     tenant.settings = s
     await db.commit()
-    return {"status": "UPDATED", "meta": meta, "hall_media": s.get("hall_media") or {}, "offers": s.get("storefront_offers") or []}
+    return {
+        "status": "UPDATED",
+        "meta": meta,
+        "hall_media": s.get("hall_media") or {},
+        "offers": s.get("storefront_offers") or [],
+        "location": serialize_location(tenant),
+    }
+
+
+@router.get("/erp/settings/hold-policy")
+async def get_erp_hold_policy(
+    auth: AuthContext = Depends(
+        require_roles({UserType.INTERNAL_STAFF}, {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER})
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    return HoldPolicyService.get_policy(tenant)
+
+
+@router.put("/erp/settings/hold-policy")
+async def update_erp_hold_policy(
+    body: HoldPolicyUpdateBody,
+    auth: AuthContext = Depends(
+        require_roles({UserType.INTERNAL_STAFF}, {StaffRole.OWNER, StaffRole.ADMIN})
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id).with_for_update())
+    ).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    old_policy = HoldPolicyService.get_policy(tenant)
+    new_policy = HoldPolicyService.save_policy(tenant, body)
+    db.add(
+        AuditLog(
+            tenant_id=tenant.id,
+            actor_id=auth.user.id,
+            action="HOLD_POLICY_UPDATED",
+            old_value=old_policy,
+            new_value=new_policy,
+        )
+    )
+    await db.commit()
+    return {"status": "UPDATED", "hold_policy": new_policy}
+
+
+@router.get("/erp/settings/public-agenda")
+async def get_erp_public_agenda_policy(
+    auth: AuthContext = Depends(
+        require_roles(
+            {UserType.INTERNAL_STAFF},
+            {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SALES_MANAGER},
+        )
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    return PublicAgendaService.get_policy(tenant)
+
+
+@router.put("/erp/settings/public-agenda")
+async def update_erp_public_agenda_policy(
+    body: PublicAgendaPolicyUpdateBody,
+    auth: AuthContext = Depends(
+        require_roles({UserType.INTERNAL_STAFF}, {StaffRole.OWNER, StaffRole.ADMIN})
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id).with_for_update())
+    ).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    old_policy = PublicAgendaService.get_policy(tenant)
+    new_policy = PublicAgendaService.save_policy(tenant, body)
+    db.add(
+        AuditLog(
+            tenant_id=tenant.id,
+            actor_id=auth.user.id,
+            action="PUBLIC_AGENDA_POLICY_UPDATED",
+            old_value=old_policy,
+            new_value=new_policy,
+        )
+    )
+    await db.commit()
+    return {"status": "UPDATED", "public_agenda": new_policy}
 
 
 def _serialize_branding(b: TenantBranding, tenant: Optional[Tenant]) -> dict:
@@ -834,6 +976,15 @@ class CreateHallBody(BaseModel):
     combined_hall_rate_percent: Decimal = Field(default=Decimal("85.00"), ge=0, le=200, allow_inf_nan=False)
     cleaning_buffer_minutes: int = Field(default=120, ge=0, le=1440)
     combinable_with_hall_id: Optional[uuid.UUID] = None
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
+    map_zoom: Optional[int] = Field(default=None, ge=1, le=21)
+    google_maps_url: Optional[str] = Field(default=None, max_length=1024)
+    plus_code: Optional[str] = Field(default=None, max_length=32)
+    city_ar: Optional[str] = Field(default=None, max_length=120)
+    city_en: Optional[str] = Field(default=None, max_length=120)
+    address_ar: Optional[str] = Field(default=None, max_length=500)
+    address_en: Optional[str] = Field(default=None, max_length=500)
     lifecycle: RecordLifecycle = RecordLifecycle.ACTIVE
 
 
@@ -849,6 +1000,15 @@ class UpdateHallBody(BaseModel):
     combined_hall_rate_percent: Optional[Decimal] = Field(default=None, ge=0, le=200, allow_inf_nan=False)
     cleaning_buffer_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
     combinable_with_hall_id: Optional[uuid.UUID] = None
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
+    map_zoom: Optional[int] = Field(default=None, ge=1, le=21)
+    google_maps_url: Optional[str] = Field(default=None, max_length=1024)
+    plus_code: Optional[str] = Field(default=None, max_length=32)
+    city_ar: Optional[str] = Field(default=None, max_length=120)
+    city_en: Optional[str] = Field(default=None, max_length=120)
+    address_ar: Optional[str] = Field(default=None, max_length=500)
+    address_en: Optional[str] = Field(default=None, max_length=500)
     lifecycle: Optional[RecordLifecycle] = None
 
 
@@ -987,6 +1147,9 @@ async def get_tenant_overview(
         "halls_count": halls_count,
         "monthly_whatsapp_quota": tenant.monthly_whatsapp_quota,
         "whatsapp_used_this_month": tenant.whatsapp_used_this_month,
+        "hold_policy": HoldPolicyService.get_policy(tenant),
+        "location": serialize_location(tenant),
+        "entitlements": get_entitlement_snapshot(tenant),
     }
 
 
@@ -1221,6 +1384,7 @@ async def list_venue_halls(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
     hq = select(Hall).where(Hall.tenant_id == auth.tenant_id)
     if not include_inactive:
         hq = hq.where(Hall.lifecycle == RecordLifecycle.ACTIVE)
@@ -1248,6 +1412,7 @@ async def list_venue_halls(
             "combined_hall_rate_percent": float(getattr(h, "combined_hall_rate_percent", 85) or 85),
             "cleaning_buffer_minutes": h.cleaning_buffer_minutes,
             "combinable_with_hall_id": str(h.combinable_with_hall_id) if h.combinable_with_hall_id else None,
+            "location": serialize_location(h, fallback_tenant=tenant),
             "lifecycle": (h.lifecycle.value if hasattr(h.lifecycle, "value") else h.lifecycle),
             "events_count": int(ev_counts.get(h.id, 0)),
         }
@@ -1266,11 +1431,17 @@ async def create_venue_hall(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    existing_hall_count = (
-        await db.execute(select(func.count(Hall.id)).where(Hall.tenant_id == auth.tenant_id))
-    ).scalar() or 0
-    if existing_hall_count >= 1:
-        raise HTTPException(status_code=409, detail=SINGLE_HALL_LIMIT_MSG)
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    if body.lifecycle != RecordLifecycle.ARCHIVED:
+        await enforce_hall_quota(db, tenant)
+    lat_dec, lon_dec, zoom_out, clean_url = validate_and_resolve_gps(
+        latitude=body.latitude,
+        longitude=body.longitude,
+        map_zoom=body.map_zoom,
+        google_maps_url=body.google_maps_url,
+    )
     partner_hall: Optional[Hall] = None
     if body.combinable_with_hall_id:
         partner_hall = (
@@ -1297,6 +1468,15 @@ async def create_venue_hall(
         combined_hall_rate_percent=body.combined_hall_rate_percent,
         cleaning_buffer_minutes=body.cleaning_buffer_minutes,
         combinable_with_hall_id=body.combinable_with_hall_id,
+        latitude=lat_dec,
+        longitude=lon_dec,
+        map_zoom=zoom_out,
+        google_maps_url=clean_url,
+        plus_code=body.plus_code.strip() if body.plus_code else None,
+        city_ar=body.city_ar.strip() if body.city_ar else None,
+        city_en=body.city_en.strip() if body.city_en else None,
+        address_ar=body.address_ar.strip() if body.address_ar else None,
+        address_en=body.address_en.strip() if body.address_en else None,
         lifecycle=body.lifecycle,
     )
     db.add(hall)
@@ -1326,6 +1506,7 @@ async def create_venue_hall(
         "combined_hall_rate_percent": float(hall.combined_hall_rate_percent or 85),
         "cleaning_buffer_minutes": hall.cleaning_buffer_minutes,
         "combinable_with_hall_id": str(hall.combinable_with_hall_id) if hall.combinable_with_hall_id else None,
+        "location": serialize_location(hall, fallback_tenant=tenant),
         "lifecycle": (hall.lifecycle.value if hasattr(hall.lifecycle, "value") else hall.lifecycle),
         "events_count": 0,
     }
@@ -1343,12 +1524,34 @@ async def update_venue_hall(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
     hall = (
         await db.execute(select(Hall).where(Hall.id == hall_id, Hall.tenant_id == auth.tenant_id))
     ).scalar_one_or_none()
     if not hall:
         raise HTTPException(status_code=404, detail="Hall not found")
     updates = body.model_dump(exclude_unset=True)
+    if (
+        tenant is not None
+        and "lifecycle" in updates
+        and updates.get("lifecycle") != RecordLifecycle.ARCHIVED
+        and hall.lifecycle == RecordLifecycle.ARCHIVED
+    ):
+        await enforce_hall_quota(db, tenant)
+    if any(k in updates for k in ("latitude", "longitude", "map_zoom", "google_maps_url")):
+        lat_dec, lon_dec, zoom_out, clean_url = validate_and_resolve_gps(
+            latitude=updates.pop("latitude", None),
+            longitude=updates.pop("longitude", None),
+            map_zoom=updates.pop("map_zoom", None),
+            google_maps_url=updates.pop("google_maps_url", None),
+        )
+        if lat_dec is not None and lon_dec is not None:
+            hall.latitude = lat_dec
+            hall.longitude = lon_dec
+        if zoom_out is not None:
+            hall.map_zoom = zoom_out
+        if "google_maps_url" in body.model_fields_set:
+            hall.google_maps_url = clean_url
     old_partner_id = hall.combinable_with_hall_id
     new_partner_hall: Optional[Hall] = None
     if "combinable_with_hall_id" in updates and updates["combinable_with_hall_id"] is not None:
@@ -1396,7 +1599,12 @@ async def update_venue_hall(
         )
     )
     await db.commit()
-    return {"status": "UPDATED", "id": str(hall.id), "lifecycle": (hall.lifecycle.value if hasattr(hall.lifecycle, "value") else hall.lifecycle) if hasattr(hall.lifecycle, "value") else hall.lifecycle}
+    return {
+        "status": "UPDATED",
+        "id": str(hall.id),
+        "location": serialize_location(hall, fallback_tenant=tenant),
+        "lifecycle": (hall.lifecycle.value if hasattr(hall.lifecycle, "value") else hall.lifecycle) if hasattr(hall.lifecycle, "value") else hall.lifecycle,
+    }
 
 
 @router.delete("/venue/halls/{hall_id}")
@@ -2429,6 +2637,24 @@ async def update_tenant_client(
     if not user:
         raise HTTPException(status_code=404, detail="Client not found")
 
+    is_verified_or_signed_in = bool(user.phone_verified) or (user.last_login_at is not None)
+    if is_verified_or_signed_in:
+        if body.phone is not None and body.phone.strip() != user.phone:
+            raise HTTPException(
+                status_code=403,
+                detail="Verified client phone can only be updated by the client or approved via Governance.",
+            )
+        if body.email is not None and (body.email.strip().lower() or None) != user.email:
+            raise HTTPException(
+                status_code=403,
+                detail="Verified client email can only be updated by the client or approved via Governance.",
+            )
+        if body.refund_bank_details is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="Verified client refund bank details cannot be overwritten by tenant staff.",
+            )
+
     if body.full_name is not None:
         user.full_name = body.full_name.strip()
     if body.phone is not None:
@@ -2500,33 +2726,63 @@ async def reset_tenant_client_password(
     ),
     db: AsyncSession = Depends(get_db),
 ):
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            "Direct staff password overwrites on client accounts are disabled for security. "
+            "Use POST /api/v1/tenant/clients/{client_id}/send-password-reset-otp to send a reset code to the client."
+        ),
+    )
+
+
+@router.post("/tenant/clients/{client_id}/send-password-reset-otp")
+async def send_tenant_client_password_reset_otp(
+    client_id: uuid.UUID,
+    auth: AuthContext = Depends(
+        require_roles({UserType.INTERNAL_STAFF}, CLIENT_ADMIN_ROLES, required_perm=("clients", "edit"))
+    ),
+    db: AsyncSession = Depends(get_db),
+):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
     user = (
         await db.execute(
-            select(User)
-            .where(
+            select(User).where(
                 User.id == client_id,
                 User.tenant_id == auth.tenant_id,
                 User.user_type.in_(CLIENT_USER_TYPES),
+                User.is_active == True,  # noqa: E712
             )
-            .with_for_update()
         )
     ).scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="Client not found")
-
-    user.password_hash = hash_password(body.new_password)
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    otp_code, challenge_id = await issue_otp_code_async(str(user.id), tenant_scope=str(auth.tenant_id))
+    dispatch = await CommsService.send_auth_otp_message(
+        db,
+        user,
+        otp_code,
+        purpose="PASSWORD_RESET",
+        tenant=tenant,
+        locale=user.preferred_lang or "ar",
+    )
     db.add(
         AuditLog(
             tenant_id=auth.tenant_id,
             actor_id=auth.user.id,
-            action="CLIENT_PASSWORD_RESET",
-            new_value={"client_id": str(user.id)},
+            action="CLIENT_PASSWORD_RESET_OTP_SENT",
+            new_value={"client_id": str(user.id), "channel": dispatch.get("delivery_channel")},
         )
     )
     await db.commit()
-    return {"status": "PASSWORD_RESET", "client_id": str(user.id)}
+    return {
+        "status": "OTP_SENT",
+        "client_id": str(user.id),
+        "challenge_id": challenge_id,
+        "delivery_channel": dispatch.get("delivery_channel"),
+        "masked_destination": dispatch.get("masked_destination"),
+    }
 
 
 @router.post("/tenant/clients/{client_id}/archive")

@@ -1,10 +1,11 @@
 'use client';
 
-import React from 'react';
-import { usePathname } from 'next/navigation';
+import React, { useEffect } from 'react';
+import { usePathname, useRouter } from 'next/navigation';
+import { useAuthSession } from '@/components/providers/auth-provider';
 import { useTenantBranding } from '@/components/providers/theme-branding-provider';
 import { BackButton } from '@/components/ui/BackButton';
-import { localizedVenueName } from '@/lib/api';
+import { localizedVenueName, tenantPath } from '@/lib/api';
 import { resolveTenantSlug } from '@/lib/tenant-slug';
 
 type Props = {
@@ -19,13 +20,35 @@ type Props = {
  */
 export default function ErpWorkspaceShell({ title, subtitle, children }: Props) {
   const pathname = usePathname() || '';
+  const router = useRouter();
   const branding = useTenantBranding();
+  const { user, realm, loading, tenantSlug } = useAuthSession();
 
   const locale: 'ar' | 'en' = pathname.startsWith('/en') ? 'en' : 'ar';
   const isRtl = locale === 'ar';
   const slugMatch = pathname.match(/\/t\/([^/]+)/);
-  const slug = slugMatch?.[1]?.toLowerCase() || resolveTenantSlug();
+  const slug = slugMatch?.[1]?.toLowerCase() || tenantSlug || resolveTenantSlug();
   const venueName = localizedVenueName(branding.venueName, locale) || slug;
+  const authorized = Boolean(
+    user &&
+      realm === 'STAFF' &&
+      user.user_type === 'INTERNAL_STAFF' &&
+      (!slug || !user.tenant_slug || user.tenant_slug === slug)
+  );
+
+  useEffect(() => {
+    if (loading || authorized) return;
+    const nextUrl = encodeURIComponent(pathname || tenantPath(locale, slug, '/erp/dashboard'));
+    router.replace(`${tenantPath(locale, slug, '/staff-login')}?next=${nextUrl}`);
+  }, [authorized, loading, locale, pathname, router, slug]);
+
+  if (loading || !authorized) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--surface-bg)] px-4 text-xs text-slate-500" dir={isRtl ? 'rtl' : 'ltr'}>
+        {isRtl ? 'جاري التحقق من صلاحيات جلسة نظام القاعة...' : 'Verifying venue staff session...'}
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-[var(--surface-bg)] text-slate-900 dark:text-slate-100" dir={isRtl ? 'rtl' : 'ltr'}>

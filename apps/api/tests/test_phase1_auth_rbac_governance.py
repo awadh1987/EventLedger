@@ -203,8 +203,9 @@ async def test_cross_tenant_booking_step3_password_and_login():
         assert hold1_again.status_code == 200, hold1_again.text
         assert hold1_again.json()["access_token"]
 
-        # 3. Same client phone/email books in Tenant 2 -> auto-provisions tenant-2 user & EVT-YYYY-000001 cleanly
-        hold2 = await client.post(
+        # 3. Same client phone/email attempting LOGIN in Tenant 2 must NOT auto-clone cross-tenant (401),
+        #    while explicit REGISTER in Tenant 2 provisions a separate Tenant 2 client account.
+        hold2_clone_blocked = await client.post(
             "/api/v1/bookings/hold",
             headers={"X-Tenant-Slug": t2.slug},
             json={
@@ -221,12 +222,38 @@ async def test_cross_tenant_booking_step3_password_and_login():
                 "client_password": "ClientPass123!",
             },
         )
+        assert hold2_clone_blocked.status_code == 401
+
+        hold2 = await client.post(
+            "/api/v1/bookings/hold",
+            headers={"X-Tenant-Slug": t2.slug},
+            json={
+                "hall_id": str(h2.id),
+                "start_time": start2.isoformat(),
+                "end_time": end2.isoformat(),
+                "event_title": "Emerald Gala",
+                "event_type": "GALA",
+                "guest_count": 80,
+                "client_full_name": "Tariq Client",
+                "client_phone": "+967779991111",
+                "client_email": "tariq@client.local",
+                "client_auth_mode": "REGISTER",
+                "client_password": "ClientPass123!",
+            },
+        )
         assert hold2.status_code == 200, hold2.text
         d2 = hold2.json()
         assert d2["access_token"]
         assert d2["user"]["tenant_slug"] == t2.slug
 
-        # 4. Returning client password login on Tenant 2 + Platform Root login workspaces list
+        # Tenant 1 token is rejected (403) when targeting Tenant 2
+        cross_portal = await client.get(
+            "/api/v1/portal/events",
+            headers={"Authorization": f"Bearer {d1['access_token']}", "X-Tenant-Slug": t2.slug},
+        )
+        assert cross_portal.status_code == 403
+
+        # 4. Returning client password login on Tenant 2 + Platform Root workspace picker (no ambiguous JWT)
         login_t2 = await client.post(
             "/api/v1/auth/login",
             headers={"X-Tenant-Slug": t2.slug},
@@ -241,7 +268,10 @@ async def test_cross_tenant_booking_step3_password_and_login():
             json={"identifier": "tariq@client.local", "password": "ClientPass123!"},
         )
         assert login_root.status_code == 200, login_root.text
-        workspaces = login_root.json().get("workspaces", [])
+        root_data = login_root.json()
+        assert root_data["status"] == "WORKSPACE_SELECTION_REQUIRED"
+        assert root_data["access_token"] is None
+        workspaces = root_data.get("workspaces", [])
         assert len(workspaces) >= 2
 
 

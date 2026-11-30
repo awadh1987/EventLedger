@@ -254,6 +254,26 @@ async def verify_otp_code_async(identifier: str, code: str, tenant_scope: str = 
     return verify_otp_code(clean_id, clean_code, tenant_scope=tenant_scope)
 
 
+def derive_portal_realm(user_type: UserType) -> str:
+    if user_type == UserType.SUPER_ADMIN:
+        return "PLATFORM"
+    if user_type == UserType.INTERNAL_STAFF:
+        return "STAFF"
+    return "CLIENT"
+
+
+def extract_client_ip(request: Request) -> str:
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    if real_ip:
+        return real_ip[:64]
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if fwd:
+        return fwd[:64]
+    if request.client and request.client.host:
+        return str(request.client.host)[:64]
+    return "local"
+
+
 def create_access_token(
     user_id: uuid.UUID,
     tenant_id: Optional[uuid.UUID],
@@ -266,6 +286,7 @@ def create_access_token(
         "sub": str(user_id),
         "tenant_id": str(tenant_id) if tenant_id else None,
         "user_type": user_type.value,
+        "realm": derive_portal_realm(user_type),
         "staff_role": staff_role.value if staff_role else None,
         "exp": expire,
     }
@@ -359,9 +380,7 @@ def check_endpoint_rate_limit(
     max_requests: int = 30,
     window_seconds: int = 60,
 ) -> None:
-    real_ip = (request.headers.get("x-real-ip") or "").strip()
-    fwd_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    host = real_ip or fwd_ip or (request.client.host if request.client and request.client.host else "local")
+    host = extract_client_ip(request)
     req_tenant = getattr(getattr(request, "state", None), "tenant", None)
     tenant_slug = (
         (getattr(req_tenant, "slug", None) or request.headers.get("x-tenant-slug") or "").strip().lower()
@@ -392,12 +411,14 @@ class AuthContext:
         staff_role: Optional[StaffRole] = None,
         permissions: Optional[dict[str, list[str]]] = None,
         custom_role_title: Optional[str] = None,
+        realm: Optional[str] = None,
     ):
         self.user = user
         self.tenant_id = tenant_id
         self.staff_role = staff_role
         self.permissions = permissions or {}
         self.custom_role_title = custom_role_title
+        self.realm = realm or derive_portal_realm(user.user_type)
 
 
 async def get_current_auth(
@@ -431,6 +452,18 @@ async def get_current_auth(
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
 
+    expected_realm = derive_portal_realm(user.user_type)
+    claim_realm = claims.get("realm")
+    if claim_realm and str(claim_realm).upper() != expected_realm:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token realm mismatch")
+
+    req_realm = (request.headers.get("x-portal-realm") or "").strip().upper()
+    if req_realm and req_realm != expected_realm:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Portal realm mismatch — please re-authenticate in the target portal",
+        )
+
     resolved_tenant = getattr(request.state, "tenant", None)
     if user.user_type != UserType.SUPER_ADMIN:
         if resolved_tenant and user.tenant_id != resolved_tenant.id:
@@ -459,7 +492,16 @@ async def get_current_auth(
         staff_role=staff_role,
         permissions=permissions,
         custom_role_title=custom_role_title,
+        realm=expected_realm,
     )
+
+
+def ensure_client_realm(auth: AuthContext) -> None:
+    if auth.user.user_type not in (UserType.CLIENT_PRIMARY, UserType.CLIENT_DELEGATE):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Client portal authentication required. Staff or platform sessions cannot act as clients.",
+        )
 
 
 async def get_optional_auth(
@@ -503,7 +545,7 @@ def require_roles(
 
 
 def create_receipt_upload_token(tenant_id: uuid.UUID, milestone_id: uuid.UUID, jti: str) -> str:
-    expire = datetime.now(timezone.utc) + timedelta(hours=48)
+    expire = datetime.now(timezone.utc) + timedelta(hours=24)
     payload = {
         "sub": "receipt_upload",
         "tenant_id": str(tenant_id),
@@ -563,12 +605,32 @@ async def verify_event_access(
     event_id: uuid.UUID,
     required_delegate_perm: Optional[str] = None,
     primary_client_or_staff_only: bool = False,
+    *,
+    primary_client_only: bool = False,
+    client_realm_only: bool = False,
 ) -> Event:
     event = (
         await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id))
     ).scalar_one_or_none()
     if not event:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+
+    if primary_client_only:
+        if (
+            auth.user.user_type not in (UserType.CLIENT_PRIMARY, UserType.CLIENT_DELEGATE)
+            or event.primary_client_id != auth.user.id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the authenticated primary client may perform this action",
+            )
+        return event
+
+    if client_realm_only and auth.user.user_type not in (UserType.CLIENT_PRIMARY, UserType.CLIENT_DELEGATE):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Client portal authentication required for this action",
+        )
 
     if auth.user.user_type in (UserType.SUPER_ADMIN, UserType.INTERNAL_STAFF):
         return event

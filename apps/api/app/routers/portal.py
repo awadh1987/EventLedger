@@ -2,7 +2,7 @@ import os
 import uuid
 from datetime import timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.idempotency import IdempotencyGuard, extract_idempotency_key
-from app.core.security import AuthContext, check_endpoint_rate_limit, get_accessible_event_ids, get_current_auth, verify_event_access
+from app.core.security import AuthContext, check_endpoint_rate_limit, ensure_client_realm, get_accessible_event_ids, get_current_auth, verify_event_access
 from app.core.validators import (
     validate_account_or_iban,
     validate_email_strict,
@@ -25,9 +25,12 @@ from app.models.events_extensions import DamageInspection, EventSecurityProfile
 from app.models.tenant import Tenant
 from app.models.users import ClientCategory, ClientProfile, DelegateRole, EventDelegate, StaffRole, User, UserType
 from app.models.venue import Hall
+from app.routers.auth import sanitize_avatar_url
 from app.services.availability_service import AvailabilityService
 from app.services.comms_service import CommsService
+from app.services.hold_policy_service import HoldPolicyService
 from app.services.payment_methods_service import PaymentMethodsService
+from app.services.public_agenda_service import PublicAgendaService
 
 portal_router = APIRouter(prefix="/api/v1/portal", tags=["Client Account Control Panel"])
 
@@ -35,6 +38,7 @@ portal_router = APIRouter(prefix="/api/v1/portal", tags=["Client Account Control
 class UpdateClientProfileBody(BaseModel):
     full_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
     preferred_lang: Optional[str] = Field(default=None, max_length=10)
+    avatar_url: Optional[str] = Field(default=None, max_length=512)
     is_2fa_enabled: Optional[bool] = None
     client_category: Optional[ClientCategory] = None
     national_id_or_cr: Optional[str] = Field(default=None, max_length=60)
@@ -65,6 +69,12 @@ class UpdateClientProfileBody(BaseModel):
         return cleaned
 
 
+class UpdateClientEventAgendaBody(BaseModel):
+    show_on_public_agenda: Optional[bool] = None
+    agenda_visibility_opt_in: Optional[bool] = None
+    public_agenda_display_mode: Literal["EVENT_AND_HALL", "CATEGORY_ONLY"] = "EVENT_AND_HALL"
+
+
 class DelegateUserBody(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=120)
     phone: str = Field(..., min_length=7, max_length=32)
@@ -93,6 +103,7 @@ class DelegateUserBody(BaseModel):
 
 @portal_router.get("/me")
 async def get_portal_me(auth: AuthContext = Depends(get_current_auth), db: AsyncSession = Depends(get_db)):
+    ensure_client_realm(auth)
     cp = (await db.execute(select(ClientProfile).where(ClientProfile.user_id == auth.user.id))).scalar_one_or_none()
     tenant = (
         (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
@@ -105,6 +116,7 @@ async def get_portal_me(auth: AuthContext = Depends(get_current_auth), db: Async
             "id": str(auth.user.id),
             "tenant_id": str(auth.user.tenant_id) if auth.user.tenant_id else None,
             "full_name": auth.user.full_name,
+            "avatar_url": getattr(auth.user, "avatar_url", None),
             "email": auth.user.email,
             "phone": auth.user.phone,
             "user_type": auth.user.user_type.value,
@@ -143,6 +155,7 @@ async def update_client_profile(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    ensure_client_realm(auth)
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
     user = auth.user
@@ -150,6 +163,9 @@ async def update_client_profile(
         user.full_name = body.full_name
     if body.preferred_lang is not None:
         user.preferred_lang = body.preferred_lang
+    if body.avatar_url is not None:
+        cleaned_avatar = sanitize_avatar_url(body.avatar_url)
+        user.avatar_url = cleaned_avatar or None
     if body.is_2fa_enabled is not None:
         user.is_2fa_enabled = body.is_2fa_enabled
 
@@ -176,61 +192,45 @@ async def update_client_profile(
 
 @portal_router.get("/events")
 async def list_portal_events(auth: AuthContext = Depends(get_current_auth), db: AsyncSession = Depends(get_db)):
+    ensure_client_realm(auth)
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
 
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
     halls = {
         h.id: h
         for h in (await db.execute(select(Hall).where(Hall.tenant_id == auth.tenant_id))).scalars().all()
     }
 
-    if auth.user.user_type == UserType.INTERNAL_STAFF:
-        events = (
-            await db.execute(
-                select(Event).where(Event.tenant_id == auth.tenant_id).order_by(Event.start_time.asc())
-            )
-        ).scalars().all()
-        role_map = {
-            e.id: ("PRIMARY", {"canViewFinance": True, "canEditFloorplan": True, "canRequestAddons": True, "canChat": True})
-            for e in events
-        }
-    else:
-        primary_events = (
-            await db.execute(
-                select(Event).where(Event.tenant_id == auth.tenant_id, Event.primary_client_id == auth.user.id)
-            )
-        ).scalars().all()
-        delegations = (
-            await db.execute(
-                select(EventDelegate).where(
-                    EventDelegate.tenant_id == auth.tenant_id,
-                    EventDelegate.user_id == auth.user.id,
-                )
-            )
-        ).scalars().all()
-        del_event_ids = [d.event_id for d in delegations]
-        del_events = (
-            (
-                await db.execute(
-                    select(Event).where(Event.tenant_id == auth.tenant_id, Event.id.in_(del_event_ids))
-                )
-            )
-            .scalars()
-            .all()
-            if del_event_ids
-            else []
+    primary_events = (
+        await db.execute(
+            select(Event).where(Event.tenant_id == auth.tenant_id, Event.primary_client_id == auth.user.id)
         )
-        del_by_ev = {d.event_id: d for d in delegations}
-
-        events_by_id = {e.id: e for e in del_events}
-        role_map = {e.id: (del_by_ev[e.id].delegate_role.value, del_by_ev[e.id].permissions or {}) for e in del_events}
-        for e in primary_events:
-            events_by_id[e.id] = e
-            role_map[e.id] = (
-                "PRIMARY",
-                {"canViewFinance": True, "canEditFloorplan": True, "canRequestAddons": True, "canChat": True},
+    ).scalars().all()
+    delegations = (
+        await db.execute(
+            select(EventDelegate).where(
+                EventDelegate.tenant_id == auth.tenant_id,
+                EventDelegate.user_id == auth.user.id,
             )
-        events = list(events_by_id.values())
+        )
+    ).scalars().all()
+    del_ids = [d.event_id for d in delegations]
+    del_events = (
+        (await db.execute(select(Event).where(Event.id.in_(del_ids), Event.tenant_id == auth.tenant_id))).scalars().all()
+        if del_ids
+        else []
+    )
+    del_by_ev = {d.event_id: d for d in delegations}
+    events_by_id = {e.id: e for e in del_events}
+    role_map = {e.id: (del_by_ev[e.id].delegate_role.value, del_by_ev[e.id].permissions or {}) for e in del_events}
+    for e in primary_events:
+        events_by_id[e.id] = e
+        role_map[e.id] = (
+            "PRIMARY",
+            {"canViewFinance": True, "canEditFloorplan": True, "canRequestAddons": True, "canChat": True},
+        )
+    events = sorted(events_by_id.values(), key=lambda x: x.start_time)
 
     out = []
     sec_by_ev = {
@@ -262,6 +262,7 @@ async def list_portal_events(auth: AuthContext = Depends(get_current_auth), db: 
         .scalars()
         .all()
     } if events else {}
+    agenda_policy = PublicAgendaService.get_policy(tenant)
     active_halls_list = [h for h in halls.values() if getattr(h, "lifecycle", None) is None or h.lifecycle.value == "ACTIVE"]
     for ev in events:
         my_role, perms = role_map[ev.id]
@@ -328,7 +329,11 @@ async def list_portal_events(auth: AuthContext = Depends(get_current_auth), db: 
                 "status": ev.status.value,
                 "created_at": ev.created_at.isoformat(),
                 "hold_expires_at": (
-                    (ev.created_at + timedelta(hours=12)).isoformat()
+                    (
+                        ev.hold_expires_at.isoformat()
+                        if getattr(ev, "hold_expires_at", None)
+                        else HoldPolicyService.compute_hold_expires_at(tenant, ev.created_at).isoformat()
+                    )
                     if ev.status == EventStatus.HOLD_48H
                     else None
                 ),
@@ -354,9 +359,70 @@ async def list_portal_events(auth: AuthContext = Depends(get_current_auth), db: 
                 "my_role": my_role,
                 "permissions": perms,
                 "invoice": inv_payload,
+                **PublicAgendaService.serialize_admin_state(ev, tenant),
+                "tenant_public_agenda_enabled": agenda_policy["public_agenda_enabled"],
+                "tenant_public_agenda_requires_approval": agenda_policy["public_agenda_requires_approval"],
             }
         )
     return out
+
+
+@portal_router.patch("/events/{event_id}/public-agenda")
+async def update_client_event_public_agenda(
+    event_id: uuid.UUID,
+    body: UpdateClientEventAgendaBody,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    ensure_client_realm(auth)
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    if auth.user.user_type not in (UserType.CLIENT_PRIMARY, UserType.CLIENT_DELEGATE):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the authenticated primary client may update public Agenda visibility",
+        )
+    await verify_event_access(db, auth, event_id, primary_client_only=True)
+    ev = (
+        await db.execute(
+            select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Event not found")
+    if ev.status in (EventStatus.CANCELLED, EventStatus.CLOSED):
+        raise HTTPException(status_code=409, detail="Cancelled or closed events cannot be listed on the public Agenda")
+
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    old_state = PublicAgendaService.serialize_admin_state(ev, tenant)
+    resolved_opt_in = (
+        body.agenda_visibility_opt_in
+        if body.agenda_visibility_opt_in is not None
+        else (body.show_on_public_agenda if body.show_on_public_agenda is not None else bool(ev.show_on_public_agenda))
+    )
+    PublicAgendaService.apply_client_opt_in(
+        ev,
+        tenant,
+        opt_in=bool(resolved_opt_in),
+        display_mode=body.public_agenda_display_mode,
+    )
+    new_state = PublicAgendaService.serialize_admin_state(ev, tenant)
+    db.add(
+        AuditLog(
+            tenant_id=auth.tenant_id,
+            event_id=ev.id,
+            actor_id=auth.user.id,
+            action="CLIENT_PUBLIC_AGENDA_UPDATED",
+            old_value=old_state,
+            new_value=new_state,
+        )
+    )
+    await db.commit()
+    return {
+        "status": "UPDATED",
+        "event_id": str(ev.id),
+        **new_state,
+    }
 
 
 @portal_router.get("/events/{event_id}/delegates")
@@ -401,8 +467,14 @@ async def upsert_event_delegate(
     ).scalar_one_or_none()
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
-    if event.primary_client_id != auth.user.id and auth.user.user_type != UserType.INTERNAL_STAFF:
-        raise HTTPException(status_code=403, detail="Forbidden")
+    if (
+        auth.user.user_type not in (UserType.CLIENT_PRIMARY, UserType.CLIENT_DELEGATE)
+        or event.primary_client_id != auth.user.id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the authenticated primary client may manage event delegates",
+        )
 
     delegate_user = (
         await db.execute(select(User).where(User.phone == body.phone.strip(), User.tenant_id == auth.tenant_id))
@@ -466,7 +538,7 @@ async def remove_event_delegate(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    await verify_event_access(db, auth, event_id, primary_client_or_staff_only=True)
+    await verify_event_access(db, auth, event_id, primary_client_only=True)
     deleg = (
         await db.execute(
             select(EventDelegate).where(

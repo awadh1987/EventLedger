@@ -112,7 +112,8 @@ async def test_super_admin_whatsapp_2fa_login_and_platform_scope_isolation():
             assert wa_log.tenant_id is None
             assert wa_log.recipient_address == "+967770000000"
             assert wa_log.sender_address == "+967770001111"
-            assert otp_code in wa_log.content
+            assert otp_code not in wa_log.content
+            assert "••••••" in wa_log.content
 
         # Complete 2FA sign-in with OTP (also resilient if stale X-Tenant-Slug is present)
         r_otp = await client.post(

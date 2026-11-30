@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import {
   subscribeActionPopup,
   type ActionProgressState,
@@ -8,6 +9,7 @@ import {
 import { CycleLoadingOverlay } from './CycleLoadingOverlay';
 
 export function GlobalActionProgressModal() {
+  const pathname = usePathname() || '/';
   const [visible, setVisible] = useState(false);
   const [info, setInfo] = useState<ActionProgressState>({
     activeCount: 0,
@@ -24,8 +26,7 @@ export function GlobalActionProgressModal() {
     });
   }, []);
 
-  const isRtl =
-    typeof window !== 'undefined' && window.location.pathname.startsWith('/ar');
+  const isRtl = !/^\/en(?:\/|$)/.test(pathname);
 
   return (
     <CycleLoadingOverlay

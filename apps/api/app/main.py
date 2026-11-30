@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 import os
 
 from fastapi import FastAPI, Request
@@ -29,19 +31,47 @@ from app.routers import (
     users_rbac,
 )
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    sweep_task = None
+    if settings.APP_ENV != "test":
+        async def _periodic_hold_sweep():
+            from app.workers.celery_tasks import sweep_overdue_holds_async
+
+            while True:
+                try:
+                    await sweep_overdue_holds_async()
+                except Exception:
+                    pass
+                await asyncio.sleep(300)
+
+        sweep_task = asyncio.create_task(_periodic_hold_sweep())
+    try:
+        yield
+    finally:
+        if sweep_task is not None:
+            sweep_task.cancel()
+            try:
+                await sweep_task
+            except asyncio.CancelledError:
+                pass
+
+
 app = FastAPI(
     title="EventLedger (إيفنت ليدجر) API",
     version="3.0.0",
     description="Multi-Tenant Venue, Wedding Hall & Conference ERP + Client Portal API",
+    lifespan=_lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^https://([a-z0-9-]+\.)?events-ye\.services$",
+    allow_origin_regex=r"^(https://([a-z0-9-]+\.)?events-ye\.services|https?://localhost(:\d+)?|capacitor://localhost|ionic://localhost)$",
     allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "X-Artifact-SHA256", "X-Release-Version"],
 )
 app.add_middleware(TenantResolverMiddleware)
 
@@ -129,3 +159,4 @@ async def health_check():
 
 from app.routers import media as media_router
 app.include_router(media_router.router, prefix="/api/v1")
+app.include_router(media_router.public_media_router)

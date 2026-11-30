@@ -17,6 +17,9 @@
   --surface-bg: var(--brand-surface-light, #F8FAFC);
   --card-bg: var(--brand-card-light, #FFFFFF);
   --card-border: var(--brand-border-light, #E2E8F0);
+  --brand-border-subtle: color-mix(in srgb, var(--brand-primary, #D4AF37) 26%, var(--card-border));
+  --brand-border-hover: color-mix(in srgb, var(--brand-primary, #D4AF37) 56%, var(--card-border));
+  --brand-surface-hover: color-mix(in srgb, var(--brand-primary, #D4AF37) 5%, var(--card-bg));
   --font-sans-en: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-sans-ar: 'IBM Plex Sans Arabic', 'Tahoma', 'Arial', system-ui, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
@@ -38,4 +41,59 @@ body {
 body {
   font-family: var(--font-sans-en), var(--font-sans-ar);
   -webkit-tap-highlight-color: transparent;
+}
+
+@layer base {
+  button,
+  a,
+  summary,
+  [role='button'],
+  [role='tab'] {
+    transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  summary:focus-visible,
+  [role='tab']:focus-visible,
+  [role='button']:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--brand-primary, #D4AF37) 75%, transparent);
+    outline-offset: 2px;
+  }
+
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: none;
+    border-color: var(--brand-border-hover, var(--brand-primary, #D4AF37));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand-primary, #D4AF37) 18%, transparent);
+  }
+
+  [role='tab'] {
+    border-radius: 0.375rem 0.375rem 0 0;
+  }
+
+  [role='tab']:hover:not([aria-selected='true']):not(:disabled) {
+    background-color: color-mix(in srgb, var(--brand-primary, #D4AF37) 6%, transparent);
+    border-bottom-color: color-mix(in srgb, var(--brand-primary, #D4AF37) 35%, transparent);
+  }
+
+  [role='tab']:active:not(:disabled),
+  button:active:not(:disabled) {
+    filter: brightness(0.98);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  button,
+  a,
+  summary,
+  [role='button'],
+  [role='tab'] {
+    transition-duration: 0.01ms !important;
+  }
 }

@@ -32,6 +32,8 @@ export default function LocaleLayout({
           <AuthProvider>
             <NavigationHistoryProvider>
               <WorkspaceSidebar locale={locale}>{children}</WorkspaceSidebar>
+              <SessionKeepaliveModal />
+              <GlobalActionProgressModal />
             </NavigationHistoryProvider>
           </AuthProvider>
         </ThemeBrandingProvider>

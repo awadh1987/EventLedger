@@ -12,16 +12,10 @@ ROOT_DOMAIN = settings.ROOT_DOMAIN.split(":")[0].lower()
 
 async def resolve_active_tenant_by_slug(db: AsyncSession, raw_slug: str) -> Tenant | None:
     clean = (raw_slug or "").strip().lower()
-    if not clean:
+    if not clean or clean == "tenant":
         return None
     res = await db.execute(select(Tenant).where(Tenant.slug == clean, Tenant.is_active == True))  # noqa: E712
-    tenant = res.scalar_one_or_none()
-    if tenant is None and clean == "tenant":
-        res_fallback = await db.execute(
-            select(Tenant).where(Tenant.is_active == True).order_by(Tenant.created_at.asc()).limit(1)  # noqa: E712
-        )
-        tenant = res_fallback.scalar_one_or_none()
-    return tenant
+    return res.scalar_one_or_none()
 
 
 class TenantResolverMiddleware(BaseHTTPMiddleware):
@@ -44,7 +38,11 @@ class TenantResolverMiddleware(BaseHTTPMiddleware):
                 tenant = await resolve_active_tenant_by_slug(db, slug_header)
             elif custom_domain_header:
                 res = await db.execute(
-                    select(Tenant).where(Tenant.custom_domain == custom_domain_header, Tenant.is_active == True)  # noqa: E712
+                    select(Tenant).where(
+                        Tenant.custom_domain == custom_domain_header,
+                        Tenant.custom_domain_verified == True,  # noqa: E712
+                        Tenant.is_active == True,  # noqa: E712
+                    )
                 )
                 tenant = res.scalar_one_or_none()
             elif host and host not in (ROOT_DOMAIN, f"www.{ROOT_DOMAIN}", "localhost", "127.0.0.1", "testserver"):
@@ -53,7 +51,11 @@ class TenantResolverMiddleware(BaseHTTPMiddleware):
                     tenant = await resolve_active_tenant_by_slug(db, slug)
                 else:
                     res = await db.execute(
-                        select(Tenant).where(Tenant.custom_domain == host, Tenant.is_active == True)  # noqa: E712
+                        select(Tenant).where(
+                            Tenant.custom_domain == host,
+                            Tenant.custom_domain_verified == True,  # noqa: E712
+                            Tenant.is_active == True,  # noqa: E712
+                        )
                     )
                     tenant = res.scalar_one_or_none()
 

@@ -1,4 +1,5 @@
 import enum
+import logging
 import secrets
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
@@ -20,13 +21,15 @@ from app.core.security import (
     check_endpoint_rate_limit,
     create_access_token,
     create_receipt_upload_token,
+    extract_client_ip,
     get_optional_auth,
     hash_password,
+    issue_otp_code_async,
     require_roles,
     verify_password,
     verify_receipt_upload_token,
 )
-from app.models.accounting import DepositStatus, Invoice, InvoiceStatus, PaymentMilestone
+from app.models.accounting import DepositStatus, Invoice, InvoiceStatus, JournalEntry, PaymentMilestone
 from app.models.base import RecordLifecycle, utcnow
 from app.models.events import AuditLog, DraftStatus, DraftType, Event, EventDraft, EventStatus
 from app.models.events_extensions import EventContract, EventSecurityProfile
@@ -37,9 +40,18 @@ from app.routers.portal import save_milestone_receipt
 from app.services.accounting_service import DoubleEntryService
 from app.services.availability_service import AvailabilityService
 from app.services.comms_service import CommsService
+from app.services.entitlement_service import (
+    enforce_monthly_bookings_quota,
+    enforce_tenant_active_for_mutation,
+    require_feature,
+)
+from app.services.hold_policy_service import HoldPolicyService, filter_active_blocking_events
+from app.services.location_service import serialize_location
 from app.services.payment_methods_service import PaymentMethodsService
+from app.services.public_agenda_service import PublicAgendaService
 
-router = APIRouter(prefix="/api/v1", tags=["Tier 2: Reservation, Partition Merge & 48h Hold Engine"])
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/v1", tags=["Tier 2: Reservation, Partition Merge & Provisional Hold Engine"])
 
 
 HALL_CONFLICT_MSG = "تعارض في جدول القاعة مع مناسبة أخرى أو مهلة التنظيف | Hall schedule conflict detected (including cleaning buffer)"
@@ -122,6 +134,10 @@ class PublicHoldBookingRequest(BaseModel):
     client_category: ClientCategory = ClientCategory.INDIVIDUAL_B2C
     company_name: Optional[str] = Field(default=None, max_length=120)
     tax_id: Optional[str] = Field(default=None, max_length=60)
+    hold_otp_code: Optional[str] = Field(default=None, max_length=16)
+    show_on_public_agenda: bool = False
+    agenda_visibility_opt_in: Optional[bool] = None
+    public_agenda_display_mode: Literal["EVENT_AND_HALL", "CATEGORY_ONLY"] = "EVENT_AND_HALL"
 
     @field_validator("client_full_name")
     @classmethod
@@ -246,6 +262,7 @@ async def get_public_availability_and_calendar(
             .order_by(Event.start_time.asc())
         )
     ).scalars().all()
+    upcoming = await filter_active_blocking_events(db, tenant, upcoming)
     ev_halls_map = await AvailabilityService.load_event_hall_ids_map(db, tenant.id, upcoming, halls)
 
     calendar_blocks = [
@@ -312,6 +329,64 @@ async def get_public_availability_and_calendar(
     return {"availability": avail, "quote": quote, "occupied_slots": calendar_blocks}
 
 
+class PublicHoldOtpRequest(BaseModel):
+    phone: str = Field(..., min_length=7, max_length=32)
+    locale: Literal["ar", "en"] = "ar"
+
+    @field_validator("phone")
+    @classmethod
+    def _check_phone(cls, v: str) -> str:
+        return validate_strict_phone(v)
+
+
+@router.post("/public/bookings/hold-otp")
+async def request_public_hold_otp(
+    body: PublicHoldOtpRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    check_endpoint_rate_limit(request, "bookings.hold_otp", max_requests=5, window_seconds=300)
+    tenant = getattr(request.state, "tenant", None)
+    if not tenant:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    enforce_tenant_active_for_mutation(tenant)
+    policy = HoldPolicyService.get_policy(tenant)
+    if not policy["holds_enabled"]:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "TEMPORARY_HOLDS_DISABLED",
+                "message": "Temporary unpaid holds are disabled by this venue's administration.",
+            },
+        )
+    clean_phone = body.phone.strip()
+    otp_code, challenge_id = await issue_otp_code_async(clean_phone, tenant_scope=f"hold:{tenant.id}")
+    msg_ar = f"رمز تأكيد الحجز المؤقت في {tenant.name} هو: {otp_code} (صالح لمدة 5 دقائق)."
+    msg_en = f"Your provisional booking verification code for {tenant.name} is: {otp_code} (valid for 5 minutes)."
+    await CommsService.dispatch_and_log(
+        db,
+        channel="WHATSAPP",
+        title="رمز تأكيد الحجز المؤقت" if body.locale == "ar" else "Booking Verification Code",
+        content=msg_ar if body.locale == "ar" else msg_en,
+        category="AUTH_SECURITY",
+        template_key="AUTH_HOLD_OTP",
+        tenant=tenant,
+        tenant_id=tenant.id,
+        scope="TENANT",
+        recipient_address=clean_phone,
+        locale=body.locale,
+    )
+    await db.commit()
+    resp = {
+        "status": "OTP_SENT",
+        "challenge_id": challenge_id,
+        "expires_in_seconds": 300,
+    }
+    if settings.DEBUG:
+        resp["dev_otp"] = otp_code
+    return resp
+
+
 @router.post("/bookings/hold")
 async def create_public_or_staff_48h_hold(
     body: PublicHoldBookingRequest,
@@ -339,6 +414,9 @@ async def _execute_booking_hold(
     opt_auth: Optional[AuthContext],
     db: AsyncSession,
 ) -> dict:
+    enforce_tenant_active_for_mutation(tenant)
+    await enforce_monthly_bookings_quota(db, tenant)
+
     naive_start = _to_naive_utc(body.start_time)
     naive_end = _to_naive_utc(body.end_time)
     AvailabilityService.validate_booking_horizon(naive_start, naive_end)
@@ -350,6 +428,8 @@ async def _execute_booking_hold(
         hall_ids=body.hall_ids or None,
         merge_combinable_hall=body.merge_combinable_hall,
     )
+    if body.merge_combinable_hall or len(requested_halls) > 1 or len(body.hall_ids) > 1:
+        require_feature(tenant, "multi_hall_combination")
     requested_hall_ids = [h.id for h in requested_halls]
     hall_row = requested_halls[0]
 
@@ -378,6 +458,10 @@ async def _execute_booking_hold(
 
     clean_phone = body.client_phone.strip()
     clean_email = body.client_email.strip().lower() if body.client_email else None
+    client_ip = extract_client_ip(request)
+    is_staff_actor = bool(
+        opt_auth is not None and opt_auth.user.user_type in (UserType.INTERNAL_STAFF, UserType.SUPER_ADMIN)
+    )
 
     client_user: Optional[User] = None
     issued_token: Optional[str] = None
@@ -401,6 +485,18 @@ async def _execute_booking_hold(
             await db.execute(select(User).where(User.tenant_id == tenant.id, User.email == clean_email))
         ).scalar_one_or_none()
 
+    policy = await HoldPolicyService.validate_public_hold_creation(
+        db,
+        tenant,
+        payment_mode=body.payment_mode,
+        transfer_reference=body.transfer_reference,
+        client_phone=clean_phone,
+        client_ip=client_ip,
+        client_user_id=client_user.id if client_user else None,
+        hold_otp_code=body.hold_otp_code,
+        is_staff_actor=is_staff_actor,
+    )
+
     if client_user:
         if not issued_token:
             if body.client_auth_mode == "LOGIN":
@@ -418,33 +514,12 @@ async def _execute_booking_hold(
                         detail="An account with this phone or email already exists in this venue. Please sign in as a returning client.",
                     )
     else:
-        resolved_pw_hash: Optional[str] = None
-        src_profile: Optional[ClientProfile] = None
         if body.client_auth_mode == "LOGIN":
-            if not body.client_password:
-                raise HTTPException(status_code=401, detail="Password is required for returning client sign in")
-            ident_filters = [User.phone == clean_phone]
-            if clean_email:
-                ident_filters.append(User.email == clean_email)
-            other_clients = (
-                await db.execute(
-                    select(User).where(
-                        User.user_type.in_([UserType.CLIENT_PRIMARY, UserType.CLIENT_DELEGATE]),
-                        or_(*ident_filters),
-                        User.is_active == True,  # noqa: E712
-                    )
-                )
-            ).scalars().all()
-            matched_cand = next(
-                (c for c in other_clients if verify_password(body.client_password, c.password_hash)), None
+            raise HTTPException(
+                status_code=401,
+                detail="Account not found in this venue. Please register or verify your venue credentials.",
             )
-            if not matched_cand:
-                raise HTTPException(status_code=401, detail="Account not found or invalid password")
-            resolved_pw_hash = matched_cand.password_hash
-            src_profile = (
-                await db.execute(select(ClientProfile).where(ClientProfile.user_id == matched_cand.id))
-            ).scalar_one_or_none()
-        elif body.client_password:
+        if body.client_password:
             resolved_pw_hash = hash_password(body.client_password)
         else:
             resolved_pw_hash = hash_password(secrets.token_urlsafe(24))
@@ -465,12 +540,9 @@ async def _execute_booking_hold(
         db.add(
             ClientProfile(
                 user_id=client_user.id,
-                client_category=body.client_category if not src_profile else src_profile.client_category,
-                company_name=body.company_name or (src_profile.company_name if src_profile else None),
-                tax_id=body.tax_id or (src_profile.tax_id if src_profile else None),
-                national_id_or_cr=src_profile.national_id_or_cr if src_profile else None,
-                billing_address=src_profile.billing_address if src_profile else None,
-                refund_bank_details=src_profile.refund_bank_details if src_profile else None,
+                client_category=body.client_category,
+                company_name=body.company_name,
+                tax_id=body.tax_id,
             )
         )
         if body.client_password:
@@ -672,7 +744,8 @@ async def _execute_booking_hold(
     seq_year = utcnow().year
     event_code = await DoubleEntryService.next_sequence_number(db, tenant.id, "EVT", seq_year)
     invoice_number = await DoubleEntryService.next_sequence_number(db, tenant.id, "INV", seq_year)
-    hold_expires = utcnow() + timedelta(hours=12)
+    hold_hours = int(policy["hold_window_hours"])
+    hold_expires = HoldPolicyService.compute_hold_expires_at(tenant)
     event = Event(
         tenant_id=tenant.id,
         hall_id=body.hall_id,
@@ -684,6 +757,19 @@ async def _execute_booking_hold(
         end_time=naive_end,
         status=EventStatus.HOLD_48H,
         guest_count=body.guest_count,
+        hold_expires_at=hold_expires,
+        client_ip=client_ip,
+    )
+    agenda_opt_in = (
+        body.agenda_visibility_opt_in
+        if body.agenda_visibility_opt_in is not None
+        else body.show_on_public_agenda
+    )
+    PublicAgendaService.apply_client_opt_in(
+        event,
+        tenant,
+        opt_in=bool(agenda_opt_in),
+        display_mode=body.public_agenda_display_mode,
     )
     db.add(event)
     await db.flush()
@@ -726,7 +812,10 @@ async def _execute_booking_hold(
         )
     )
 
-    deposit_due = (Decimal(str(quote["total_amount"])) * Decimal("0.50")).quantize(Decimal("0.01"))
+    dep_ratio = Decimal(str(policy["min_deposit_percent"])) / Decimal("100")
+    dep_pct_label = int(round(float(policy["min_deposit_percent"])))
+    bal_pct_label = max(0, 100 - dep_pct_label)
+    deposit_due = (Decimal(str(quote["total_amount"])) * dep_ratio).quantize(Decimal("0.01"))
     balance_due = Decimal(str(quote["total_amount"])) - deposit_due
     final_due_date = max(hold_expires + timedelta(minutes=1), event.start_time - timedelta(days=7))
 
@@ -735,7 +824,7 @@ async def _execute_booking_hold(
             tenant_id=tenant.id,
             invoice_id=invoice.id,
             title=(
-                "الدفعة الأولى لتأكيد الحجز (50%) / Booking Confirmation Deposit"
+                f"الدفعة الأولى لتأكيد الحجز ({dep_pct_label}%) / Booking Confirmation Deposit ({dep_pct_label}%)"
                 + (f" | Ref: {transfer_ref}" if immediate and transfer_ref else "")
             ),
             amount_due=deposit_due,
@@ -745,18 +834,21 @@ async def _execute_booking_hold(
             upload_token_jti=uuid.uuid4().hex,
             status="UNDER_REVIEW" if immediate else "PENDING",
         ),
-        PaymentMilestone(
-            tenant_id=tenant.id,
-            invoice_id=invoice.id,
-            title="الدفعة النهائية قبل المناسبة (50%) / Final Balance",
-            amount_due=balance_due,
-            due_date=final_due_date,
-            payment_method=pay_method,
-            is_security_deposit=False,
-            upload_token_jti=uuid.uuid4().hex,
-            status="PENDING",
-        ),
     ]
+    if balance_due > Decimal("0.00"):
+        milestones.append(
+            PaymentMilestone(
+                tenant_id=tenant.id,
+                invoice_id=invoice.id,
+                title=f"الدفعة النهائية قبل المناسبة ({bal_pct_label}%) / Final Balance ({bal_pct_label}%)",
+                amount_due=balance_due,
+                due_date=final_due_date,
+                payment_method=pay_method,
+                is_security_deposit=False,
+                upload_token_jti=uuid.uuid4().hex,
+                status="PENDING",
+            )
+        )
     sec_dep_amt = Decimal(str(quote["security_deposit_amount"])).quantize(Decimal("0.01"))
     if sec_dep_amt > Decimal("0.00"):
         milestones.append(
@@ -778,8 +870,8 @@ async def _execute_booking_hold(
         tenant_id=tenant.id,
         event_id=event.id,
         contract_number=f"CTR-{event_code}",
-        terms_ar="يلتزم الطرف الثاني بسداد دفعة التأكيد خلال 12 ساعة لتثبيت الحجز نهائياً، ويُسترد مبلغ التأمين بعد فحص القاعة.",
-        terms_en="Second Party agrees to pay the 50% confirmation deposit within 12 hours. Security deposit is refunded post-inspection.",
+        terms_ar=f"يلتزم الطرف الثاني بسداد دفعة التأكيد ({dep_pct_label}%) خلال {hold_hours} ساعة لتثبيت الحجز نهائياً، ويُسترد مبلغ التأمين بعد فحص القاعة.",
+        terms_en=f"Second Party agrees to pay the {dep_pct_label}% confirmation deposit within {hold_hours} hours. Security deposit is refunded post-inspection.",
     )
     db.add(contract)
     await db.flush()
@@ -862,6 +954,9 @@ async def _execute_booking_hold(
                     for item, q_res, unit_p in verified_addons
                 ],
                 "custom_addons": normalized_custom_addons,
+                "show_on_public_agenda": bool(event.show_on_public_agenda),
+                "public_agenda_display_mode": event.public_agenda_display_mode,
+                "public_agenda_status": event.public_agenda_status,
             },
         )
     )
@@ -880,16 +975,18 @@ async def _execute_booking_hold(
     await db.commit()
 
     # Schedule Redis TTL + Celery hold auto-expiry without blocking if broker is offline
-    try:
-        import redis.asyncio as aioredis
-        from app.workers.celery_tasks import expire_unpaid_48h_hold
+    if settings.APP_ENV != "test":
+        try:
+            import redis.asyncio as aioredis
+            from app.workers.celery_tasks import expire_unpaid_48h_hold
 
-        r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=0.2, socket_timeout=0.2)
-        await r.setex(f"hold:event:{event.id}", 12 * 3600, event_code)
-        await r.aclose()
-        expire_unpaid_48h_hold.apply_async(args=[str(event.id)], countdown=12 * 3600, retry=False)
-    except Exception as exc:
-        logger.warning("Failed to schedule hold expiry task for event %s: %s", event.id, exc)
+            ttl_seconds = max(3600, hold_hours * 3600)
+            r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=0.2, socket_timeout=0.2)
+            await r.setex(f"hold:event:{event.id}", ttl_seconds, event_code)
+            await r.aclose()
+            expire_unpaid_48h_hold.apply_async(args=[str(event.id)], countdown=ttl_seconds, retry=False)
+        except Exception as exc:
+            logger.warning("Failed to schedule hold expiry task for event %s: %s", event.id, exc)
 
     return {
         "event_id": str(event.id),
@@ -915,7 +1012,7 @@ async def _execute_booking_hold(
             if issued_token
             else None
         ),
-        "expires_in_hours": 12,
+        "expires_in_hours": hold_hours,
         "hold_expires_at": hold_expires.isoformat(),
         "hall_ids": [str(h.id) for h in requested_halls],
         "quote": quote,
@@ -931,6 +1028,9 @@ async def _execute_booking_hold(
             "end_time": naive_end.isoformat(),
             "guest_count": event.guest_count,
             "selected_payment_method": pay_method,
+            "show_on_public_agenda": bool(event.show_on_public_agenda),
+            "public_agenda_display_mode": event.public_agenda_display_mode,
+            "public_agenda_status": event.public_agenda_status,
         },
         "invoice": invoice_out,
         "milestones": milestones_out,
@@ -1042,13 +1142,17 @@ async def get_three_month_calendar(
 
     events_by_hall: dict[uuid.UUID, list[Event]] = {}
     events_by_tenant: dict[uuid.UUID, list[Event]] = {}
+    tenants_by_id = {t.id: t for t in tenants}
     for ev in events:
         events_by_tenant.setdefault(ev.tenant_id, []).append(ev)
     for tid, t_evs in events_by_tenant.items():
+        filtered_t_evs = await filter_active_blocking_events(db, tenants_by_id.get(tid), t_evs)
+        if not filtered_t_evs:
+            continue
         ev_halls_map = await AvailabilityService.load_event_hall_ids_map(
-            db, tid, t_evs, halls_by_tenant.get(tid, [])
+            db, tid, filtered_t_evs, halls_by_tenant.get(tid, [])
         )
-        for ev in t_evs:
+        for ev in filtered_t_evs:
             for hid in ev_halls_map.get(ev.id, [ev.hall_id]):
                 events_by_hall.setdefault(hid, []).append(ev)
 
@@ -1172,6 +1276,9 @@ async def get_three_month_calendar(
                 "slug": t.slug,
                 "currency": t.currency,
                 "branding": _branding(t),
+                "location": serialize_location(t),
+                "hold_policy": HoldPolicyService.get_policy(t),
+                "public_agenda": PublicAgendaService.get_policy(t),
                 "tax_rate": float(t.tax_rate),
                 "default_security_deposit": float((t.settings or {}).get("defaultSecurityDeposit", 0)),
                 "payment_accounts": payment_accounts_by_tenant.get(t.id) or DEFAULT_PAYMENT_ACCOUNTS,
@@ -1211,6 +1318,7 @@ async def get_three_month_calendar(
                         "combined_hall_rate_percent": float(getattr(h, "combined_hall_rate_percent", 85) or 85),
                         "combinable_with_hall_id": _active_partner(halls_by_tenant.get(t.id, []), h),
                         "cleaning_buffer_minutes": h.cleaning_buffer_minutes,
+                        "location": serialize_location(h, fallback_tenant=t),
                     }
                     for h in halls_by_tenant.get(t.id, [])
                 ],
@@ -1312,6 +1420,7 @@ async def list_staff_events(
         .scalars()
         .all()
     }
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
     active_halls_list = [h for h in halls.values() if h.lifecycle == RecordLifecycle.ACTIVE]
     def _ev_hall_ids(ev_obj: Event) -> list[uuid.UUID]:
         inv = invoices.get(ev_obj.id)
@@ -1333,6 +1442,15 @@ async def list_staff_events(
             "start_time": ev.start_time.isoformat(),
             "end_time": ev.end_time.isoformat(),
             "status": ev.status.value,
+            "hold_expires_at": (
+                (
+                    ev.hold_expires_at.isoformat()
+                    if getattr(ev, "hold_expires_at", None)
+                    else HoldPolicyService.compute_hold_expires_at(tenant, ev.created_at).isoformat()
+                )
+                if ev.status == EventStatus.HOLD_48H
+                else None
+            ),
             "guest_count": ev.guest_count,
             "total_amount": float(invoices[ev.id].total_amount) if ev.id in invoices else 0.0,
             "paid_amount": float(paid_by_inv.get(invoices[ev.id].id, Decimal("0.00"))) if ev.id in invoices else 0.0,
@@ -1343,6 +1461,7 @@ async def list_staff_events(
             "closing_remarks": ev.closing_remarks,
             "reopened_reason": ev.reopened_reason,
             "security_status": sec_profiles.get(ev.id, "DRAFT"),
+            **PublicAgendaService.serialize_admin_state(ev, tenant),
         }
         for ev in events
     ]
@@ -1539,3 +1658,233 @@ async def update_event_status(
     )
     await db.commit()
     return {"status": ev.status.value}
+
+
+class ExtendHoldBody(BaseModel):
+    extra_hours: int = Field(default=6, ge=1, le=24)
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+@router.post("/erp/bookings/{event_id}/release-hold")
+async def release_provisional_hold(
+    event_id: uuid.UUID,
+    auth: AuthContext = Depends(
+        require_roles(
+            {UserType.INTERNAL_STAFF},
+            {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SALES_MANAGER, StaffRole.FINANCE},
+        )
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    ev = (
+        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id).with_for_update())
+    ).scalar_one_or_none()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Event not found")
+    if ev.status != EventStatus.HOLD_48H:
+        raise HTTPException(status_code=409, detail="Only provisional holds can be manually released")
+
+    inv = (
+        await db.execute(select(Invoice).where(Invoice.event_id == ev.id, Invoice.tenant_id == auth.tenant_id))
+    ).scalar_one_or_none()
+    if inv:
+        milestones = (
+            await db.execute(
+                select(PaymentMilestone).where(
+                    PaymentMilestone.invoice_id == inv.id,
+                    PaymentMilestone.tenant_id == auth.tenant_id,
+                )
+            )
+        ).scalars().all()
+        if any(m.status in {"PAID", "VERIFIED"} or Decimal(str(m.paid_amount)) > 0 for m in milestones):
+            raise HTTPException(status_code=409, detail="Cannot release hold with recorded payments")
+
+        accrual_je = (
+            await db.execute(
+                select(JournalEntry).where(
+                    JournalEntry.tenant_id == auth.tenant_id,
+                    JournalEntry.idempotency_key == f"INV_ACCRUAL:{inv.id}",
+                    JournalEntry.status == "POSTED",
+                )
+            )
+        ).scalar_one_or_none()
+        if accrual_je:
+            await DoubleEntryService.reverse_entry(
+                db=db,
+                tenant_id=auth.tenant_id,
+                user_id=auth.user.id,
+                entry_id=accrual_je.id,
+                reason="Provisional hold manually released by venue staff",
+            )
+        inv.status = InvoiceStatus.VOIDED
+
+    ev.status = EventStatus.CANCELLED
+    db.add(
+        AuditLog(
+            tenant_id=auth.tenant_id,
+            event_id=ev.id,
+            actor_id=auth.user.id,
+            action="HOLD_MANUALLY_RELEASED",
+            new_value={"event_id": str(ev.id), "status": ev.status.value},
+        )
+    )
+    await db.commit()
+    return {"status": "RELEASED", "event_id": str(ev.id), "event_status": ev.status.value}
+
+
+@router.post("/erp/bookings/{event_id}/extend-hold")
+async def extend_provisional_hold(
+    event_id: uuid.UUID,
+    body: ExtendHoldBody,
+    auth: AuthContext = Depends(
+        require_roles(
+            {UserType.INTERNAL_STAFF},
+            {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SALES_MANAGER},
+        )
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    ev = (
+        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id).with_for_update())
+    ).scalar_one_or_none()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Event not found")
+    if ev.status != EventStatus.HOLD_48H:
+        raise HTTPException(status_code=409, detail="Only provisional holds can be extended")
+
+    now = utcnow()
+    current_exp = getattr(ev, "hold_expires_at", None) or (ev.created_at + timedelta(hours=12))
+    anchor = max(now, current_exp)
+    new_exp = min(now + timedelta(hours=24), anchor + timedelta(hours=body.extra_hours))
+    ev.hold_expires_at = new_exp
+
+    inv = (
+        await db.execute(select(Invoice).where(Invoice.event_id == ev.id, Invoice.tenant_id == auth.tenant_id))
+    ).scalar_one_or_none()
+    if inv:
+        first_ms = (
+            await db.execute(
+                select(PaymentMilestone)
+                .where(
+                    PaymentMilestone.invoice_id == inv.id,
+                    PaymentMilestone.tenant_id == auth.tenant_id,
+                    PaymentMilestone.is_security_deposit == False,  # noqa: E712
+                    PaymentMilestone.status == "PENDING",
+                )
+                .order_by(PaymentMilestone.due_date.asc())
+            )
+        ).scalars().first()
+        if first_ms:
+            first_ms.due_date = new_exp
+
+    db.add(
+        AuditLog(
+            tenant_id=auth.tenant_id,
+            event_id=ev.id,
+            actor_id=auth.user.id,
+            action="HOLD_MANUALLY_EXTENDED",
+            old_value={"hold_expires_at": current_exp.isoformat()},
+            new_value={"hold_expires_at": new_exp.isoformat(), "reason": body.reason},
+        )
+    )
+    await db.commit()
+    return {
+        "status": "EXTENDED",
+        "event_id": str(ev.id),
+        "hold_expires_at": new_exp.isoformat(),
+    }
+
+
+class ModerateEventPublicAgendaBody(BaseModel):
+    action: Literal["APPROVE", "HIDE", "RESET"]
+    remarks: Optional[str] = Field(default=None, max_length=500)
+
+
+@router.post("/erp/bookings/{event_id}/public-agenda")
+async def moderate_event_public_agenda(
+    event_id: uuid.UUID,
+    body: ModerateEventPublicAgendaBody,
+    auth: AuthContext = Depends(
+        require_roles(
+            {UserType.INTERNAL_STAFF},
+            {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SALES_MANAGER},
+        )
+    ),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    ev = (
+        await db.execute(select(Event).where(Event.id == event_id, Event.tenant_id == auth.tenant_id).with_for_update())
+    ).scalar_one_or_none()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Event not found")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    old_state = PublicAgendaService.serialize_admin_state(ev, tenant)
+    PublicAgendaService.moderate_event(ev, tenant, action=body.action, actor_id=auth.user.id)
+    new_state = PublicAgendaService.serialize_admin_state(ev, tenant)
+    audit_new = dict(new_state)
+    if body.remarks and body.remarks.strip():
+        audit_new["remarks"] = body.remarks.strip()
+    db.add(
+        AuditLog(
+            tenant_id=auth.tenant_id,
+            event_id=ev.id,
+            actor_id=auth.user.id,
+            action=f"EVENT_PUBLIC_AGENDA_{body.action}",
+            old_value=old_state,
+            new_value=audit_new,
+        )
+    )
+    await db.commit()
+    return {
+        "status": "UPDATED",
+        "event_id": str(ev.id),
+        **new_state,
+    }
+
+
+@router.get("/public/agenda")
+async def get_platform_public_agenda(
+    request: Request,
+    tenant_slug: Optional[str] = Query(default=None),
+    hall_id: Optional[uuid.UUID] = Query(default=None),
+    from_date: Optional[date] = Query(default=None),
+    days: int = Query(default=180, ge=1, le=365),
+    limit: int = Query(default=100, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+):
+    check_endpoint_rate_limit(request, "public.agenda", max_requests=60, window_seconds=60)
+    return await PublicAgendaService.query_public_agenda(
+        db,
+        tenant_slug=tenant_slug.strip().lower() if tenant_slug and tenant_slug.strip() else None,
+        hall_id=hall_id,
+        from_date=from_date,
+        days=days,
+        limit=limit,
+    )
+
+
+@router.get("/public/tenants/{slug}/agenda")
+async def get_tenant_public_agenda(
+    slug: str,
+    request: Request,
+    hall_id: Optional[uuid.UUID] = Query(default=None),
+    from_date: Optional[date] = Query(default=None),
+    days: int = Query(default=180, ge=1, le=365),
+    limit: int = Query(default=100, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+):
+    check_endpoint_rate_limit(request, "public.agenda", max_requests=60, window_seconds=60)
+    return await PublicAgendaService.query_public_agenda(
+        db,
+        tenant_slug=slug.strip().lower(),
+        hall_id=hall_id,
+        from_date=from_date,
+        days=days,
+        limit=limit,
+    )

@@ -23,6 +23,15 @@ class Hall(UUIDPkMixin, TenantOwnedMixin, Base):
     combined_hall_rate_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=Decimal("85.00"))
     cleaning_buffer_minutes: Mapped[int] = mapped_column(Integer, default=120)
     combinable_with_hall_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    latitude: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 7), nullable=True)
+    longitude: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 7), nullable=True)
+    map_zoom: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    google_maps_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    plus_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    city_ar: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    city_en: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    address_ar: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    address_en: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     lifecycle: Mapped[RecordLifecycle] = mapped_column(Enum(RecordLifecycle), default=RecordLifecycle.ACTIVE)
 
 

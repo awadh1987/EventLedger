@@ -85,6 +85,15 @@ const LIFECYCLE_BADGE: Record<RecordLifecycle, string> = {
   DELETED: 'border-rose-500/40 bg-rose-500/15 text-rose-600 dark:text-rose-300',
 };
 
+function lifecycleLabel(l: string, locale: 'ar' | 'en'): string {
+  const isRtl = locale === 'ar';
+  if (l === 'ACTIVE') return isRtl ? 'نشط' : 'Active';
+  if (l === 'DRAFT') return isRtl ? 'مسودة' : 'Draft';
+  if (l === 'ARCHIVED') return isRtl ? 'مؤرشف' : 'Archived';
+  if (l === 'DELETED') return isRtl ? 'محذوف' : 'Deleted';
+  return l;
+}
+
 export default function SystemLookupsPage() {
   const params = useParams<{ locale: string }>();
   const locale: 'ar' | 'en' = params?.locale === 'en' ? 'en' : 'ar';
@@ -442,8 +451,8 @@ export default function SystemLookupsPage() {
               </button>
             )}
           </div>
-          <form onSubmit={handleSubmit} className="grid gap-3 md:grid-cols-6">
-            <div className="md:col-span-2">
+          <form onSubmit={handleSubmit} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+            <div className="sm:col-span-2 lg:col-span-2">
               <SelectOrOther
                 options={categoryOptions}
                 value={category}
@@ -457,6 +466,7 @@ export default function SystemLookupsPage() {
               />
             </div>
             <input
+              dir="ltr"
               value={code}
               onChange={(e) => setCode(e.target.value.toUpperCase())}
               required
@@ -471,6 +481,7 @@ export default function SystemLookupsPage() {
               className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
             />
             <input
+              dir="ltr"
               value={labelEn}
               onChange={(e) => setLabelEn(e.target.value)}
               required
@@ -483,9 +494,9 @@ export default function SystemLookupsPage() {
                 onChange={(e) => setLifecycle(e.target.value as RecordLifecycle)}
                 className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950"
               >
-                <option value="ACTIVE">ACTIVE</option>
-                <option value="DRAFT">DRAFT</option>
-                <option value="ARCHIVED">ARCHIVED</option>
+                <option value="ACTIVE">{lifecycleLabel('ACTIVE', locale)}</option>
+                <option value="DRAFT">{lifecycleLabel('DRAFT', locale)}</option>
+                <option value="ARCHIVED">{lifecycleLabel('ARCHIVED', locale)}</option>
               </select>
               <button
                 type="submit"
@@ -518,7 +529,7 @@ export default function SystemLookupsPage() {
             <option value="ALL">{tr('كل الفئات', 'All Categories')}</option>
             {categoryOptions.map((c) => (
               <option key={c.value} value={c.value}>
-                {c.value}
+                {isRtl ? c.labelAr : c.labelEn}
               </option>
             ))}
           </select>
@@ -528,9 +539,9 @@ export default function SystemLookupsPage() {
             className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
           >
             <option value="ALL">{tr('كل الحالات', 'All Lifecycles')}</option>
-            <option value="ACTIVE">ACTIVE</option>
-            <option value="DRAFT">DRAFT</option>
-            <option value="ARCHIVED">ARCHIVED</option>
+            <option value="ACTIVE">{lifecycleLabel('ACTIVE', locale)}</option>
+            <option value="DRAFT">{lifecycleLabel('DRAFT', locale)}</option>
+            <option value="ARCHIVED">{lifecycleLabel('ARCHIVED', locale)}</option>
           </select>
         </SpotlightCard>
 
@@ -543,13 +554,13 @@ export default function SystemLookupsPage() {
               key: 'cat',
               headerAr: 'الفئة',
               headerEn: 'Category',
-              render: (r) => <span className="font-mono text-xs font-semibold">{r.category}</span>,
+              render: (r) => <span dir="ltr" className="font-mono text-xs font-semibold">{r.category}</span>,
             },
             {
               key: 'code',
               headerAr: 'الرمز',
               headerEn: 'Code',
-              render: (r) => <span className="font-mono text-xs">{r.code}</span>,
+              render: (r) => <span dir="ltr" className="font-mono text-xs">{r.code}</span>,
             },
             {
               key: 'label',
@@ -584,7 +595,7 @@ export default function SystemLookupsPage() {
                 >
                   {['DRAFT', 'ACTIVE', 'ARCHIVED'].map((l) => (
                     <option key={l} value={l}>
-                      {l}
+                      {lifecycleLabel(l, locale)}
                     </option>
                   ))}
                 </select>

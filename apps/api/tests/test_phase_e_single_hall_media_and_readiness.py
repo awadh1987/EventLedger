@@ -268,6 +268,7 @@ async def test_readiness_health_overdue_hold_sweep_and_rate_limits():
         async with AsyncSessionLocal() as db:
             ev = (await db.execute(select(Event).where(Event.id == ev_id))).scalar_one()
             ev.created_at = dt.datetime.utcnow() - dt.timedelta(hours=50)
+            ev.hold_expires_at = dt.datetime.utcnow() - dt.timedelta(hours=2)
             await db.commit()
 
         sweep_res = await sweep_overdue_48h_holds_async()

@@ -13,12 +13,13 @@ from app.models.tenant import Tenant
 from app.models.users import User
 from app.services.accounting_service import DoubleEntryService
 from app.services.comms_service import CommsService
+from app.services.hold_policy_service import HoldPolicyService
 
 celery_app = Celery("eventledger_worker", broker=settings.REDIS_URL, backend=settings.REDIS_URL)
 celery_app.conf.beat_schedule = {
     "sweep-overdue-48h-holds": {
         "task": "eventledger.sweep_overdue_48h_holds",
-        "schedule": crontab(minute="*/15"),
+        "schedule": crontab(minute="*/5"),
     },
     "send-lifecycle-reminders": {
         "task": "eventledger.send_lifecycle_reminders",
@@ -27,13 +28,17 @@ celery_app.conf.beat_schedule = {
 }
 
 
-async def _expire_hold_async(event_id_str: str, hold_hours: int = 12) -> str:
+async def _expire_hold_async(event_id_str: str, hold_hours: int | None = None) -> str:
     event_id = uuid.UUID(event_id_str)
-    effective_hours = max(1, int(hold_hours or 12))
     async with AsyncSessionLocal() as db:
         ev = (await db.execute(select(Event).where(Event.id == event_id))).scalar_one_or_none()
         if not ev or ev.status != EventStatus.HOLD_48H:
             return "SKIPPED"
+        tenant = (await db.execute(select(Tenant).where(Tenant.id == ev.tenant_id))).scalar_one_or_none()
+        if hold_hours is None:
+            effective_hours = int(HoldPolicyService.get_policy(tenant)["hold_window_hours"])
+        else:
+            effective_hours = max(1, int(hold_hours))
 
         inv = (
             await db.execute(select(Invoice).where(Invoice.event_id == ev.id, Invoice.tenant_id == ev.tenant_id))
@@ -92,7 +97,6 @@ async def _expire_hold_async(event_id_str: str, hold_hours: int = 12) -> str:
                 send_email=bool(client.email),
                 locale=lang,
             )
-        tenant = (await db.execute(select(Tenant).where(Tenant.id == ev.tenant_id))).scalar_one_or_none()
         if tenant:
             await CommsService.notify_tenant_staff(
                 db,
@@ -109,7 +113,7 @@ async def _expire_hold_async(event_id_str: str, hold_hours: int = 12) -> str:
         return "EXPIRED_AND_CANCELLED"
 
 
-async def sweep_overdue_48h_holds_async() -> dict:
+async def sweep_overdue_holds_async() -> dict:
     now = utcnow()
     checked = 0
     expired = 0
@@ -118,20 +122,21 @@ async def sweep_overdue_48h_holds_async() -> dict:
         tenants = (await db.execute(select(Tenant).where(Tenant.is_active == True))).scalars().all()  # noqa: E712
         overdue_items: list[tuple[str, int]] = []
         for t in tenants:
-            hold_hours = int((t.settings or {}).get("holdExpiryHours", 12) or 12) if isinstance(t.settings, dict) else 12
-            eff_h = max(1, hold_hours)
-            cutoff = now - timedelta(hours=eff_h)
+            policy = HoldPolicyService.get_policy(t)
+            if not policy.get("auto_release_enabled", True):
+                continue
+            eff_h = int(policy["hold_window_hours"])
             rows = (
                 await db.execute(
-                    select(Event.id).where(
+                    select(Event).where(
                         Event.tenant_id == t.id,
                         Event.status == EventStatus.HOLD_48H,
-                        Event.created_at <= cutoff,
                     )
                 )
             ).scalars().all()
-            for eid in rows:
-                overdue_items.append((str(eid), eff_h))
+            for ev in rows:
+                if HoldPolicyService.is_hold_expired_unpaid(ev, t, now=now):
+                    overdue_items.append((str(ev.id), eff_h))
     for eid_str, eff_h in overdue_items:
         checked += 1
         outcome = await _expire_hold_async(eid_str, hold_hours=eff_h)
@@ -142,8 +147,11 @@ async def sweep_overdue_48h_holds_async() -> dict:
     return {"checked": checked, "expired": expired, "skipped_paid_or_review": skipped_paid}
 
 
+sweep_overdue_48h_holds_async = sweep_overdue_holds_async
+
+
 async def _process_all_lifecycle_reminders_async() -> dict:
-    hold_sweep = await sweep_overdue_48h_holds_async()
+    hold_sweep = await sweep_overdue_holds_async()
     summary = {"tenants": 0, "reminded_holds": 0, "reminded_events": 0, "hold_sweep": hold_sweep}
     async with AsyncSessionLocal() as db:
         tenants = (await db.execute(select(Tenant).where(Tenant.is_active == True))).scalars().all()  # noqa: E712

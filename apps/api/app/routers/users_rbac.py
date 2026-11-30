@@ -26,6 +26,7 @@ from app.core.security import (
 from app.models.events import AuditLog
 from app.models.tenant import Tenant
 from app.models.users import StaffProfile, StaffRole, User, UserType
+from app.services.entitlement_service import enforce_staff_quota
 
 router = APIRouter(prefix="/api/v1", tags=["Tenant Users, RBAC & Platform User Oversight"])
 
@@ -238,6 +239,10 @@ async def create_tenant_user(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    await enforce_staff_quota(db, tenant)
     if (
         body.staff_role == StaffRole.OWNER
         and auth.user.user_type != UserType.SUPER_ADMIN

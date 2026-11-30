@@ -6,6 +6,7 @@ import { useParams } from 'next/navigation';
 import {
   ArrowUpRight,
   CalendarCheck,
+  CalendarDays,
   CheckCircle2,
   FileSignature,
   Lock,
@@ -16,17 +17,20 @@ import {
   Sparkles,
   XCircle,
 } from 'lucide-react';
+import { PublicAgendaSection } from '@/components/booking/PublicAgendaSection';
 import ThreeMonthBookingEngine from '@/components/booking/ThreeMonthBookingEngine';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownloadsSection';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { ApiError, apiFetch, tenantPath } from '@/lib/api';
+import { ApiError, apiFetch, localizedVenueCity, localizedVenueName, tenantPath } from '@/lib/api';
 
 interface PublicDirectoryTenant {
   id: string;
   name: string;
   slug: string;
   currency: string;
+  city_ar?: string | null;
+  city_en?: string | null;
   halls_count: number;
   branding: {
     primaryColor?: string;
@@ -57,6 +61,7 @@ export default function SaasMarketingLandingPage() {
 
   const [tenants, setTenants] = useState<PublicDirectoryTenant[]>([]);
   const [tenantsLoading, setTenantsLoading] = useState(true);
+  const [landingScheduleTab, setLandingScheduleTab] = useState<'CALENDAR' | 'AGENDA'>('CALENDAR');
 
   const [verifyCode, setVerifyCode] = useState('');
   const [verifying, setVerifying] = useState(false);
@@ -151,10 +156,10 @@ export default function SaasMarketingLandingPage() {
     },
     {
       num: '03',
-      title: tr('ثبّت بحجز 12 ساعة أو ادفع وأصدر QR', '12h Hold or Instant Deposit & VIP QR Passes'),
+      title: tr('حجز مرن أو عربون فوري وإصدار QR', 'Flexible Hold or Deposit & VIP QR Passes'),
       desc: tr(
-        'احجز فوراً لمدة 12 ساعة أو ارفع إيصال العربون، ووقّع عقدك إلكترونياً وأصدر تصاريح الضيوف.',
-        'Lock a 12-hour hold or submit deposit immediately, e-sign your contract, and generate guest QR gate passes.'
+        'احجز مؤقتاً وفق سياسة القاعة أو ارفع إيصال العربون، ووقّع عقدك إلكترونياً وأصدر تصاريح الضيوف.',
+        'Lock a venue-approved hold or submit deposit immediately, e-sign your contract, and generate guest QR gate passes.'
       ),
     },
   ];
@@ -214,13 +219,14 @@ export default function SaasMarketingLandingPage() {
             <p className="text-start text-sm text-slate-600 dark:text-slate-400 sm:text-base">
               {tr(
                 'استعرض التوفر الفوري لثلاثة أشهر عبر جميع القاعات المسجلة، احسب التكلفة بالضيافة والتجهيزات، وثبّت حجزك المبدئي خلال ثوانٍ.',
-                'Browse 3 months of live availability across all registered venues, calculate catering and decor packages, and lock a 12-hour hold in seconds.'
+                'Browse 3 months of live availability across all registered venues, calculate catering and decor packages, and lock your event date in seconds.'
               )}
             </p>
 
             <div className="flex flex-wrap gap-3">
               <a
                 href="#booking-calendar"
+                onClick={() => setLandingScheduleTab('CALENDAR')}
                 className="inline-flex min-h-[44px] items-center rounded-xl bg-[var(--brand-primary,#D4AF37)] px-6 py-3 text-sm font-bold text-slate-950 shadow-lg transition hover:opacity-90"
               >
                 {tr('تصفح تقويم الحجز لثلاثة أشهر', 'Browse 3-Month Booking Calendar')}
@@ -231,6 +237,19 @@ export default function SaasMarketingLandingPage() {
               >
                 {tr('استكشاف القاعات النشطة', 'Explore Active Venues')}
               </a>
+            </div>
+            <div className="pt-1 text-start">
+              <Link
+                href={`/${locale}/saas-portal`}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--brand-primary,#D4AF37)] hover:underline"
+              >
+                <span>
+                  {tr(
+                    'هل تملك قاعة أو مركز مؤتمرات؟ افتح بوابة عملاء إيفنت ليدجر ←',
+                    'Own a venue or conference center? Open EventLedger Client Portal →'
+                  )}
+                </span>
+              </Link>
             </div>
           </div>
 
@@ -334,6 +353,7 @@ export default function SaasMarketingLandingPage() {
                 <div className="px-5 pb-5">
                   <a
                     href="#booking-calendar"
+                    onClick={() => setLandingScheduleTab('CALENDAR')}
                     className="inline-flex items-center gap-1 text-xs font-bold text-[var(--brand-primary,#D4AF37)] hover:underline"
                   >
                     <span>{tr('تحقق من التوفر في التقويم', 'Check availability in calendar')}</span>
@@ -364,9 +384,54 @@ export default function SaasMarketingLandingPage() {
           </div>
         </section>
 
-        {/* Cross-Venue 3-Month Rolling Booking Calendar */}
+        {/* Cross-Venue 3-Month Rolling Booking Calendar & Optional Public Agenda */}
         <section id="booking-calendar" className="scroll-mt-20 space-y-6">
-          <ThreeMonthBookingEngine mode="GLOBAL_ROOT" locale={locale} />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label={tr('التقويم والأجندة العامة', 'Availability Calendar & Public Agenda')}
+              className="inline-flex rounded-xl border border-slate-200 bg-white/90 p-1 shadow-sm dark:border-slate-800 dark:bg-slate-900/80"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={landingScheduleTab === 'CALENDAR'}
+                onClick={() => setLandingScheduleTab('CALENDAR')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors motion-reduce:transition-none ${
+                  landingScheduleTab === 'CALENDAR'
+                    ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                    : 'text-slate-600 hover:text-[var(--brand-primary,#D4AF37)] dark:text-slate-300'
+                }`}
+              >
+                <CalendarCheck className="h-3.5 w-3.5" />
+                <span>{tr('تقويم التوفر والحجز لثلاثة أشهر', '3-Month Availability Calendar')}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={landingScheduleTab === 'AGENDA'}
+                onClick={() => setLandingScheduleTab('AGENDA')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors motion-reduce:transition-none ${
+                  landingScheduleTab === 'AGENDA'
+                    ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                    : 'text-slate-600 hover:text-[var(--brand-primary,#D4AF37)] dark:text-slate-300'
+                }`}
+              >
+                <CalendarDays className="h-3.5 w-3.5" />
+                <span>{tr('أجندة الفعاليات العامة', 'Public Agenda')}</span>
+              </button>
+            </div>
+          </div>
+
+          {landingScheduleTab === 'CALENDAR' ? (
+            <ThreeMonthBookingEngine mode="GLOBAL_ROOT" locale={locale} />
+          ) : (
+            <PublicAgendaSection
+              mode="GLOBAL_ROOT"
+              locale={locale}
+              onBookSlotClick={() => setLandingScheduleTab('CALENDAR')}
+            />
+          )}
         </section>
 
         {/* Active Venue Workspaces Directory */}
@@ -392,7 +457,7 @@ export default function SaasMarketingLandingPage() {
                 const tagline = isRtl ? t.branding.heroTaglineAr : t.branding.heroTaglineEn;
                 return (
                   <Link key={t.id} href={tenantPath(locale, t.slug, '/venue')} className="group block">
-                    <SpotlightCard className="flex h-full flex-col justify-between gap-4 text-start transition group-hover:border-[var(--brand-primary,#D4AF37)]">
+                    <SpotlightCard interactive className="flex h-full flex-col justify-between gap-4 text-start transition group-hover:border-[var(--brand-primary,#D4AF37)]/70">
                       <div className="space-y-2">
                         <div className="flex items-center justify-between gap-2">
                           <span
@@ -405,7 +470,14 @@ export default function SaasMarketingLandingPage() {
                             {t.halls_count} {isRtl ? 'قاعة' : t.halls_count === 1 ? 'Hall' : 'Halls'} · {t.currency}
                           </span>
                         </div>
-                        <h3 className="text-base font-bold text-slate-900 dark:text-white">{t.name}</h3>
+                        <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                          {localizedVenueName(t.name, locale) || t.name}
+                        </h3>
+                        {localizedVenueCity(t, locale) && (
+                          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            {localizedVenueCity(t, locale)}
+                          </p>
+                        )}
                         {tagline && <p className="line-clamp-2 text-xs text-slate-600 dark:text-slate-400">{tagline}</p>}
                       </div>
                       <div className="flex items-center justify-between border-t border-slate-200 pt-3 text-xs font-semibold text-[var(--brand-primary,#D4AF37)] dark:border-slate-800">
@@ -439,6 +511,34 @@ export default function SaasMarketingLandingPage() {
           </div>
         </section>
 
+        {/* Prominent Venue Owner Portal CTA */}
+        <section className="rounded-2xl border border-[var(--brand-primary,#D4AF37)]/40 bg-[var(--brand-primary,#D4AF37)]/10 p-6 text-start">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+                {tr('هل تدير قاعة أفراح أو مركز مؤتمرات؟', 'Managing a wedding hall or conference center?')}
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                {tr(
+                  'انضم إلى EventLedger SaaS واحصل على موقعك المستقل ونظام الحجز، المحاسبة، وبوابة الأمن خلال دقائق.',
+                  'Join EventLedger SaaS to launch your white-label storefront, ERP accounting, and smart QR gate control in minutes.'
+                )}
+              </p>
+            </div>
+            <Link
+              href={`/${locale}/saas-portal`}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--brand-primary,#D4AF37)] px-5 py-2.5 text-xs font-bold text-slate-950 shadow"
+            >
+              <span>
+                {tr(
+                  'هل تملك قاعة أو مركز مؤتمرات؟ افتح بوابة عملاء EventLedger ←',
+                  'Own a venue or conference center? Open EventLedger Client Portal →'
+                )}
+              </span>
+            </Link>
+          </div>
+        </section>
+
         {/* Official Desktop (.exe) & Mobile (.apk) Releases */}
         <NativeAppDownloadsSection locale={locale} mode="PLATFORM" />
 
@@ -446,7 +546,7 @@ export default function SaasMarketingLandingPage() {
         <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-8 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
           <span>EventLedger · {tr('منصة حجز القاعات والفعاليات', 'Venue & Conference Reservation Platform')}</span>
           <Link href={`/${locale}/saas-portal`} className="font-semibold text-[var(--brand-primary,#D4AF37)] hover:underline">
-            {tr('هل تمتلك قاعة أو مركز مؤتمرات؟ افتح بوابة إيفنت ليدجر ←', 'Own a venue or conference center? Open EventLedger Client Portal →')}
+            {tr('هل تملك قاعة أو مركز مؤتمرات؟ افتح بوابة عملاء إيفنت ليدجر ←', 'Own a venue or conference center? Open EventLedger Client Portal →')}
           </Link>
         </footer>
       </main>

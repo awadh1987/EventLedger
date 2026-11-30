@@ -1,43 +1,36 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import { CycleSpinner } from './CycleLoadingOverlay';
+import { clearAuthStorage, getExplicitTenantSlugFromLocation, hasAnyPartitionedSession } from '@/lib/api';
 
 const THIRTY_MINUTES_MS = 30 * 60 * 1000;
-const TOKEN_KEYS = ['el_access_token', 'eventledger_token'];
-const USER_KEYS = ['el_auth_user', 'eventledger_user'];
-
-function hasStoredSession(): boolean {
-  if (typeof window === 'undefined') return false;
-  return TOKEN_KEYS.some((k) => Boolean(window.localStorage.getItem(k)));
-}
 
 function clearStoredSessionAndRedirect() {
   if (typeof window === 'undefined') return;
-  for (const k of [...TOKEN_KEYS, ...USER_KEYS]) {
-    window.localStorage.removeItem(k);
-    window.sessionStorage.removeItem(k);
-  }
   const path = window.location.pathname || '/ar';
   const locale = path.startsWith('/en') ? 'en' : 'ar';
-  const tenantMatch = path.match(/^\/(?:ar|en)\/t\/([^/]+)/i);
-  if (path.includes('/erp/') || path.includes('/admin')) {
-    window.location.href = `/${locale}/staff-login`;
-  } else if (tenantMatch?.[1]) {
-    window.location.href = `/${locale}/t/${tenantMatch[1]}/venue`;
+  const slug = getExplicitTenantSlugFromLocation(path);
+  clearAuthStorage(slug, { clearAll: true });
+  if (path.includes('/erp/') || path.includes('/admin') || path.includes('/gate')) {
+    window.location.href = slug && !path.includes('/admin') ? `/${locale}/t/${slug}/staff-login` : `/${locale}/staff-login`;
+  } else if (slug) {
+    window.location.href = `/${locale}/t/${slug}/venue`;
   } else {
     window.location.href = `/${locale}/login`;
   }
 }
 
 export function SessionKeepaliveModal() {
+  const pathname = usePathname() || '/ar';
   const [open, setOpen] = useState(false);
 
   const scheduleTimer = useCallback(() => {
     setOpen(false);
     if (typeof window === 'undefined') return null;
     return window.setTimeout(() => {
-      if (hasStoredSession()) {
+      if (hasAnyPartitionedSession()) {
         setOpen(true);
       }
     }, THIRTY_MINUTES_MS);
@@ -48,7 +41,7 @@ export function SessionKeepaliveModal() {
     let timerId = scheduleTimer();
 
     const resetOnStorage = (ev: StorageEvent) => {
-      if (ev.key && TOKEN_KEYS.includes(ev.key)) {
+      if (ev.key && ev.key.startsWith('el_session:')) {
         if (timerId) window.clearTimeout(timerId);
         timerId = scheduleTimer();
       }
@@ -63,8 +56,7 @@ export function SessionKeepaliveModal() {
 
   if (!open) return null;
 
-  const isRtl =
-    typeof window !== 'undefined' && window.location.pathname.startsWith('/ar');
+  const isRtl = !/^\/en(?:\/|$)/.test(pathname);
 
   const handleContinue = () => {
     setOpen(false);
@@ -85,8 +77,8 @@ export function SessionKeepaliveModal() {
       aria-live="assertive"
       className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-[2px]"
     >
-      <div className="w-full max-w-sm rounded-3xl border border-violet-400/30 bg-white p-6 text-center shadow-2xl dark:bg-slate-900">
-        <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-[#673AB7] shadow-lg shadow-[#673AB7]/35">
+      <div className="w-full max-w-sm rounded-3xl border border-amber-500/35 bg-white/95 p-6 text-center shadow-2xl dark:border-[var(--brand-primary,#D4AF37)]/40 dark:bg-slate-900/95">
+        <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-slate-950 shadow-lg shadow-[var(--brand-primary,#D4AF37)]/25 ring-1 ring-[var(--brand-primary,#D4AF37)]/50">
           <CycleSpinner size="lg" />
         </div>
         <h3 className="text-base font-bold text-slate-900 dark:text-white">
@@ -101,7 +93,7 @@ export function SessionKeepaliveModal() {
           <button
             type="button"
             onClick={handleContinue}
-            className="min-h-[42px] flex-1 rounded-xl bg-[#673AB7] px-4 py-2 text-xs font-bold text-white shadow-md shadow-[#673AB7]/25 transition hover:bg-[#5E35B1]"
+            className="min-h-[42px] flex-1 rounded-xl bg-[var(--brand-primary,#D4AF37)] px-4 py-2 text-xs font-bold text-slate-950 shadow-md shadow-[var(--brand-primary,#D4AF37)]/25 transition hover:opacity-90"
           >
             {isRtl ? 'نعم، استمرار' : 'Yes, Continue'}
           </button>

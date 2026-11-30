@@ -1,13 +1,17 @@
+import mimetypes
+import os
 import re
 import uuid
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import AuthContext, get_current_auth, require_roles
 from app.core.tenant_middleware import resolve_active_tenant_by_slug
@@ -15,11 +19,59 @@ from app.models.base import RecordLifecycle
 from app.models.tenant import Tenant, TenantBranding
 from app.models.users import StaffRole, User, UserType
 from app.models.venue import Hall
+from app.services.location_service import serialize_location
 
 router = APIRouter(tags=["media"])
+public_media_router = APIRouter(tags=["media-public"])
 
 MEDIA_ROOT = Path("/opt/eventledger/media")
+
+
+def get_media_root() -> Path:
+    raw_cfg = (getattr(settings, "MEDIA_DIR", None) or "").strip() or str(MEDIA_ROOT)
+    cfg_path = Path(raw_cfg)
+    if raw_cfg != "/opt/eventledger/media":
+        return cfg_path
+    if cfg_path.exists() or cfg_path.parent.exists():
+        return cfg_path
+    return Path(__file__).resolve().parents[3] / "media"
+
+
+def _guess_media_type(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext == ".mp4":
+        return "video/mp4"
+    if ext == ".webm":
+        return "video/webm"
+    if ext in (".mov", ".m4v"):
+        return "video/quicktime"
+    if ext == ".webp":
+        return "image/webp"
+    if ext == ".svg":
+        return "image/svg+xml"
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
+
+
+def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 65536):
+    remaining = end - start + 1
+    with path.open("rb") as fh:
+        fh.seek(start)
+        while remaining > 0:
+            data = fh.read(min(chunk_size, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+            yield data
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml"}
+ALLOWED_AVATAR_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+ALLOWED_AVATAR_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+MAX_AVATAR_BYTES = 5 * 1024 * 1024
 ALLOWED_VIDEO_TYPES = {"video/mp4", "video/webm", "video/quicktime"}
 ALLOWED_TYPES = ALLOWED_IMAGE_TYPES | ALLOWED_VIDEO_TYPES
 
@@ -89,6 +141,97 @@ class HallMediaUpdate(BaseModel):
     items: list[HallMediaItem] = Field(default_factory=list)
 
 
+async def _save_upload_file_with_limit(
+    file: UploadFile,
+    dest_path: Path,
+    *,
+    max_bytes: int,
+    oversize_detail: str,
+    empty_detail: str | None = None,
+    chunk_size: int = 512 * 1024,
+) -> int:
+    """Stream an upload to disk, closing the handle before unlinking rejected files."""
+    size_bytes = 0
+    oversized = False
+    with dest_path.open("wb") as out:
+        while chunk := await file.read(chunk_size):
+            size_bytes += len(chunk)
+            if size_bytes > max_bytes:
+                oversized = True
+                break
+            out.write(chunk)
+
+    if oversized:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=413, detail=oversize_detail)
+    if empty_detail and size_bytes == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=empty_detail)
+    return size_bytes
+
+
+@router.post("/auth/me/avatar")
+async def upload_my_avatar(
+    file: UploadFile = File(...),
+    persist: bool = Form(default=True),
+    db: AsyncSession = Depends(get_db),
+    auth: AuthContext = Depends(get_current_auth),
+):
+    content_type = (file.content_type or "").lower().split(";", 1)[0].strip()
+    if content_type not in ALLOWED_AVATAR_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported avatar image type. Allowed: JPEG, PNG, WebP, GIF.",
+        )
+
+    raw_ext = Path(file.filename or "").suffix.lower()
+    if raw_ext and raw_ext not in ALLOWED_AVATAR_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported avatar file extension. Allowed: .jpg, .jpeg, .png, .webp, .gif.",
+        )
+
+    if auth.user.user_type == UserType.SUPER_ADMIN and not auth.tenant_id:
+        scope_slug = "platform"
+    else:
+        if not auth.tenant_id:
+            raise HTTPException(status_code=403, detail="Tenant context required for user avatar")
+        tenant = (
+            await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))
+        ).scalar_one_or_none()
+        if not tenant:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        scope_slug = tenant.slug
+
+    ext = raw_ext or ALLOWED_AVATAR_TYPES[content_type]
+    filename = f"{uuid.uuid4().hex}{ext}"
+    target_dir = get_media_root() / scope_slug / "avatars"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = target_dir / filename
+
+    size_bytes = await _save_upload_file_with_limit(
+        file,
+        dest_path,
+        max_bytes=MAX_AVATAR_BYTES,
+        oversize_detail="Avatar image exceeds 5MB limit",
+        empty_detail="Uploaded avatar image is empty",
+        chunk_size=512 * 1024,
+    )
+
+    public_url = f"/media/{scope_slug}/avatars/{filename}"
+    if persist:
+        auth.user.avatar_url = public_url
+        await db.commit()
+
+    return {
+        "url": public_url,
+        "media_type": "image",
+        "content_type": content_type,
+        "size_bytes": size_bytes,
+        "persisted": bool(persist),
+    }
+
+
 @router.post("/erp/uploads/media")
 async def upload_media_file(
     request: Request,
@@ -105,20 +248,19 @@ async def upload_media_file(
 
     tenant = await _resolve_tenant(request, db, auth)
     safe_folder = re.sub(r"[^a-z0-9_-]", "", folder.lower()) or "general"
-    target_dir = MEDIA_ROOT / tenant.slug / safe_folder
+    target_dir = get_media_root() / tenant.slug / safe_folder
     target_dir.mkdir(parents=True, exist_ok=True)
 
     filename = _safe_filename(file.filename or "upload")
     dest_path = target_dir / filename
 
-    size_bytes = 0
-    with dest_path.open("wb") as out:
-        while chunk := await file.read(1024 * 1024):
-            size_bytes += len(chunk)
-            if size_bytes > 100 * 1024 * 1024:
-                dest_path.unlink(missing_ok=True)
-                raise HTTPException(status_code=413, detail="File exceeds 100MB limit")
-            out.write(chunk)
+    size_bytes = await _save_upload_file_with_limit(
+        file,
+        dest_path,
+        max_bytes=100 * 1024 * 1024,
+        oversize_detail="File exceeds 100MB limit",
+        chunk_size=1024 * 1024,
+    )
 
     public_url = f"/media/{tenant.slug}/{safe_folder}/{filename}"
     media_type = "video" if content_type in ALLOWED_VIDEO_TYPES else "image"
@@ -228,6 +370,7 @@ async def get_public_venue_media(
     return {
         "tenant_slug": tenant.slug,
         "venue_name": tenant.name,
+        "location": serialize_location(tenant),
         "profile_media": {
             "owner_avatar_url": profile_media.get("owner_avatar_url"),
             "logo_light_url": (branding.logo_light_url if branding else None) or profile_media.get("logo_light_url"),
@@ -242,8 +385,73 @@ async def get_public_venue_media(
                 "capacity_banquet": h.capacity_banquet,
                 "capacity_theater": h.capacity_theater,
                 "base_price": float(h.base_price) if h.base_price is not None else 0,
+                "location": serialize_location(h, fallback_tenant=tenant),
                 "media": hall_media_map.get(str(h.id), {"cover_image_url": None, "items": []}),
             }
             for h in halls
         ],
     }
+
+
+@public_media_router.api_route("/media/{file_path:path}", methods=["GET", "HEAD"])
+async def serve_public_media(file_path: str, request: Request):
+    root = get_media_root().resolve()
+    target = (root / file_path).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Media asset not found")
+
+    file_size = target.stat().st_size
+    content_type = _guess_media_type(target)
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=86400",
+        "Cross-Origin-Resource-Policy": "cross-origin",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+    range_header = (request.headers.get("range") or "").strip()
+    if range_header and range_header.startswith("bytes="):
+        spec = range_header[len("bytes="):].split(",", 1)[0].strip()
+        if "-" not in spec:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+        start_s, end_s = spec.split("-", 1)
+        try:
+            if start_s == "":
+                suffix_len = int(end_s)
+                if suffix_len <= 0:
+                    return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+                start = max(0, file_size - suffix_len)
+                end = file_size - 1
+            else:
+                start = int(start_s)
+                end = int(end_s) if end_s else file_size - 1
+        except ValueError:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+
+        if start < 0 or start >= file_size or end < start:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+        end = min(end, file_size - 1)
+        length = end - start + 1
+        headers = {
+            **base_headers,
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(length),
+        }
+        if request.method == "HEAD":
+            return Response(status_code=206, media_type=content_type, headers=headers)
+        return StreamingResponse(
+            _iter_file_range(target, start, end),
+            status_code=206,
+            media_type=content_type,
+            headers=headers,
+        )
+
+    headers = {**base_headers, "Content-Length": str(file_size)}
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type=content_type, headers=headers)
+    return StreamingResponse(
+        _iter_file_range(target, 0, max(0, file_size - 1)) if file_size > 0 else iter([b""]),
+        status_code=200,
+        media_type=content_type,
+        headers=headers,
+    )

@@ -60,7 +60,7 @@ export function BackButton({
         onClick={handleClick}
         aria-label={accessibleLabel}
         title={accessibleLabel}
-        className={`inline-flex shrink-0 items-center justify-center rounded-lg border border-slate-200/90 bg-white/90 text-slate-700 shadow-sm transition hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-950 disabled:pointer-events-none disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200 dark:hover:text-white ${
+        className={`inline-flex shrink-0 items-center justify-center rounded-lg border border-slate-200/90 bg-white/90 text-slate-700 shadow-sm transition hover:border-[var(--brand-primary,#D4AF37)] hover:bg-[var(--brand-primary,#D4AF37)]/[0.06] hover:text-slate-950 disabled:pointer-events-none disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200 dark:hover:text-white ${
           compact ? 'h-8 w-8' : 'h-8 w-8'
         } ${className}`}
       >
@@ -76,7 +76,7 @@ export function BackButton({
       onClick={handleClick}
       aria-label={accessibleLabel}
       title={accessibleLabel}
-      className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100/80 font-semibold text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] hover:text-[var(--brand-primary,#D4AF37)] disabled:pointer-events-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-200 ${
+      className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100/80 font-semibold text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] hover:bg-[var(--brand-primary,#D4AF37)]/[0.06] hover:text-[var(--brand-primary,#D4AF37)] disabled:pointer-events-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-200 ${
         compact ? 'h-8 px-2.5 text-xs' : 'h-8 px-2.5 text-xs'
       } ${className}`}
     >

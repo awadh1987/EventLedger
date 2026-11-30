@@ -206,7 +206,53 @@ class ImportExportService:
 
             return HTML(string=html_content).write_pdf()
         except Exception:
-            return html_content.encode("utf-8")
+            plain = re.sub(r"<style[^>]*>.*?</style>", " ", html_content, flags=re.DOTALL | re.IGNORECASE)
+            plain = re.sub(r"<[^>]+>", "\n", plain)
+            plain = html.unescape(plain)
+            lines = [
+                re.sub(r"[^\x20-\x7E]", "?", ln.strip())
+                for ln in plain.splitlines()
+                if ln.strip()
+            ][:40]
+            if not lines:
+                lines = ["EventLedger PDF Document"]
+            text_ops = ["BT", "/F1 10 Tf", "40 770 Td", "14 TL"]
+            for idx, ln in enumerate(lines):
+                safe = ln[:95].replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+                if idx == 0:
+                    text_ops.append(f"({safe}) Tj")
+                else:
+                    text_ops.append(f"T* ({safe}) Tj")
+            text_ops.append("ET")
+            stream_data = "\n".join(text_ops).encode("latin-1", errors="replace")
+
+            objs = [
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+                b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+                (
+                    f"5 0 obj\n<< /Length {len(stream_data)} >>\nstream\n".encode("ascii")
+                    + stream_data
+                    + b"\nendstream\nendobj\n"
+                ),
+            ]
+            pdf = bytearray(b"%PDF-1.4\n")
+            offsets = [0]
+            for obj in objs:
+                offsets.append(len(pdf))
+                pdf.extend(obj)
+            xref_pos = len(pdf)
+            pdf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+            for off in offsets[1:]:
+                pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+            pdf.extend(
+                (
+                    f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\n"
+                    f"startxref\n{xref_pos}\n%%EOF\n"
+                ).encode("ascii")
+            )
+            return bytes(pdf)
 
     @staticmethod
     def _extract_invoice_line_items(invoice: Invoice, is_rtl: bool) -> list[dict]:

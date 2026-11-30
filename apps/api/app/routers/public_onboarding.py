@@ -26,6 +26,14 @@ from app.models.venue import CateringMenuItem, Hall, InventoryItem, PricingRule
 from app.services.accounting_service import DoubleEntryService
 from app.services.availability_service import AvailabilityService
 from app.services.comms_service import CommsService
+from app.services.entitlement_service import (
+    FX_RATES,
+    TIER_CATALOG,
+    apply_tier_defaults,
+    compute_currency_prices,
+    convert_usd_amount,
+    get_entitlement_snapshot,
+)
 from app.services.payment_methods_service import PaymentMethodsService
 from app.routers.tenant_settings import resolve_branding_tokens
 
@@ -65,7 +73,7 @@ DEFAULT_LOOKUPS = [
 
 async def ensure_tenant_catalog_defaults(db: AsyncSession, tenant_id, currency: str = "YER") -> dict:
     cur = (currency or "YER").strip().upper()
-    factor = Decimal("500") if cur == "YER" else (Decimal("3.75") if cur == "SAR" else Decimal("1"))
+    factor = FX_RATES.get(cur, Decimal("1.00"))
 
     def _amt(usd_val: str) -> Decimal:
         return (Decimal(usd_val) * factor).quantize(Decimal("0.01"))
@@ -263,39 +271,34 @@ async def list_public_platform_payment_methods(db: AsyncSession = Depends(get_db
 
 
 @router.get("/plans")
-async def list_plans():
-    return [
-        {
-            "tier": "BASIC",
-            "name_ar": "الباقة الأساسية",
-            "name_en": "Basic",
-            "price_monthly_usd": 79,
-            "max_halls": 1,
-            "max_staff": 5,
-            "features_ar": ["إدارة الحجوزات والتقويم", "بوابة العميل ومخطط القاعة", "فواتير PDF ثنائية اللغة"],
-            "features_en": ["Bookings & smart calendar", "Client portal & floor plan", "Bilingual PDF invoices"],
-        },
-        {
-            "tier": "PRO",
-            "name_ar": "الباقة الاحترافية",
-            "name_en": "Pro",
-            "price_monthly_usd": 199,
-            "max_halls": 1,
-            "max_staff": 25,
-            "features_ar": ["القيد المزدوج وميزان المراجعة", "تسعير الفترات (صباحي/مسائي/يوم كامل) ومعرض الوسائط", "أمر التشغيل BEO والواتساب"],
-            "features_en": ["Double-entry ledger & trial balance", "Slot pricing (Morning/Evening/Full-Day) & media gallery", "Live BEO & WhatsApp sync"],
-        },
-        {
-            "tier": "ENTERPRISE",
-            "name_ar": "باقة المؤسسات",
-            "name_en": "Enterprise",
-            "price_monthly_usd": 499,
-            "max_halls": 1,
-            "max_staff": 999,
-            "features_ar": ["نطاق مخصص وهوية بيضاء كاملة", "تطبيق سطح المكتب والأندرويد دون إنترنت", "دعم الأولوية والتدقيق المتقدم"],
-            "features_en": ["Custom domain & full white-label", "Offline desktop .exe & Android .apk", "Priority SLA & audit suite"],
-        },
-    ]
+async def list_plans(currency: str = Query(default="USD")):
+    cur = (currency or "USD").strip().upper()
+    if cur not in FX_RATES:
+        cur = "USD"
+    plans = []
+    for tier_enum in (SubscriptionTier.BASIC, SubscriptionTier.PRO, SubscriptionTier.ENTERPRISE):
+        spec = TIER_CATALOG[tier_enum]
+        usd = spec["price_monthly_usd"]
+        plans.append(
+            {
+                "tier": tier_enum.value,
+                "name_ar": spec["name_ar"],
+                "name_en": spec["name_en"],
+                "price_monthly_usd": float(usd),
+                "billing_currency": cur,
+                "price_monthly": float(convert_usd_amount(usd, cur)),
+                "prices": compute_currency_prices(usd),
+                "max_halls": spec["max_halls"],
+                "max_staff": spec["max_staff_users"],
+                "max_staff_users": spec["max_staff_users"],
+                "max_monthly_bookings": spec["max_monthly_bookings"],
+                "monthly_whatsapp_quota": spec["monthly_whatsapp_quota"],
+                "features": dict(spec["features"]),
+                "features_ar": list(spec["highlights_ar"]),
+                "features_en": list(spec["highlights_en"]),
+            }
+        )
+    return plans
 
 
 @router.get("/tenants/check-slug")
@@ -317,19 +320,43 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
     if (await db.execute(select(Tenant).where(Tenant.slug == clean_slug))).scalar_one_or_none():
         raise HTTPException(status_code=409, detail="Subdomain slug is already taken")
 
+    bill_curr = (payload.billing_currency or "USD").strip().upper()
+    if bill_curr not in FX_RATES:
+        bill_curr = "USD"
+    tier_usd = TIER_CATALOG[payload.subscription_tier]["price_monthly_usd"]
+    bill_amount = convert_usd_amount(tier_usd, bill_curr)
+
     tenant = Tenant(
         name=payload.venue_name,
         slug=clean_slug,
         currency=payload.currency,
+        billing_currency=bill_curr,
         subscription_tier=payload.subscription_tier,
-        max_halls=1,
+        public_agenda_enabled=True,
+        public_agenda_requires_approval=True,
         settings={
             "cateringLockHours": 72,
             "floorPlanLockHours": 24,
-            "holdExpiryHours": 48,
+            "holdExpiryHours": 12,
+            "hold_policy": {
+                "holds_enabled": True,
+                "hold_window_hours": 12,
+                "max_active_holds_per_client": 3,
+                "max_active_holds_per_phone": 3,
+                "max_holds_per_ip_per_day": 15,
+                "require_phone_otp": False,
+                "require_transfer_reference": False,
+                "min_deposit_percent": 50.0,
+                "auto_release_enabled": True,
+            },
+            "public_agenda": {
+                "public_agenda_enabled": True,
+                "public_agenda_requires_approval": True,
+            },
             "defaultSecurityDeposit": 100000,
         },
     )
+    apply_tier_defaults(tenant, payload.subscription_tier, sync_settings=True)
     db.add(tenant)
     await db.flush()
     db.add(TenantBranding(tenant_id=tenant.id))
@@ -355,20 +382,6 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
             max_discount_percent=Decimal("100.00"),
         )
     )
-
-    tier_usd = {
-        SubscriptionTier.BASIC: Decimal("79.00"),
-        SubscriptionTier.PRO: Decimal("199.00"),
-        SubscriptionTier.ENTERPRISE: Decimal("499.00"),
-    }.get(payload.subscription_tier, Decimal("199.00"))
-    bill_curr = (payload.billing_currency or "USD").strip().upper()
-    if bill_curr == "SAR":
-        bill_amount = (tier_usd * Decimal("3.75")).quantize(Decimal("0.01"))
-    elif bill_curr == "YER":
-        bill_amount = (tier_usd * Decimal("530.00")).quantize(Decimal("0.01"))
-    else:
-        bill_curr = "USD"
-        bill_amount = tier_usd
 
     now = utcnow()
     ref_clean = (payload.payment_transfer_reference or "").strip()[:120] or None

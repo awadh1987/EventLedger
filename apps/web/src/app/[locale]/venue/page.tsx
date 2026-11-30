@@ -6,6 +6,7 @@ import { useParams } from 'next/navigation';
 import {
   ArrowUpRight,
   CalendarCheck,
+  CalendarDays,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -24,6 +25,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { PublicAgendaSection } from '@/components/booking/PublicAgendaSection';
 import ThreeMonthBookingEngine, { type StorefrontOffer } from '@/components/booking/ThreeMonthBookingEngine';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
@@ -31,9 +33,12 @@ import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownl
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { useTenantBranding } from '@/components/providers/theme-branding-provider';
 import { ModalOverlay } from '@/components/ui/ModalOverlay';
+import { SafeVenueImage, SafeVenueVideo } from '@/components/ui/SafeMedia';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, localizedVenueName, tenantPath } from '@/lib/api';
+import { classifyMediaType, isValidMediaReference, resolveMediaUrl, toYoutubeEmbedUrl } from '@/lib/media';
 import { resolveTenantSlug } from '@/lib/tenant-slug';
+import type { HoldPolicy, VenueLocation } from '@/lib/types';
 
 interface MediaItem {
   url: string;
@@ -59,6 +64,7 @@ interface StorefrontHall {
   video_url?: string | null;
   amenities?: string[];
   media_items?: MediaItem[];
+  location?: VenueLocation | null;
 }
 
 interface StorefrontOfferItem extends StorefrontOffer {
@@ -74,6 +80,8 @@ interface StorefrontPayload {
   name: string;
   slug: string;
   currency: string;
+  hold_policy?: HoldPolicy;
+  location?: VenueLocation | null;
   branding: {
     logoLightUrl?: string | null;
     logoDarkUrl?: string | null;
@@ -96,11 +104,6 @@ interface StorefrontPayload {
   offers: StorefrontOfferItem[];
 }
 
-function toYoutubeEmbed(url: string): string {
-  const match = url.match(/(?:v=|youtu\.be\/|embed\/|shorts\/)([A-Za-z0-9_-]{6,})/);
-  return match ? `https://www.youtube.com/embed/${match[1]}` : url;
-}
-
 export default function TenantVenueStorefrontPage() {
   const params = useParams<{ locale?: string }>();
   const locale: 'ar' | 'en' = params?.locale === 'en' ? 'en' : 'ar';
@@ -117,6 +120,7 @@ export default function TenantVenueStorefrontPage() {
   const [activeVideoUrl, setActiveVideoUrl] = useState<string | null>(null);
   const [mediaFilter, setMediaFilter] = useState<'ALL' | 'PHOTOS' | 'VIDEOS'>('ALL');
   const [activePhotoIndex, setActivePhotoIndex] = useState<number | null>(null);
+  const [calendarSectionTab, setCalendarSectionTab] = useState<'CALENDAR' | 'AGENDA'>('CALENDAR');
 
   useEffect(() => {
     setMounted(true);
@@ -143,14 +147,21 @@ export default function TenantVenueStorefrontPage() {
   const tenantName = localizedVenueName(rawTenantName, locale) || tr('واجهة القاعة', 'Venue Storefront');
   const currency = storefront?.currency || branding.currency || 'YER';
   const sfBrand = storefront?.branding;
-  const heroLogo = mounted ? sfBrand?.logoDarkUrl || sfBrand?.logoLightUrl || branding.logoDarkUrl || branding.logoLightUrl : null;
+  const holdPolicy = storefront?.hold_policy;
+  const rawHeroLogo = mounted
+    ? sfBrand?.logoDarkUrl || sfBrand?.logoLightUrl || branding.logoDarkUrl || branding.logoLightUrl
+    : null;
+  const heroLogo = isValidMediaReference(rawHeroLogo) ? resolveMediaUrl(rawHeroLogo) : null;
   const heroTitle = isRtl
     ? localizedVenueName(sfBrand?.heroTitleAr || '', 'ar') || sfBrand?.heroTitleAr || tenantName
     : localizedVenueName(sfBrand?.heroTitleEn || '', 'en') || sfBrand?.heroTitleEn || tenantName;
   const heroSubtitle = isRtl
     ? sfBrand?.heroSubtitleAr || sfBrand?.heroTaglineAr
     : sfBrand?.heroSubtitleEn || sfBrand?.heroTaglineEn;
-  const heroBanner = sfBrand?.heroBannerUrl || '/images/hero_grand_ballroom.jpg';
+  const rawHeroBanner = isValidMediaReference(sfBrand?.heroBannerUrl)
+    ? resolveMediaUrl(sfBrand?.heroBannerUrl)
+    : null;
+  const heroBanner = rawHeroBanner || '/images/hero_grand_ballroom.jpg';
   const halls = useMemo(() => storefront?.halls || [], [storefront?.halls]);
   const offers = storefront?.offers || [];
   const address = isRtl ? sfBrand?.addressAr : sfBrand?.addressEn;
@@ -159,11 +170,18 @@ export default function TenantVenueStorefrontPage() {
   const galleryMedia = useMemo(() => {
     const collected: MediaItem[] = [];
     const seen = new Set<string>();
-    const push = (url: string | null | undefined, media_type: MediaItem['media_type'], caption_ar?: string | null, caption_en?: string | null) => {
-      const clean = (url || '').trim();
-      if (!clean || seen.has(clean)) return;
-      seen.add(clean);
-      collected.push({ url: clean, media_type, caption_ar, caption_en });
+    const push = (
+      url: string | null | undefined,
+      media_type: MediaItem['media_type'] | string | undefined,
+      caption_ar?: string | null,
+      caption_en?: string | null
+    ) => {
+      if (!isValidMediaReference(url)) return;
+      const normalized = resolveMediaUrl(url);
+      if (!normalized || seen.has(normalized)) return;
+      seen.add(normalized);
+      const detectedType = classifyMediaType(normalized, media_type);
+      collected.push({ url: normalized, media_type: detectedType, caption_ar, caption_en });
     };
     for (const item of storefront?.media_gallery || []) {
       push(item.url, item.media_type, item.caption_ar, item.caption_en);
@@ -174,25 +192,29 @@ export default function TenantVenueStorefrontPage() {
         push(item.url, item.media_type, item.caption_ar, item.caption_en);
       }
       for (const u of h.gallery_urls || []) {
-        push(u, 'image', h.name_ar, h.name);
+        push(u, classifyMediaType(u, 'image'), h.name_ar, h.name);
       }
       if (h.video_url) {
-        const isYt = /youtube\.com|youtu\.be|vimeo\.com/i.test(h.video_url);
-        push(h.video_url, isYt ? 'youtube' : 'video', h.name_ar, h.name);
+        push(h.video_url, classifyMediaType(h.video_url, 'video'), h.name_ar, h.name);
       }
     }
     if (sfBrand?.heroVideoUrl) {
-      const isYt = /youtube\.com|youtu\.be|vimeo\.com/i.test(sfBrand.heroVideoUrl);
-      push(sfBrand.heroVideoUrl, isYt ? 'youtube' : 'video', tr('جولة فيديو في القاعة', 'Venue Tour'), tr('جولة فيديو في القاعة', 'Venue Tour'));
+      push(
+        sfBrand.heroVideoUrl,
+        classifyMediaType(sfBrand.heroVideoUrl, 'video'),
+        'جولة فيديو في القاعة',
+        'Venue Tour'
+      );
     }
     return collected;
-  }, [halls, sfBrand?.heroVideoUrl, storefront?.media_gallery, tr]);
+  }, [halls, sfBrand?.heroVideoUrl, storefront?.media_gallery]);
 
   const photoItems = useMemo(() => galleryMedia.filter((m) => m.media_type === 'image'), [galleryMedia]);
   const videoItems = useMemo(() => galleryMedia.filter((m) => m.media_type !== 'image'), [galleryMedia]);
 
   const selectHallAndScroll = (hallId: string) => {
     setSelectedHallId(hallId);
+    setCalendarSectionTab('CALENDAR');
     document.getElementById('venue-calendar')?.scrollIntoView({ behavior: 'smooth' });
   };
 
@@ -203,17 +225,23 @@ export default function TenantVenueStorefrontPage() {
       <main className="mx-auto max-w-7xl min-w-0 space-y-14 px-4 py-8 sm:px-6">
         {/* Section 1: White-Label Hero Banner */}
         <section className="relative w-full max-w-full min-w-0 overflow-hidden rounded-2xl border border-slate-200/80 bg-slate-900 text-white shadow-xl dark:border-slate-800">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={heroBanner} alt={tenantName} className="absolute inset-0 h-full w-full object-cover opacity-35" />
+          <SafeVenueImage
+            src={heroBanner}
+            alt={tenantName}
+            locale={locale}
+            className="absolute inset-0 h-full w-full object-cover opacity-35"
+            fallbackClassName="hidden"
+          />
           <div className="relative z-10 grid min-w-0 gap-6 p-5 sm:p-10 lg:grid-cols-3 lg:items-center">
             <div className="min-w-0 space-y-4 text-start lg:col-span-2">
               <div className="flex flex-wrap items-center gap-3">
                 {heroLogo && (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
+                  <SafeVenueImage
                     src={heroLogo}
                     alt={tenantName}
+                    locale={locale}
                     className="h-14 w-14 rounded-xl border border-white/20 bg-white/90 object-contain p-1"
+                    fallbackClassName="hidden"
                   />
                 )}
                 {effectiveSlug && (
@@ -235,15 +263,16 @@ export default function TenantVenueStorefrontPage() {
               <div className="flex flex-wrap gap-3 pt-2">
                 <a
                   href="#venue-calendar"
+                  onClick={() => setCalendarSectionTab('CALENDAR')}
                   className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--brand-primary,#D4AF37)] px-5 py-2.5 text-xs font-bold text-slate-950 shadow-lg"
                 >
                   <CalendarCheck className="h-4 w-4" />
                   <span>{tr('فحص التوفر والحجز الفوري', 'Check Live Dates')}</span>
                 </a>
-                {sfBrand?.heroVideoUrl && (
+                {isValidMediaReference(sfBrand?.heroVideoUrl) && (
                   <button
                     type="button"
-                    onClick={() => setActiveVideoUrl(sfBrand.heroVideoUrl!)}
+                    onClick={() => setActiveVideoUrl(resolveMediaUrl(sfBrand?.heroVideoUrl) || sfBrand?.heroVideoUrl || null)}
                     className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-white/30 bg-slate-950/60 px-4 py-2.5 text-xs font-semibold text-white backdrop-blur"
                   >
                     <Play className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
@@ -266,10 +295,15 @@ export default function TenantVenueStorefrontPage() {
                 <span>{tr('واجهة الحجز الرسمية للمنشأة', 'Official Venue Booking Storefront')}</span>
               </div>
               <p className="leading-relaxed text-slate-300">
-                {tr(
-                  'استعرض القاعات، طبّق العروض الموسمية، واحصل على تسعيرة فورية أو حجز مبدئي لمدة 12 ساعة.',
-                  'Explore halls, apply seasonal packages, and lock a 12-hour tentative hold or deposit immediately.'
-                )}
+                {holdPolicy?.holds_enabled === false
+                  ? tr(
+                    'استعرض القاعات، طبّق العروض الموسمية، واحصل على تسعيرة فورية وأكّد حجزك بدفع العربون مباشرة.',
+                    'Explore halls, apply seasonal packages, and confirm your booking immediately with deposit payment.'
+                  )
+                  : tr(
+                    `استعرض القاعات، طبّق العروض الموسمية، واحصل على تسعيرة فورية أو حجز مبدئي لمدة ${holdPolicy?.hold_window_hours || 12} ساعة.`,
+                    `Explore halls, apply seasonal packages, and lock a ${holdPolicy?.hold_window_hours || 12}-hour provisional hold or confirm with deposit.`
+                  )}
               </p>
               <Link
                 href={tenantPath(locale, effectiveSlug, '/portal/dashboard')}
@@ -297,10 +331,18 @@ export default function TenantVenueStorefrontPage() {
                 const partner = hall.combinable_with_hall_id
                   ? halls.find((h) => h.id === hall.combinable_with_hall_id)
                   : halls.find((h) => h.id !== hall.id && h.combinable_with_hall_id === hall.id);
-                const previewPhotos =
-                  hall.gallery_urls && hall.gallery_urls.length > 0
-                    ? hall.gallery_urls
-                    : [sfBrand?.heroBannerUrl || '/images/venue_banquet_table.jpg'];
+                const candidateUrls = [
+                  ...(hall.gallery_urls || []),
+                  ...(hall.media_items || [])
+                    .filter((m) => classifyMediaType(m.url, m.media_type) === 'image')
+                    .map((m) => m.url),
+                  ...(hall.cover_image_url ? [hall.cover_image_url] : []),
+                ]
+                  .filter((u) => isValidMediaReference(u) && classifyMediaType(u, 'image') === 'image')
+                  .map((u) => resolveMediaUrl(u))
+                  .filter((u): u is string => Boolean(u));
+                const uniquePhotos = Array.from(new Set(candidateUrls));
+                const previewPhotos = uniquePhotos.length > 0 ? uniquePhotos : [heroBanner];
 
                 return (
                   <SpotlightCard
@@ -310,17 +352,24 @@ export default function TenantVenueStorefrontPage() {
                     <div className={halls.length === 1 ? 'grid gap-0 lg:grid-cols-5' : ''}>
                       {/* Photo Strip */}
                       <div className={`grid grid-cols-3 gap-1 bg-slate-900 ${halls.length === 1 ? 'lg:col-span-2' : ''}`}>
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
+                        <SafeVenueImage
                           src={previewPhotos[0]}
                           alt={isRtl ? hall.name_ar : hall.name}
+                          locale={locale}
                           className={`h-56 w-full object-cover lg:h-full ${previewPhotos.length > 1 ? 'col-span-2' : 'col-span-3'}`}
+                          fallbackClassName={`flex h-56 w-full items-center justify-center bg-slate-900 text-slate-400 lg:h-full ${previewPhotos.length > 1 ? 'col-span-2' : 'col-span-3'}`}
                         />
                         {previewPhotos.length > 1 && (
                           <div className="grid grid-rows-2 gap-1">
                             {previewPhotos.slice(1, 3).map((url, idx) => (
-                              // eslint-disable-next-line @next/next/no-img-element
-                              <img key={idx} src={url} alt="" className="h-full w-full object-cover" />
+                              <SafeVenueImage
+                                key={idx}
+                                src={url}
+                                alt={isRtl ? hall.name_ar : hall.name}
+                                locale={locale}
+                                className="h-full w-full object-cover"
+                                fallbackClassName="flex h-full w-full items-center justify-center bg-slate-900 text-slate-500"
+                              />
                             ))}
                           </div>
                         )}
@@ -413,10 +462,15 @@ export default function TenantVenueStorefrontPage() {
                           >
                             {tr('استعراض التقويم والحجز الفوري', 'Check Dates & Reserve Hall')}
                           </button>
-                          {(hall.video_url || videoItems[0]?.url) && (
+                          {((isValidMediaReference(hall.video_url) && resolveMediaUrl(hall.video_url)) || videoItems[0]?.url) && (
                             <button
                               type="button"
-                              onClick={() => setActiveVideoUrl(hall.video_url || videoItems[0]!.url)}
+                              onClick={() =>
+                                setActiveVideoUrl(
+                                  (isValidMediaReference(hall.video_url) ? resolveMediaUrl(hall.video_url) : null) ||
+                                  videoItems[0]!.url
+                                )
+                              }
                               className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-300 px-3.5 text-xs font-semibold dark:border-slate-700"
                             >
                               <Play className="h-3.5 w-3.5 text-[var(--brand-primary,#D4AF37)]" />
@@ -458,11 +512,10 @@ export default function TenantVenueStorefrontPage() {
                     key={f.id}
                     type="button"
                     onClick={() => setMediaFilter(f.id)}
-                    className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition ${
-                      mediaFilter === f.id
-                        ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
-                        : 'border border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
-                    }`}
+                    className={`rounded-full px-3.5 py-1.5 text-xs font-bold transition ${mediaFilter === f.id
+                      ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                      : 'border border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                      }`}
                   >
                     {isRtl ? f.ar : f.en}
                   </button>
@@ -479,13 +532,19 @@ export default function TenantVenueStorefrontPage() {
                       <div className="aspect-video w-full bg-black">
                         {vid.media_type === 'youtube' ? (
                           <iframe
-                            src={toYoutubeEmbed(vid.url)}
+                            src={toYoutubeEmbedUrl(vid.url)}
                             title={caption || 'Venue Video Tour'}
                             className="h-full w-full"
                             allowFullScreen
                           />
                         ) : (
-                          <video src={vid.url} controls preload="metadata" className="h-full w-full object-cover" />
+                          <SafeVenueVideo
+                            src={vid.url}
+                            poster={heroBanner}
+                            title={caption || tenantName}
+                            locale={locale}
+                            className="h-full w-full object-cover"
+                          />
                         )}
                       </div>
                       <div className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs">
@@ -518,11 +577,12 @@ export default function TenantVenueStorefrontPage() {
                       onClick={() => setActivePhotoIndex(idx)}
                       className="group relative overflow-hidden rounded-2xl border border-slate-200 bg-slate-900 text-start shadow-sm dark:border-slate-800"
                     >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
+                      <SafeVenueImage
                         src={photo.url}
                         alt={caption || tenantName}
+                        locale={locale}
                         className="aspect-[4/3] w-full object-cover transition duration-300 group-hover:scale-105"
+                        fallbackClassName="flex aspect-[4/3] w-full items-center justify-center bg-slate-900 text-slate-400"
                       />
                       <div className="flex items-center justify-between gap-2 bg-white/95 px-3 py-2 text-[11px] font-medium text-slate-800 dark:bg-slate-900/95 dark:text-slate-200">
                         <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
@@ -552,9 +612,14 @@ export default function TenantVenueStorefrontPage() {
                 return (
                   <SpotlightCard key={offer.id} className="flex flex-col justify-between gap-4">
                     <div className="space-y-2">
-                      {offer.banner_image_url && (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={offer.banner_image_url} alt="" className="h-32 w-full rounded-lg object-cover" />
+                      {isValidMediaReference(offer.banner_image_url) && (
+                        <SafeVenueImage
+                          src={offer.banner_image_url}
+                          alt={isRtl ? offer.title_ar : offer.title_en}
+                          locale={locale}
+                          className="h-32 w-full rounded-lg object-cover"
+                          fallbackClassName="hidden"
+                        />
                       )}
                       <div className="flex items-center justify-between gap-2">
                         {offer.badge_text && (
@@ -583,7 +648,10 @@ export default function TenantVenueStorefrontPage() {
                       type="button"
                       onClick={() => {
                         setAppliedOffer(isApplied ? null : offer);
-                        if (!isApplied) document.getElementById('venue-calendar')?.scrollIntoView({ behavior: 'smooth' });
+                        if (!isApplied) {
+                          setCalendarSectionTab('CALENDAR');
+                          document.getElementById('venue-calendar')?.scrollIntoView({ behavior: 'smooth' });
+                        }
                       }}
                       className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl text-xs font-bold ${isApplied
                         ? 'bg-emerald-600 text-white'
@@ -600,19 +668,156 @@ export default function TenantVenueStorefrontPage() {
           </section>
         )}
 
-        {/* Section 4: 3-Month Interactive Availability & Instant Quote Engine */}
+        {/* Section 4: 3-Month Interactive Availability & Optional Public Agenda */}
         <section id="venue-calendar" className="scroll-mt-20 space-y-4">
-          <ThreeMonthBookingEngine
-            mode="TENANT_STOREFRONT"
-            tenantSlug={effectiveSlug}
-            locale={locale}
-            selectedHallId={selectedHallId}
-            appliedOffer={appliedOffer}
-          />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label={tr('عرض التوفر والأجندة', 'Availability & Agenda View')}
+              className="inline-flex rounded-xl border border-slate-200 bg-white/90 p-1 shadow-sm dark:border-slate-800 dark:bg-slate-900/80"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={calendarSectionTab === 'CALENDAR'}
+                onClick={() => setCalendarSectionTab('CALENDAR')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors motion-reduce:transition-none ${
+                  calendarSectionTab === 'CALENDAR'
+                    ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                    : 'text-slate-600 hover:text-[var(--brand-primary,#D4AF37)] dark:text-slate-300'
+                }`}
+              >
+                <CalendarCheck className="h-3.5 w-3.5" />
+                <span>{tr('تقويم التوفر والحجز', 'Availability Calendar')}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={calendarSectionTab === 'AGENDA'}
+                onClick={() => setCalendarSectionTab('AGENDA')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors motion-reduce:transition-none ${
+                  calendarSectionTab === 'AGENDA'
+                    ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                    : 'text-slate-600 hover:text-[var(--brand-primary,#D4AF37)] dark:text-slate-300'
+                }`}
+              >
+                <CalendarDays className="h-3.5 w-3.5" />
+                <span>{tr('أجندة الفعاليات العامة', 'Public Agenda')}</span>
+              </button>
+            </div>
+          </div>
+
+          {calendarSectionTab === 'CALENDAR' ? (
+            <ThreeMonthBookingEngine
+              mode="TENANT_STOREFRONT"
+              tenantSlug={effectiveSlug}
+              locale={locale}
+              selectedHallId={selectedHallId}
+              appliedOffer={appliedOffer}
+            />
+          ) : (
+            <PublicAgendaSection
+              mode="TENANT_STOREFRONT"
+              tenantSlug={effectiveSlug}
+              locale={locale}
+              onBookSlotClick={() => setCalendarSectionTab('CALENDAR')}
+            />
+          )}
         </section>
 
-        {/* Section 4.5: Tenant Android Mobile Companion App */}
-        <NativeAppDownloadsSection locale={locale} mode="TENANT_CLIENT" tenantSlug={effectiveSlug} tenantName={tenantName} />
+        {/* Section 4.25: Venue & Hall GPS Map + Directions */}
+        {(() => {
+          const activeHallObj = halls.find((h) => h.id === selectedHallId) || halls[0];
+          const hallLoc = activeHallObj?.location;
+          const activeLocation =
+            hallLoc && (hallLoc.has_coordinates || hallLoc.embed_url || hallLoc.google_maps_url)
+              ? hallLoc
+              : storefront?.location;
+          const hasMapContent = Boolean(
+            activeLocation?.embed_url ||
+            activeLocation?.google_maps_url ||
+            activeLocation?.has_coordinates ||
+            address
+          );
+          if (!hasMapContent) return null;
+          const locAddress = isRtl
+            ? activeLocation?.address_ar || address || storefront?.location?.address_ar
+            : activeLocation?.address_en || address || storefront?.location?.address_en;
+          const locCity = isRtl
+            ? activeLocation?.city_ar || storefront?.location?.city_ar
+            : activeLocation?.city_en || storefront?.location?.city_en;
+          const directionsHref =
+            activeLocation?.google_maps_url ||
+            (activeLocation?.latitude != null && activeLocation?.longitude != null
+              ? `https://www.google.com/maps/dir/?api=1&destination=${activeLocation.latitude},${activeLocation.longitude}`
+              : null);
+          const hallsWithPins = halls.filter((h) => h.location?.has_coordinates || h.location?.embed_url);
+
+          return (
+            <section id="venue-location" className="scroll-mt-20 space-y-4 text-start">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <SpotlightHeading as="h2" className="flex items-center gap-2 text-2xl">
+                    <MapPin className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
+                    <span>{tr('موقع القاعة على خرائط جوجل (GPS)', 'Venue Location & Google Maps Directions')}</span>
+                  </SpotlightHeading>
+                  {(locCity || locAddress || activeLocation?.plus_code) && (
+                    <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                      {[locCity, locAddress, activeLocation?.plus_code ? `Plus Code: ${activeLocation.plus_code}` : '']
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                  )}
+                </div>
+                {directionsHref && (
+                  <a
+                    href={directionsHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[40px] items-center gap-2 rounded-xl bg-[var(--brand-primary,#D4AF37)] px-4 text-xs font-bold text-slate-950 shadow"
+                  >
+                    <MapPin className="h-4 w-4" />
+                    <span>{tr('احصل على الاتجاهات في خرائط جوجل', 'Get Directions in Google Maps')}</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </a>
+                )}
+              </div>
+
+              {hallsWithPins.length > 1 && (
+                <div className="flex flex-wrap gap-2">
+                  {hallsWithPins.map((h) => (
+                    <button
+                      key={h.id}
+                      type="button"
+                      onClick={() => setSelectedHallId(h.id)}
+                      className={`rounded-full px-3 py-1.5 text-xs font-bold ${selectedHallId === h.id
+                        ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                        : 'border border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                        }`}
+                    >
+                      {isRtl ? h.name_ar : h.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {activeLocation?.embed_url && (
+                <SpotlightCard className="overflow-hidden !p-0">
+                  <iframe
+                    src={activeLocation.embed_url}
+                    title={`${tenantName} Google Maps`}
+                    className="h-72 w-full border-0 sm:h-80"
+                    loading="lazy"
+                    referrerPolicy="no-referrer-when-downgrade"
+                  />
+                </SpotlightCard>
+              )}
+            </section>
+          );
+        })()}
+
+        {/* Section 4.5: Venue Mobile (.apk) & Desktop (.exe) Downloads */}
+        <NativeAppDownloadsSection locale={locale} mode="TENANT_LANDING" tenantSlug={effectiveSlug} tenantName={tenantName} />
 
         {/* Section 5: Venue Contact, Location & Trust Footer */}
         <footer className="space-y-6 rounded-2xl border border-slate-200 bg-white p-6 text-start dark:border-slate-800 dark:bg-slate-900">
@@ -662,9 +867,12 @@ export default function TenantVenueStorefrontPage() {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-            <span>
-              {tenantName} · {tr('مدعوم بواسطة EventLedger', 'Powered by EventLedger')}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span>{tenantName} ·</span>
+              <Link href={`/${locale}/saas-portal`} className="font-semibold hover:text-[var(--brand-primary,#D4AF37)] hover:underline">
+                EventLedger SaaS
+              </Link>
+            </div>
             <Link href={tenantPath(locale, effectiveSlug, '/staff-login')} className="font-semibold text-[var(--brand-primary,#D4AF37)] hover:underline">
               {tr('دخول موظفي القاعة ونظام ERP ›', 'Venue Staff ERP Login ›')}
             </Link>
@@ -683,10 +891,18 @@ export default function TenantVenueStorefrontPage() {
       >
         {activeVideoUrl && (
           <div className="aspect-video overflow-hidden rounded-xl bg-black">
-            {activeVideoUrl.includes('youtube.com') || activeVideoUrl.includes('youtu.be') || activeVideoUrl.includes('vimeo.com') ? (
-              <iframe src={toYoutubeEmbed(activeVideoUrl)} className="h-full w-full" allowFullScreen title="Venue Tour" />
+            {classifyMediaType(activeVideoUrl, 'video') === 'youtube' ? (
+              <iframe src={toYoutubeEmbedUrl(activeVideoUrl)} className="h-full w-full" allowFullScreen title="Venue Tour" />
             ) : (
-              <video src={activeVideoUrl} controls className="h-full w-full" />
+              <SafeVenueVideo
+                src={activeVideoUrl}
+                poster={heroBanner}
+                title={tenantName}
+                locale={locale}
+                controls
+                autoPlay
+                className="h-full w-full"
+              />
             )}
           </div>
         )}
@@ -702,18 +918,19 @@ export default function TenantVenueStorefrontPage() {
         title={
           activePhotoIndex !== null && photoItems[activePhotoIndex]
             ? (isRtl ? photoItems[activePhotoIndex].caption_ar : photoItems[activePhotoIndex].caption_en) ||
-              `${tenantName} (${activePhotoIndex + 1} / ${photoItems.length})`
+            `${tenantName} (${activePhotoIndex + 1} / ${photoItems.length})`
             : ''
         }
       >
         {activePhotoIndex !== null && photoItems[activePhotoIndex] && (
           <div className="space-y-3">
             <div className="relative flex items-center justify-center overflow-hidden rounded-xl bg-black">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
+              <SafeVenueImage
                 src={photoItems[activePhotoIndex].url}
                 alt={tenantName}
+                locale={locale}
                 className="max-h-[65vh] w-auto max-w-full object-contain"
+                fallbackClassName="flex min-h-[240px] w-full items-center justify-center bg-slate-900 text-slate-400"
               />
             </div>
             {photoItems.length > 1 && (

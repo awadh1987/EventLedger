@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { formatEventStatusLabel } from '@/lib/hold-policy';
 import { sanitizePhoneInput, validatePhoneClient } from '@/lib/validation';
 import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
@@ -172,7 +173,7 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
     billing_address: '',
     notes: '',
   });
-  const [newPassword, setNewPassword] = useState('');
+  const [otpResetInfo, setOtpResetInfo] = useState<{ masked_destination?: string; delivery_channel?: string } | null>(null);
 
   // 360-degree overview drawer
   const [overview, setOverview] = useState<ClientOverviewPayload | null>(null);
@@ -293,7 +294,7 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
       billing_address: c.billing_address || '',
       notes: c.notes || '',
     });
-    setNewPassword('');
+    setOtpResetInfo(null);
   };
 
   const saveEdit = (e: React.FormEvent) => {
@@ -306,13 +307,18 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
     }
     return runLocked(`edit:${managedClient.id}`, async () => {
       setError(null);
+      const identityLocked = Boolean(managedClient.phone_verified || managedClient.last_login_at);
       try {
         await apiFetch(`/api/v1/tenant/clients/${managedClient.id}`, {
           method: 'PATCH',
           body: {
             full_name: editForm.full_name.trim(),
-            phone: phoneCheck.normalized,
-            email: editForm.email.trim() || null,
+            ...(identityLocked
+              ? {}
+              : {
+                phone: phoneCheck.normalized,
+                email: editForm.email.trim() || null,
+              }),
             is_active: editForm.is_active,
             vip_tier: editForm.vip_tier,
             client_category: editForm.client_category,
@@ -356,19 +362,31 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
     }
   };
 
-  const resetPw = () => {
-    if (!managedClient || newPassword.length < 8) return;
+  const sendPasswordResetOtp = () => {
+    if (!managedClient) return;
     return runLocked(`pw:${managedClient.id}`, async () => {
       setError(null);
+      setOtpResetInfo(null);
       try {
-        await apiFetch(`/api/v1/tenant/clients/${managedClient.id}/reset-password`, {
+        const res = await apiFetch<{
+          status: string;
+          delivery_channel?: string;
+          masked_destination?: string;
+        }>(`/api/v1/tenant/clients/${managedClient.id}/send-password-reset-otp`, {
           method: 'POST',
-          body: { new_password: newPassword },
         });
-        setNewPassword('');
-        setNotice(tr('تم تعيين كلمة المرور المؤقتة.', 'Temporary password reset.'));
+        setOtpResetInfo({
+          delivery_channel: res.delivery_channel || 'WHATSAPP',
+          masked_destination: res.masked_destination || managedClient.phone,
+        });
+        setNotice(
+          tr(
+            `تم إرسال رمز التحقق (OTP) لاستعادة كلمة المرور إلى العميل عبر ${res.delivery_channel || 'WHATSAPP'}.`,
+            `Password reset OTP sent directly to the client via ${res.delivery_channel || 'WHATSAPP'}.`
+          )
+        );
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Password reset failed');
+        setError(err instanceof Error ? err.message : tr('تعذر إرسال رمز الاستعادة', 'Failed to send reset OTP'));
       }
     });
   };
@@ -506,11 +524,10 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
               key={f.key}
               type="button"
               onClick={() => setFilter(f.key)}
-              className={`rounded-full border px-3 py-1 font-semibold ${
-                filter === f.key
-                  ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)] text-slate-950'
-                  : 'border-slate-300 dark:border-slate-700'
-              }`}
+              className={`rounded-full border px-3 py-1 font-semibold ${filter === f.key
+                ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                : 'border-slate-300 dark:border-slate-700'
+                }`}
             >
               {tr(f.ar, f.en)}
             </button>
@@ -592,9 +609,8 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
               <button
                 type="button"
                 onClick={() => toggleActive(c)}
-                className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
-                  c.is_active ? 'bg-emerald-500/20 text-emerald-500' : 'bg-rose-500/20 text-rose-500'
-                }`}
+                className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${c.is_active ? 'bg-emerald-500/20 text-emerald-500' : 'bg-rose-500/20 text-rose-500'
+                  }`}
               >
                 {c.is_active ? tr('نشط', 'Active') : tr('موقوف', 'Suspended')}
               </button>
@@ -748,15 +764,41 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
                   <input required minLength={2} maxLength={120} value={editForm.full_name} onChange={(e) => setEditForm({ ...editForm, full_name: e.target.value })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
                 </div>
                 <div className="min-w-0">
-                  <label className="mb-1 block font-semibold">{tr('الجوال', 'Phone')}</label>
-                  <input dir="ltr" type="tel" inputMode="tel" maxLength={16} required value={editForm.phone} onChange={(e) => setEditForm({ ...editForm, phone: sanitizePhoneInput(e.target.value) })} placeholder="+967770000000" className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
+                  <label className="mb-1 flex items-center justify-between gap-2 font-semibold">
+                    <span>{tr('الجوال', 'Phone')}</span>
+                    {(managedClient.phone_verified || managedClient.last_login_at) && (
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-600 dark:text-amber-300">
+                        {tr('موثّق — مقفل', 'Verified · Locked')}
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    dir="ltr"
+                    type="tel"
+                    inputMode="tel"
+                    maxLength={16}
+                    required
+                    disabled={Boolean(managedClient.phone_verified || managedClient.last_login_at)}
+                    value={editForm.phone}
+                    onChange={(e) => setEditForm({ ...editForm, phone: sanitizePhoneInput(e.target.value) })}
+                    placeholder="+967770000000"
+                    className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950"
+                  />
                   {editForm.phone.trim().length > 0 && !validatePhoneClient(editForm.phone, locale).valid && (
                     <p className="mt-1 text-[10px] text-rose-500">{validatePhoneClient(editForm.phone, locale).error}</p>
                   )}
                 </div>
                 <div className="min-w-0">
                   <label className="mb-1 block font-semibold">{tr('البريد الإلكتروني', 'Email')}</label>
-                  <input dir="ltr" type="email" maxLength={160} value={editForm.email} onChange={(e) => setEditForm({ ...editForm, email: e.target.value })} className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950" />
+                  <input
+                    dir="ltr"
+                    type="email"
+                    maxLength={160}
+                    disabled={Boolean(managedClient.phone_verified || managedClient.last_login_at)}
+                    value={editForm.email}
+                    onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
+                    className="min-h-[38px] w-full rounded-lg border border-slate-300 bg-white px-3 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950"
+                  />
                 </div>
                 <div className="min-w-0">
                   <label className="mb-1 block font-semibold">{tr('مستوى VIP', 'VIP Tier')}</label>
@@ -815,11 +857,14 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => setManageSubView('PASSWORD')}
+                onClick={() => {
+                  setOtpResetInfo(null);
+                  setManageSubView('PASSWORD');
+                }}
                 className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 font-bold text-amber-600 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
               >
                 <KeyRound className="h-4 w-4" />
-                <span>{tr('تعيين كلمة مرور مؤقتة ›', 'Temporary Password Subform ›')}</span>
+                <span>{tr('إرسال رمز استعادة كلمة المرور (OTP) ›', 'Send Password Reset OTP ›')}</span>
               </button>
               {canArchiveOneTimeClient && (
                 <button
@@ -850,18 +895,20 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
               />
               <span dir="ltr" className="font-mono text-[11px] text-slate-500">{managedClient.phone}</span>
             </div>
-            <div className="space-y-2">
-              <label className="block font-semibold">{tr('كلمة المرور المؤقتة الجديدة (8+ أحرف)', 'New Temporary Password (8+ chars)')}</label>
-              <input
-                type="password"
-                minLength={8}
-                disabled={busy}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder={tr('8+ أحرف', 'New password (8+ chars)')}
-                className="min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 dark:border-slate-700 dark:bg-slate-950"
-              />
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-slate-700 dark:text-amber-200">
+              {tr(
+                'لحماية خصوصية العميل ومنع أي دخول غير مصرح به، لا يمكن للموظفين تعيين أو تغيير كلمة مرور العميل مباشرة. يمكنك فقط إرسال رمز تحقق (OTP) إلى رقم العميل المسجل ليعيد تعيين كلمة المرور بنفسه.',
+                'To protect client account security, venue staff cannot set or view a client password directly. Dispatch a verified OTP code to the client’s registered phone/WhatsApp so they can reset it themselves.'
+              )}
             </div>
+            {otpResetInfo && (
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 font-semibold text-emerald-700 dark:text-emerald-300">
+                {tr(
+                  `تم إرسال رمز التحقق بنجاح عبر ${otpResetInfo.delivery_channel} إلى ${otpResetInfo.masked_destination}.`,
+                  `OTP dispatched via ${otpResetInfo.delivery_channel} to ${otpResetInfo.masked_destination}.`
+                )}
+              </div>
+            )}
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <BackButton
                 locale={locale}
@@ -874,12 +921,12 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
               />
               <button
                 type="button"
-                disabled={newPassword.length < 8 || busy}
-                onClick={resetPw}
+                disabled={busy}
+                onClick={sendPasswordResetOtp}
                 className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-4 font-bold text-slate-950 disabled:opacity-40"
               >
                 {isBusy(`pw:${managedClient.id}`) && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                <span>{tr('حفظ كلمة المرور المؤقتة', 'Set Temporary Password')}</span>
+                <span>{tr('إرسال رمز استعادة كلمة المرور (OTP)', 'Send Password Reset OTP')}</span>
               </button>
             </div>
           </div>
@@ -999,9 +1046,8 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
                     key={t.id}
                     type="button"
                     onClick={() => setOverviewTab(t.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-bold ${
-                      overviewTab === t.id ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950' : 'border border-slate-300 dark:border-slate-700'
-                    }`}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-bold ${overviewTab === t.id ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950' : 'border border-slate-300 dark:border-slate-700'
+                      }`}
                   >
                     <Icon className="h-3.5 w-3.5" />
                     <span>{tr(t.ar, t.en)}</span>
@@ -1025,7 +1071,7 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
                           {isRtl ? b.hall_name_ar : b.hall_name} · {b.start_time.slice(0, 16).replace('T', ' ')} · {b.guest_count} {tr('ضيف', 'guests')}
                         </div>
                       </div>
-                      <span className="shrink-0 rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] font-bold text-white">{b.status}</span>
+                      <span className="shrink-0 rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] font-bold text-white">{formatEventStatusLabel(b.status, locale)}</span>
                     </div>
                   ))
                 )}
@@ -1119,9 +1165,9 @@ export function ClientAccountsControlPanel({ locale, clients, onRefresh }: Props
         description={
           confirmState?.type === 'ARCHIVE'
             ? tr(
-                'سيتم إخفاء الحساب من القائمة النشطة مع الحفاظ الكامل على سجل الفعاليات والفواتير والتدقيق المحاسبي. هل تود المتابعة؟',
-                'This hides the client from the active list while preserving all historical events, invoices, and accounting audit records. Proceed?'
-              )
+              'سيتم إخفاء الحساب من القائمة النشطة مع الحفاظ الكامل على سجل الفعاليات والفواتير والتدقيق المحاسبي. هل تود المتابعة؟',
+              'This hides the client from the active list while preserving all historical events, invoices, and accounting audit records. Proceed?'
+            )
             : confirmState?.type === 'UNARCHIVE'
               ? tr('سيتم استعادة حساب العميل إلى القائمة النشطة.', 'The client account will be restored to the active list.')
               : tr('لن يتمكن العميل من تسجيل الدخول إلى البوابة حتى إعادة تفعيل الحساب.', 'The client will not be able to sign into the portal until reactivated.')

@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, Uuid
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, Uuid, event
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, UUIDPkMixin, utcnow
@@ -48,3 +48,34 @@ class ChangeApprovalRequest(UUIDPkMixin, Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class PlatformAuditLog(UUIDPkMixin, Base):
+    """Append-only immutable audit log for Super Admin overrides and platform governance."""
+
+    __tablename__ = "platform_audit_logs"
+
+    actor_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    actor_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    target_tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("tenants.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    action: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    previous_state: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    new_state: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False, index=True)
+
+
+@event.listens_for(PlatformAuditLog, "before_update")
+def _prevent_platform_audit_log_update(_mapper, _connection, _target) -> None:
+    raise ValueError("PlatformAuditLog is append-only and immutable")
+
+
+@event.listens_for(PlatformAuditLog, "before_delete")
+def _prevent_platform_audit_log_delete(_mapper, _connection, _target) -> None:
+    raise ValueError("PlatformAuditLog is append-only and immutable")

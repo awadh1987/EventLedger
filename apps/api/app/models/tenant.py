@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
+import sqlalchemy as sa
 from sqlalchemy import JSON, Boolean, DateTime, Enum, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -51,11 +52,30 @@ class Tenant(UUIDPkMixin, Base):
     )
     trial_ends_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     max_halls: Mapped[int] = mapped_column(Integer, default=1)
+    max_staff_users: Mapped[int] = mapped_column(Integer, default=5)
+    max_monthly_bookings: Mapped[int] = mapped_column(Integer, default=50)
     monthly_whatsapp_quota: Mapped[int] = mapped_column(Integer, default=2000)
     whatsapp_used_this_month: Mapped[int] = mapped_column(Integer, default=0)
+    whatsapp_quota_reset_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    grace_ends_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    billing_currency: Mapped[str] = mapped_column(String(3), default="USD")
+    custom_monthly_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 2), nullable=True)
+    feature_overrides: Mapped[dict] = mapped_column(JSON, default=dict)
+    quota_overrides: Mapped[dict] = mapped_column(JSON, default=dict)
+    latitude: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 7), nullable=True)
+    longitude: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 7), nullable=True)
+    map_zoom: Mapped[int] = mapped_column(Integer, default=15)
+    google_maps_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    plus_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    city_ar: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    city_en: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    address_ar: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    address_en: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     currency: Mapped[str] = mapped_column(String(10), default="YER")
     tax_rate: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=Decimal("0.00"))
     settings: Mapped[dict] = mapped_column(JSON, default=dict)
+    public_agenda_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
+    public_agenda_requires_approval: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
     whatsapp_config: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     payment_accounts: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)

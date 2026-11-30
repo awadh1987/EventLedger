@@ -9,10 +9,13 @@ import {
   ClipboardCheck,
   Clock,
   Edit3,
+  EyeOff,
   GitCompare,
+  Globe,
   Layers,
   Loader2,
   Palette,
+  RotateCcw,
   Search,
   Send,
   ShieldCheck,
@@ -29,20 +32,46 @@ import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { CatalogControlPlane } from '@/components/erp/CatalogControlPlane';
 import { ClientAccountsControlPanel, type RichClientRow } from '@/components/erp/ClientAccountsControlPanel';
+import { HoldControlPanel } from '@/components/erp/HoldControlPanel';
 import { InvoicingAndContractsPanel, type ErpInvoiceDetail } from '@/components/erp/InvoicingAndContractsPanel';
 import { OutlookHallCalendar, type CalendarEventRow } from '@/components/erp/OutlookHallCalendar';
 import { SecurityAndCloseControlPlane, type SecuritySubTab } from '@/components/erp/SecurityAndCloseControlPlane';
+import { SubscriptionEntitlementBanner } from '@/components/erp/SubscriptionEntitlementBanner';
 import { BackButton } from '@/components/ui/BackButton';
 import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { ModalOverlay } from '@/components/ui/ModalOverlay';
-import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownloadsSection';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, getAccessToken, getExplicitTenantSlugFromLocation, tenantPath } from '@/lib/api';
+import { pulseTransitionProgress } from '@/lib/action-progress';
+import { formatEventStatusLabel, formatHoldCountdown } from '@/lib/hold-policy';
 import { buildSanitizedWhatsAppUrl } from '@/lib/validation';
-import type { HallInfo } from '@/lib/types';
+import type { HallInfo, PublicAgendaEffectiveState, PublicAgendaStatus } from '@/lib/types';
 
-type ErpTab = 'SCHEDULE' | 'CATALOG' | 'INVOICING' | 'OPERATIONS' | 'SECURITY' | 'CLIENTS' | 'BRANDING' | 'GOVERNANCE';
+type ErpTab = 'SCHEDULE' | 'HOLDS' | 'CATALOG' | 'INVOICING' | 'OPERATIONS' | 'SECURITY' | 'CLIENTS' | 'BRANDING' | 'GOVERNANCE';
+
+function formatGovStatusLabel(status: string, locale: 'ar' | 'en'): string {
+  const s = (status || '').toUpperCase();
+  const isRtl = locale === 'ar';
+  if (s === 'PENDING') return isRtl ? 'قيد المراجعة' : 'Pending';
+  if (s === 'APPROVED') return isRtl ? 'معتمد' : 'Approved';
+  if (s === 'REJECTED') return isRtl ? 'مرفوض' : 'Rejected';
+  if (s === 'RETURNED_FOR_AMENDMENT') return isRtl ? 'مُعاد للتعديل' : 'Returned for Amendment';
+  return status;
+}
+
+function formatDraftTypeLabel(draftType: string, locale: 'ar' | 'en'): string {
+  const d = (draftType || '').toUpperCase();
+  const isRtl = locale === 'ar';
+  if (d === 'DISCOUNT') return isRtl ? 'طلب خصم' : 'Discount Request';
+  if (d === 'QUOTE') return isRtl ? 'عرض سعر' : 'Quote Request';
+  if (d === 'CANCELLATION') return isRtl ? 'طلب إلغاء' : 'Cancellation Request';
+  if (d === 'REFUND') return isRtl ? 'طلب استرداد' : 'Refund Request';
+  if (d === 'SUBSCRIPTION_UPGRADE') return isRtl ? 'ترقية اشتراك' : 'Plan Upgrade';
+  if (d === 'BOOKING_HOLD' || d === 'HOLD_EXTENSION') return isRtl ? 'طلب مهلة حجز' : 'Hold Request';
+  if (d === 'EVENT_EDIT') return isRtl ? 'تعديل فعالية' : 'Event Edit';
+  return draftType;
+}
 
 interface GovernanceRequestRow {
   id: string;
@@ -168,6 +197,7 @@ export default function ErpDashboardPage() {
     const t = new URLSearchParams(currentSearch).get('tab');
     if (
       t === 'SCHEDULE' ||
+      t === 'HOLDS' ||
       t === 'CATALOG' ||
       t === 'INVOICING' ||
       t === 'OPERATIONS' ||
@@ -424,6 +454,73 @@ export default function ErpDashboardPage() {
       }
     });
 
+  const handleInspectorReleaseHold = (eventId: string) =>
+    runLocked(`release:${eventId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/erp/bookings/${eventId}/release-hold`, { method: 'POST', body: {} });
+        setNotice(tr('تم فك الحجز المؤقت وتحرير الموعد.', 'Provisional hold released.'));
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('تعذر فك الحجز المؤقت', 'Release failed'));
+      }
+    });
+
+  const handleInspectorExtendHold = (eventId: string) =>
+    runLocked(`extend:${eventId}`, async () => {
+      setError(null);
+      try {
+        await apiFetch(`/api/v1/erp/bookings/${eventId}/extend-hold`, {
+          method: 'POST',
+          body: { extra_hours: 6, reason: 'ERP inspector extension (+6h)' },
+        });
+        setNotice(tr('تم تمديد مهلة الحجز المؤقت بمقدار 6 ساعات.', 'Provisional hold extended by 6 hours.'));
+        await load();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('تعذر تمديد المهلة', 'Extend failed'));
+      }
+    });
+
+  const handleModeratePublicAgenda = (eventId: string, action: 'APPROVE' | 'HIDE' | 'RESET') =>
+    runLocked(`agenda:${eventId}:${action}`, async () => {
+      setError(null);
+      try {
+        const res = await apiFetch<{
+          show_on_public_agenda: boolean;
+          public_agenda_display_mode: 'EVENT_AND_HALL' | 'CATEGORY_ONLY';
+          public_agenda_status: PublicAgendaStatus;
+          public_agenda_moderated_at?: string | null;
+          public_agenda_effective_state: PublicAgendaEffectiveState;
+        }>(`/api/v1/erp/bookings/${eventId}/public-agenda`, {
+          method: 'POST',
+          body: { action },
+        });
+        setEvents((prev) =>
+          prev.map((ev) =>
+            ev.id === eventId
+              ? {
+                  ...ev,
+                  show_on_public_agenda: res.show_on_public_agenda,
+                  public_agenda_display_mode: res.public_agenda_display_mode,
+                  public_agenda_status: res.public_agenda_status,
+                  public_agenda_moderated_at: res.public_agenda_moderated_at,
+                  public_agenda_effective_state: res.public_agenda_effective_state,
+                }
+              : ev
+          )
+        );
+        setNotice(
+          action === 'APPROVE'
+            ? tr('تم اعتماد عرض الفعالية في الأجندة العامة.', 'Event approved for Public Agenda.')
+            : action === 'HIDE'
+              ? tr('تم إخفاء الفعالية من الأجندة العامة.', 'Event hidden from Public Agenda.')
+              : tr('تمت إعادة ضبط حالة الأجندة للفعالية.', 'Event Public Agenda status reset.')
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('تعذر تحديث حالة الأجندة العامة', 'Agenda moderation failed'));
+      }
+    });
+
   const resolveGovRequest = (id: string, decision: 'APPROVED' | 'REJECTED' | 'RETURNED_FOR_AMENDMENT') =>
     runLocked(`gov:${id}`, async () => {
       setError(null);
@@ -487,6 +584,7 @@ export default function ErpDashboardPage() {
 
   const tabs: { id: ErpTab; labelAr: string; labelEn: string }[] = [
     { id: 'SCHEDULE', labelAr: 'الجدول والتقويم', labelEn: 'Schedule & Calendar' },
+    { id: 'HOLDS', labelAr: 'التحكم بالحجوزات المؤقتة', labelEn: 'Hold Control' },
     { id: 'CATALOG', labelAr: 'الأصناف والقاعات', labelEn: 'Items & Catalog' },
     { id: 'INVOICING', labelAr: 'الفوترة والدفعات', labelEn: 'Invoicing & Payments' },
     { id: 'OPERATIONS', labelAr: 'التشغيل و BEO', labelEn: 'Operations & BEO' },
@@ -514,23 +612,14 @@ export default function ErpDashboardPage() {
           <SpotlightHeading as="h1" className="text-start text-2xl">
             {tr('لوحة تحكم إدارة القاعة (ERP)', 'Tenant Operations & Venue Control Panel')}
           </SpotlightHeading>
-          <div className="flex flex-wrap items-center gap-2">
-            <Link
-              href={tenantPath(locale, tenantSlug, '/erp/settings/users')}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[var(--brand-primary,#D4AF37)]/60 bg-[var(--brand-primary,#D4AF37)]/10 px-3.5 text-xs font-bold text-[var(--brand-primary,#D4AF37)] hover:bg-[var(--brand-primary,#D4AF37)] hover:text-slate-950"
-            >
-              <Users className="h-4 w-4" />
-              <span>{tr('المستخدمون والصلاحيات', 'Users & RBAC')}</span>
-            </Link>
-            <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute top-3 start-3 h-4 w-4 text-slate-400" />
-              <input
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={tr('بحث برمز الفعالية أو العميل...', 'Search event code, client, hall...')}
-                className="min-h-[40px] w-full rounded-xl border border-slate-300 bg-white ps-9 pe-3 text-xs dark:border-slate-700 dark:bg-slate-900"
-              />
-            </div>
+          <div className="relative w-full sm:w-64">
+            <Search className="pointer-events-none absolute top-3 start-3 h-4 w-4 text-slate-400" />
+            <input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={tr('بحث برمز الفعالية أو العميل...', 'Search event code, client, hall...')}
+              className="min-h-[40px] w-full rounded-xl border border-slate-300 bg-white ps-9 pe-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+            />
           </div>
         </div>
 
@@ -568,6 +657,12 @@ export default function ErpDashboardPage() {
           </SpotlightCard>
         </div>
 
+        <SubscriptionEntitlementBanner
+          locale={locale}
+          hallsCount={halls.length}
+          monthlyEventsCount={events.length}
+        />
+
         {notice && (
           <SpotlightCard className="border-emerald-500/40 bg-emerald-500/10 py-3 text-start text-xs text-emerald-600 dark:text-emerald-300">
             <div className="flex items-start justify-between gap-2">
@@ -599,7 +694,14 @@ export default function ErpDashboardPage() {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  pulseTransitionProgress({
+                    durationMs: 240,
+                    titleAr: `جاري فتح ${tab.labelAr}...`,
+                    titleEn: `Opening ${tab.labelEn}...`,
+                  });
+                  setActiveTab(tab.id);
+                }}
                 className={`-mb-px whitespace-nowrap border-b-2 px-1 py-3 text-xs transition ${active
                   ? 'border-[var(--brand-primary)] font-semibold text-slate-900 dark:text-white'
                   : 'border-transparent font-medium text-slate-500 hover:text-[var(--brand-primary,#D4AF37)] dark:text-slate-400'
@@ -634,6 +736,10 @@ export default function ErpDashboardPage() {
                   setDeductionAmount('0');
                 }}
               />
+            )}
+
+            {activeTab === 'HOLDS' && (
+              <HoldControlPanel locale={locale} events={events} onRefresh={load} />
             )}
 
             {activeTab === 'CATALOG' && (
@@ -765,8 +871,8 @@ export default function ErpDashboardPage() {
                           <div key={g.id} className="space-y-2 rounded-xl border border-slate-200 p-3 text-xs dark:border-slate-800">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div className="font-bold">{g.request_title}</div>
-                              <span className="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-500">
-                                {g.status}
+                              <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-600 dark:text-amber-300">
+                                {formatGovStatusLabel(g.status, locale)}
                               </span>
                             </div>
                             <div className="text-[11px] text-slate-500">
@@ -917,7 +1023,9 @@ export default function ErpDashboardPage() {
                               )}
                             </div>
                             <div className="flex items-center gap-2">
-                              <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] font-bold text-white">{g.status}</span>
+                              <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-white">
+                                {formatGovStatusLabel(g.status, locale)}
+                              </span>
                               {g.status === 'RETURNED_FOR_AMENDMENT' && (
                                 <button
                                   type="button"
@@ -1008,11 +1116,36 @@ export default function ErpDashboardPage() {
               ) : (
                 <div className="min-w-0 space-y-4 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="break-all font-mono text-sm font-bold text-amber-500">{selectedEvent.event_code}</span>
+                    <span dir="ltr" className="break-all font-mono text-sm font-bold text-amber-500">{selectedEvent.event_code}</span>
                     <span className={`shrink-0 rounded border px-2 py-0.5 font-bold ${STATUS_STYLE[selectedEvent.status] || STATUS_STYLE.CONFIRMED}`}>
-                      {selectedEvent.status}
+                      {formatEventStatusLabel(selectedEvent.status, locale)}
                     </span>
                   </div>
+                  {selectedEvent.status === 'HOLD_48H' && (
+                    <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px]">
+                      <div className="font-bold text-amber-600 dark:text-amber-300">
+                        {formatHoldCountdown(selectedEvent.hold_expires_at, locale).text}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleInspectorExtendHold(selectedEvent.id)}
+                          className="rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 font-bold text-sky-600 disabled:opacity-50 dark:text-sky-300"
+                        >
+                          {tr('تمديد +6س', 'Extend +6h')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleInspectorReleaseHold(selectedEvent.id)}
+                          className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 font-bold text-rose-600 disabled:opacity-50 dark:text-rose-300"
+                        >
+                          {tr('فك الحجز الآن', 'Release Hold')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
@@ -1097,7 +1230,7 @@ export default function ErpDashboardPage() {
                         <Users className="h-3.5 w-3.5" />
                         {tr('السعة والضيوف', 'Guest Capacity')}
                       </span>
-                      <span className="font-mono font-bold">
+                      <span dir="ltr" className="font-mono font-bold">
                         {selectedEvent.guest_count} / {selectedHall?.capacity_banquet ?? '-'}
                       </span>
                     </div>
@@ -1119,6 +1252,67 @@ export default function ErpDashboardPage() {
                     </div>
                   </div>
 
+                  {/* Public Agenda Moderation */}
+                  <div className="space-y-2 rounded-lg border border-slate-200/90 bg-slate-50/70 p-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-900/50">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
+                        <Globe className="h-3.5 w-3.5 text-[var(--brand-primary,#D4AF37)]" />
+                        <span>{tr('الأجندة العامة', 'Public Agenda')}</span>
+                      </span>
+                      <span className="rounded-full border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-bold dark:border-slate-700 dark:bg-slate-950">
+                        {selectedEvent.public_agenda_effective_state === 'VISIBLE'
+                          ? tr('ظاهرة علناً', 'Visible')
+                          : selectedEvent.public_agenda_effective_state === 'AWAITING_ADMIN_APPROVAL'
+                            ? tr('بانتظار الاعتماد', 'Pending Approval')
+                            : selectedEvent.public_agenda_effective_state === 'AWAITING_BOOKING_CONFIRMATION'
+                              ? tr('تنتظر التأكيد', 'Awaiting Confirmation')
+                              : selectedEvent.public_agenda_effective_state === 'HIDDEN_BY_ADMIN'
+                                ? tr('مخفية من الإدارة', 'Hidden by Admin')
+                                : selectedEvent.public_agenda_effective_state === 'AGENDA_DISABLED_BY_VENUE'
+                                  ? tr('الأجندة معطلة', 'Agenda Disabled')
+                                  : tr('خاص (دون موافقة)', 'Private (Opted Out)')}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      {selectedEvent.show_on_public_agenda
+                        ? `${tr('العميل موافق', 'Client opted in')} · ${
+                            selectedEvent.public_agenda_display_mode === 'CATEGORY_ONLY'
+                              ? tr('الفئة فقط', 'Category only')
+                              : tr('العنوان والقاعة', 'Title & Hall')
+                          }`
+                        : tr('العميل لم يوافق على النشر العام.', 'Client has not opted in to public display.')}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy || !selectedEvent.show_on_public_agenda || selectedEvent.public_agenda_status === 'APPROVED'}
+                        onClick={() => handleModeratePublicAgenda(selectedEvent.id, 'APPROVE')}
+                        className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white disabled:opacity-40"
+                      >
+                        <CheckCircle2 className="h-3 w-3" />
+                        <span>{tr('اعتماد', 'Approve')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || selectedEvent.public_agenda_status === 'HIDDEN'}
+                        onClick={() => handleModeratePublicAgenda(selectedEvent.id, 'HIDE')}
+                        className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[10px] font-bold text-rose-600 disabled:opacity-40 dark:text-rose-300"
+                      >
+                        <EyeOff className="h-3 w-3" />
+                        <span>{tr('إخفاء', 'Hide')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleModeratePublicAgenda(selectedEvent.id, 'RESET')}
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[10px] font-semibold dark:border-slate-700 disabled:opacity-40"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>{tr('إعادة ضبط', 'Reset')}</span>
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Pending Approvals for this Event */}
                   {eventApprovals.length > 0 && (
                     <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5">
@@ -1127,7 +1321,7 @@ export default function ErpDashboardPage() {
                       </div>
                       {eventApprovals.map((ap) => (
                         <div key={ap.id} className="flex items-center justify-between gap-2">
-                          <span>{ap.draft_type}</span>
+                          <span>{formatDraftTypeLabel(ap.draft_type, locale)}</span>
                           <div className="flex gap-1">
                             <button
                               type="button"
@@ -1150,41 +1344,43 @@ export default function ErpDashboardPage() {
                   )}
 
                   {/* Actions */}
-                  <div className="flex flex-wrap gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+                  <div className="grid grid-cols-1 gap-2 border-t border-slate-200 pt-3 dark:border-slate-800 sm:grid-cols-2">
                     <button
                       type="button"
                       onClick={() => {
+                        pulseTransitionProgress({ durationMs: 240, titleAr: 'فتح بوابة الأمن والإغلاق...', titleEn: 'Opening Security & Close...' });
                         setSecurityInitialSubTab('DEPOSIT_CLOSE');
                         setActiveTab('SECURITY');
                       }}
-                      className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 font-bold text-slate-950"
+                      className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950"
                     >
-                      <ShieldCheck className="h-4 w-4" />
-                      <span>{tr('الأمن والتأمين والإغلاق', 'Security & Close Op')}</span>
+                      <ShieldCheck className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{tr('الأمن والتأمين والإغلاق', 'Security & Close Op')}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => {
+                        pulseTransitionProgress({ durationMs: 220, titleAr: 'فتح نافذة الفحص...', titleEn: 'Opening Inspection...' });
                         setInspectEvent(selectedEvent);
                         setInspectStatus('PASSED');
                         setDeductionAmount('0');
                       }}
-                      className="inline-flex min-h-[38px] items-center rounded-lg border border-amber-500/40 px-3 font-bold text-amber-600 dark:text-amber-300"
+                      className="inline-flex min-h-[38px] w-full items-center justify-center rounded-lg border border-amber-500/40 px-3 text-xs font-bold text-amber-600 dark:text-amber-300"
                     >
-                      {tr('فحص سريع', 'Quick Inspect')}
+                      <span className="truncate">{tr('فحص سريع', 'Quick Inspect')}</span>
                     </button>
                     <a
                       href={buildSanitizedWhatsAppUrl(
                         selectedEvent.client_phone,
                         isRtl
-                          ? `ملخص الحجز (${selectedEvent.event_code})\nالعميل: ${selectedEvent.client_name}\nالقاعة: ${selectedEvent.hall_name_ar}\nالتاريخ: ${selectedEvent.start_time.slice(0, 16).replace('T', ' ')}\nالحالة: ${selectedEvent.status}\nالإجمالي: ${Number(selectedEvent.total_amount).toLocaleString()}`
-                          : `Booking Summary (${selectedEvent.event_code})\nClient: ${selectedEvent.client_name}\nHall: ${selectedEvent.hall_name}\nDate: ${selectedEvent.start_time.slice(0, 16).replace('T', ' ')}\nStatus: ${selectedEvent.status}\nTotal: ${Number(selectedEvent.total_amount).toLocaleString()}`
+                          ? `ملخص الحجز (${selectedEvent.event_code})\nالعميل: ${selectedEvent.client_name}\nالقاعة: ${selectedEvent.hall_name_ar}\nالتاريخ: ${selectedEvent.start_time.slice(0, 16).replace('T', ' ')}\nالحالة: ${formatEventStatusLabel(selectedEvent.status, 'ar')}\nالإجمالي: ${Number(selectedEvent.total_amount).toLocaleString()}`
+                          : `Booking Summary (${selectedEvent.event_code})\nClient: ${selectedEvent.client_name}\nHall: ${selectedEvent.hall_name}\nDate: ${selectedEvent.start_time.slice(0, 16).replace('T', ' ')}\nStatus: ${formatEventStatusLabel(selectedEvent.status, 'en')}\nTotal: ${Number(selectedEvent.total_amount).toLocaleString()}`
                       )}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 font-bold text-emerald-700 dark:text-emerald-300"
+                      className="inline-flex min-h-[38px] w-full items-center justify-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 text-xs font-bold text-emerald-700 dark:text-emerald-300"
                     >
-                      {tr('تأكيد واتساب', 'WA Booking')}
+                      <span className="truncate">{tr('تأكيد واتساب', 'WA Booking')}</span>
                     </a>
                     <Link
                       href={
@@ -1192,9 +1388,9 @@ export default function ErpDashboardPage() {
                           ? tenantPath(locale, tenantSlug, `/erp/finance/events/_/pnl/?id=${encodeURIComponent(selectedEvent.id)}`)
                           : tenantPath(locale, tenantSlug, `/erp/finance/events/${selectedEvent.id}/pnl`)
                       }
-                      className="inline-flex min-h-[38px] items-center rounded-lg border border-slate-300 px-3 font-bold dark:border-slate-700"
+                      className="inline-flex min-h-[38px] w-full items-center justify-center rounded-lg border border-slate-300 px-3 text-xs font-bold dark:border-slate-700"
                     >
-                      {tr('تقرير P&L', 'P&L')}
+                      <span className="truncate">{tr('تقرير الأرباح P&L', 'P&L Report')}</span>
                     </Link>
                   </div>
                 </div>
@@ -1202,8 +1398,6 @@ export default function ErpDashboardPage() {
             </SpotlightCard>
           </aside>
         </div>
-
-        <NativeAppDownloadsSection locale={locale} mode="TENANT_ERP" tenantSlug={effectiveErpSlug} />
       </main>
 
       {/* Post-Event Damage Inspection Modal */}

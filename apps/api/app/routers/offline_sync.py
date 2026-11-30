@@ -9,7 +9,9 @@ from app.core.database import get_db
 from app.core.security import AuthContext, require_roles
 from app.models.base import utcnow
 from app.models.events import Event, GatePass
+from app.models.tenant import Tenant
 from app.models.users import StaffRole, UserType
+from app.services.entitlement_service import enforce_tenant_active_for_mutation, require_feature
 
 router = APIRouter(prefix="/api/v1", tags=["Security Gate & Offline Sync"])
 
@@ -95,6 +97,10 @@ async def get_offline_manifest(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    require_feature(tenant, "offline_gate_sync")
     window_start = utcnow() - timedelta(hours=6)
     window_end = utcnow() + timedelta(days=days_ahead)
     events = (
@@ -157,6 +163,10 @@ async def process_offline_batch(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    require_feature(tenant, "offline_gate_sync")
     processed_ids: list[str] = []
     results: list[dict] = []
     for item in body.mutations:

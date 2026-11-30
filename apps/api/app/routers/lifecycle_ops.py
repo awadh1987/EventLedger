@@ -130,7 +130,7 @@ async def sign_event_contract(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    await verify_event_access(db, auth, event_id, primary_client_or_staff_only=True)
+    await verify_event_access(db, auth, event_id, primary_client_only=True)
 
     contract = (
         await db.execute(

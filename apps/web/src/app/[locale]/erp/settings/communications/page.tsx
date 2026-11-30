@@ -25,6 +25,7 @@ import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-eleme
 import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { apiFetch, getAccessToken } from '@/lib/api';
+import { pulseTransitionProgress } from '@/lib/action-progress';
 import { sanitizePhoneInput, validatePhoneClient } from '@/lib/validation';
 import type {
   CommunicationLogItem,
@@ -34,6 +35,27 @@ import type {
 } from '@/lib/types';
 
 type CommsTab = 'GATEWAYS' | 'TEMPLATES' | 'LOGS' | 'TEST';
+
+function commsChannelLabel(ch: string, locale: 'ar' | 'en'): string {
+  const isRtl = locale === 'ar';
+  const v = (ch || '').toUpperCase();
+  if (v === 'WHATSAPP') return isRtl ? 'واتساب' : 'WhatsApp';
+  if (v === 'SMS') return isRtl ? 'رسالة نصية' : 'SMS';
+  if (v === 'EMAIL') return isRtl ? 'بريد إلكتروني' : 'Email';
+  if (v === 'IN_APP') return isRtl ? 'إشعار داخلي' : 'In-App';
+  return ch;
+}
+
+function commsStatusLabel(st: string, locale: 'ar' | 'en'): string {
+  const isRtl = locale === 'ar';
+  const v = (st || '').toUpperCase();
+  if (v === 'SENT' || v === 'SENT_PROVIDER') return isRtl ? 'تم الإرسال' : 'Sent';
+  if (v === 'DELIVERED') return isRtl ? 'تم التسليم' : 'Delivered';
+  if (v === 'SIMULATED_FALLBACK') return isRtl ? 'وضع المحاكاة' : 'Simulated';
+  if (v === 'FAILED') return isRtl ? 'فشل الإرسال' : 'Failed';
+  if (v === 'QUEUED') return isRtl ? 'قيد الانتظار' : 'Queued';
+  return st;
+}
 
 const STATUS_BADGE: Record<string, string> = {
   SENT: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
@@ -45,9 +67,9 @@ const STATUS_BADGE: Record<string, string> = {
 
 const TRIGGER_LABELS: { key: string; ar: string; en: string }[] = [
   { key: 'client_welcome', ar: 'ترحيب العميل الجديد عبر واتساب وإيميل المنشأة', en: 'New client welcome via venue WhatsApp & email' },
-  { key: 'booking_created_client', ar: 'تأكيد الحجز المؤقت 12 ساعة للعميل', en: '12h provisional hold confirmation to client' },
+  { key: 'booking_created_client', ar: 'تأكيد الحجز المؤقت للعميل', en: 'Provisional hold confirmation to client' },
   { key: 'booking_created_staff', ar: 'تنبيه داخلي + واتساب للإدارة والمبيعات عند حجز جديد', en: 'Staff in-app + owner/admin WhatsApp alert on new booking' },
-  { key: 'hold_12h_reminders', ar: 'تذكيرات مهلة 12 ساعة وانتهاء الصلاحية', en: '12h hold payment reminders & expiration alerts' },
+  { key: 'hold_12h_reminders', ar: 'تذكيرات مهلة الحجز المؤقت وانتهاء الصلاحية', en: 'Provisional hold reminders & expiration alerts' },
   { key: 'payment_receipt_uploaded', ar: 'تنبيه المالية والإدارة عند رفع إيصال سداد', en: 'Finance/Admin alert when client uploads receipt' },
   { key: 'payment_verified_or_returned', ar: 'إشعار العميل عند اعتماد الدفعة أو إعادة الإيصال', en: 'Client notification on payment verify or return' },
   { key: 'contract_lifecycle', ar: 'إشعارات تجهيز وتوقيع واعتماد العقود', en: 'Contract ready, client sign & management countersign' },
@@ -217,7 +239,7 @@ export default function TenantCommunicationsSettingsPage() {
         );
         setNotice(
           tr(
-            `تمت معالجة التذكيرات: ${res.reminded_holds} تذكير مهلة 12 ساعة · ${res.reminded_events} تذكير فعالية`,
+            `تمت معالجة التذكيرات: ${res.reminded_holds} تذكير حجز مؤقت · ${res.reminded_events} تذكير فعالية`,
             `Processed reminders: ${res.reminded_holds} hold reminders · ${res.reminded_events} event reminders`
           )
         );
@@ -296,7 +318,14 @@ export default function TenantCommunicationsSettingsPage() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  pulseTransitionProgress({
+                    durationMs: 220,
+                    titleAr: `فتح قسم ${item.ar}...`,
+                    titleEn: `Opening ${item.en}...`,
+                  });
+                  setTab(item.id);
+                }}
                 className={`-mb-px inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2.5 text-xs font-bold transition ${
                   active
                     ? 'border-[var(--brand-primary,#D4AF37)] text-slate-900 dark:text-white'
@@ -654,7 +683,7 @@ export default function TenantCommunicationsSettingsPage() {
                   className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-bold text-amber-600 dark:text-amber-300"
                 >
                   {isBusy('run-reminders') ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-                  <span>{tr('تشغيل فحص وتذكيرات 12 ساعة والفعاليات الآن', 'Process 12h Hold & Event Reminders Now')}</span>
+                  <span>{tr('تشغيل فحص وتذكيرات الحجوزات المؤقتة والفعاليات الآن', 'Process Provisional Hold & Event Reminders Now')}</span>
                 </button>
               </div>
 
@@ -799,10 +828,10 @@ export default function TenantCommunicationsSettingsPage() {
                   className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                 >
                   <option value="ALL">{tr('كل القنوات', 'All Channels')}</option>
-                  <option value="WHATSAPP">WHATSAPP</option>
-                  <option value="SMS">SMS</option>
-                  <option value="EMAIL">EMAIL</option>
-                  <option value="IN_APP">IN_APP</option>
+                  <option value="WHATSAPP">{tr('واتساب', 'WhatsApp')}</option>
+                  <option value="SMS">{tr('رسائل نصية SMS', 'SMS')}</option>
+                  <option value="EMAIL">{tr('البريد الإلكتروني', 'Email')}</option>
+                  <option value="IN_APP">{tr('إشعارات داخلية', 'In-App')}</option>
                 </select>
                 <select
                   value={statusFilter}
@@ -810,10 +839,10 @@ export default function TenantCommunicationsSettingsPage() {
                   className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                 >
                   <option value="ALL">{tr('كل الحالات', 'All Statuses')}</option>
-                  <option value="SENT">SENT</option>
-                  <option value="SIMULATED_FALLBACK">SIMULATED_FALLBACK</option>
-                  <option value="DELIVERED">DELIVERED</option>
-                  <option value="FAILED">FAILED</option>
+                  <option value="SENT">{tr('تم الإرسال', 'Sent')}</option>
+                  <option value="SIMULATED_FALLBACK">{tr('وضع المحاكاة', 'Simulated')}</option>
+                  <option value="DELIVERED">{tr('تم التسليم', 'Delivered')}</option>
+                  <option value="FAILED">{tr('فشل الإرسال', 'Failed')}</option>
                 </select>
                 <input
                   value={searchFilter}
@@ -845,8 +874,8 @@ export default function TenantCommunicationsSettingsPage() {
                     render: (r) => (
                       <div className="space-y-0.5 text-xs">
                         <div className="flex items-center gap-1.5">
-                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
-                            {r.channel}
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                            {commsChannelLabel(r.channel, locale)}
                           </span>
                           <span dir="ltr" className="font-mono font-bold">
                             {r.recipient_address || '-'}
@@ -885,11 +914,12 @@ export default function TenantCommunicationsSettingsPage() {
                     headerEn: 'Delivery Status',
                     render: (r) => (
                       <div className="space-y-0.5 text-xs">
-                        <span className={`inline-block rounded px-2 py-0.5 font-mono text-[10px] font-bold ${STATUS_BADGE[r.delivery_status] || 'bg-slate-500/15'}`}>
-                          {r.delivery_status}
+                        <span className={`inline-block rounded px-2 py-0.5 text-[10px] font-bold ${STATUS_BADGE[r.delivery_status] || 'bg-slate-500/15'}`}>
+                          {commsStatusLabel(r.delivery_status, locale)}
                         </span>
-                        <div dir="ltr" className="font-mono text-[10px] text-slate-500">
-                          {new Date(r.created_at).toLocaleString()} {r.retry_count > 0 ? `(retries: ${r.retry_count})` : ''}
+                        <div className="text-[10px] text-slate-500">
+                          <span dir="ltr" className="font-mono">{new Date(r.created_at).toLocaleString()}</span>
+                          {r.retry_count > 0 ? ` · ${tr(`محاولات: ${r.retry_count}`, `retries: ${r.retry_count}`)}` : ''}
                         </div>
                       </div>
                     ),
@@ -998,8 +1028,8 @@ export default function TenantCommunicationsSettingsPage() {
               <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <strong>{tr('نتيجة الفحص:', 'Diagnostic Result:')}</strong>
-                  <span className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold ${STATUS_BADGE[lastTestLog.delivery_status] || ''}`}>
-                    {lastTestLog.delivery_status}
+                  <span className={`rounded px-2 py-0.5 text-[10px] font-bold ${STATUS_BADGE[lastTestLog.delivery_status] || ''}`}>
+                    {commsStatusLabel(lastTestLog.delivery_status, locale)}
                   </span>
                 </div>
                 <div dir="ltr" className="font-mono text-[11px] text-slate-500">

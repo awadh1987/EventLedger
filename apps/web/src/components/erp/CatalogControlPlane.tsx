@@ -8,6 +8,7 @@ import {
   Copy,
   Edit3,
   Loader2,
+  MapPin,
   Package,
   Plus,
   RefreshCw,
@@ -17,6 +18,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { apiFetch, getExplicitTenantSlugFromLocation, tenantPath } from '@/lib/api';
+import { EMPTY_GPS_LOCATION, GpsLocationEditor, type GpsLocationValue } from '@/components/erp/GpsLocationEditor';
 import { PlatformWorkspaceSelectorCard } from '@/components/workspace/PlatformWorkspaceSelectorCard';
 import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
@@ -94,6 +96,9 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
 
   const [section, setSection] = useState<CatalogSection>('HALLS');
   const [tenantCurrency, setTenantCurrency] = useState<string>('YER');
+  const [maxHalls, setMaxHalls] = useState<number>(1);
+  const [showHallGps, setShowHallGps] = useState(false);
+  const [hallGps, setHallGps] = useState<GpsLocationValue>(EMPTY_GPS_LOCATION);
   const [halls, setHalls] = useState<HallInfo[]>([]);
   const [catering, setCatering] = useState<CatalogCateringRow[]>([]);
   const [inventory, setInventory] = useState<CatalogInventoryRow[]>([]);
@@ -189,7 +194,10 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
         apiFetch<CatalogCateringRow[]>('/api/v1/venue/catering?include_inactive=true', {}, resolvedSlug),
         apiFetch<CatalogInventoryRow[]>('/api/v1/venue/inventory?include_inactive=true', {}, resolvedSlug),
         apiFetch<CatalogPricingRuleRow[]>('/api/v1/venue/pricing-rules', {}, resolvedSlug),
-        apiFetch<{ currency?: string }>('/api/v1/tenant/overview', {}, resolvedSlug).catch(() => ({ currency: 'YER' })),
+        apiFetch<{ currency?: string; max_halls?: number }>('/api/v1/tenant/overview', {}, resolvedSlug).catch(() => ({
+          currency: 'YER',
+          max_halls: 1,
+        })),
         apiFetch<{ offers?: StorefrontOfferRow[] }>('/api/v1/erp/settings/storefront', {}, resolvedSlug).catch(() => ({
           offers: [],
         })),
@@ -199,6 +207,7 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
       setInventory(i);
       setRules(r);
       if (ov?.currency) setTenantCurrency(ov.currency);
+      if (typeof ov?.max_halls === 'number' && ov.max_halls >= 1) setMaxHalls(ov.max_halls);
       setOffers(sf?.offers || []);
       setError(null);
     } catch (err) {
@@ -241,6 +250,9 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
       setError(null);
       try {
         const optNum = (v: string) => (v.trim() === '' ? null : Number(v));
+        const latVal = optNum(hallGps.latitude);
+        const lngVal = optNum(hallGps.longitude);
+        const zoomVal = optNum(hallGps.map_zoom);
         const body = {
           name: hallForm.name.trim(),
           name_ar: hallForm.name_ar.trim(),
@@ -254,6 +266,15 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
             hallForm.combined_hall_rate_percent.trim() === '' ? 85 : Number(hallForm.combined_hall_rate_percent),
           cleaning_buffer_minutes: Number(hallForm.cleaning_buffer_minutes) || 120,
           combinable_with_hall_id: hallForm.combinable_with_hall_id || null,
+          latitude: latVal != null && Number.isFinite(latVal) ? latVal : null,
+          longitude: lngVal != null && Number.isFinite(lngVal) ? lngVal : null,
+          map_zoom: zoomVal != null && Number.isFinite(zoomVal) ? zoomVal : null,
+          google_maps_url: hallGps.google_maps_url.trim() || null,
+          plus_code: hallGps.plus_code.trim() || null,
+          city_ar: hallGps.city_ar.trim() || null,
+          city_en: hallGps.city_en.trim() || null,
+          address_ar: hallGps.address_ar.trim() || null,
+          address_en: hallGps.address_en.trim() || null,
           lifecycle: hallForm.lifecycle,
         };
         if (editingHallId) {
@@ -264,6 +285,8 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
           await apiFetch('/api/v1/venue/halls', { method: 'POST', body });
           await notifySync(tr('تمت إضافة القاعة بنجاح.', 'Hall created.'));
         }
+        setHallGps(EMPTY_GPS_LOCATION);
+        setShowHallGps(false);
         setHallForm({
           name: '',
           name_ar: '',
@@ -601,24 +624,39 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
 
       {/* HALLS */}
       {section === 'HALLS' && (() => {
-        const hasExistingHall = halls.length >= 1;
-        const showMultiHallMerge = halls.length > 1;
+        const atHallLimit = halls.length >= maxHalls;
+        const showMultiHallMerge = maxHalls > 1 || halls.length > 1;
         const primaryHall = halls[0];
+        const hydrateHallGps = (h: HallInfo) => {
+          const loc = h.location;
+          setHallGps({
+            latitude: loc?.latitude != null ? String(loc.latitude) : '',
+            longitude: loc?.longitude != null ? String(loc.longitude) : '',
+            map_zoom: loc?.map_zoom != null ? String(loc.map_zoom) : '15',
+            google_maps_url: loc?.google_maps_url || '',
+            plus_code: loc?.plus_code || '',
+            city_ar: loc?.city_ar || '',
+            city_en: loc?.city_en || '',
+            address_ar: loc?.address_ar || '',
+            address_en: loc?.address_en || '',
+          });
+          setShowHallGps(Boolean(loc?.has_coordinates || loc?.google_maps_url || loc?.address_ar || loc?.address_en));
+        };
         return (
         <div className="space-y-4">
-          {hasExistingHall && !editingHallId ? (
+          {atHallLimit && !editingHallId ? (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/5 p-4">
               <div className="space-y-1 text-xs">
                 <div className="font-bold text-slate-900 dark:text-white">
                   {tr(
-                    'وضع القاعة الرئيسية الواحدة (مفعّل لهذه المنشأة)',
-                    'Single Primary Hall Workspace (1 Hall per Tenant)'
+                    `حد القاعات المسموح (${halls.length} / ${maxHalls} قاعة)`,
+                    `Hall Quota Reached (${halls.length} / ${maxHalls} Halls)`
                   )}
                 </div>
                 <p className="text-slate-600 dark:text-slate-400">
                   {tr(
-                    'كل منشأة تضم قاعة رئيسية واحدة مع إمكانية تخصيص أسعار الفترة الصباحية والمسائية واليوم الكامل ومعرض الصور والفيديو.',
-                    'Each venue workspace operates a single primary hall with customizable Morning, Evening, and Full-Day slot rates plus rich photo & video showcase.'
+                    'يمكنك تعديل بيانات وتسعير القاعات الحالية، أو طلب ترقية الباقة لإضافة قاعات إضافية وتفعيل دمج القاعات.',
+                    'You can edit your active halls and slot pricing, or request a tier upgrade to unlock additional halls & partitioning.'
                   )}
                 </p>
               </div>
@@ -628,6 +666,7 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                     type="button"
                     onClick={() => {
                       setEditingHallId(primaryHall.id);
+                      hydrateHallGps(primaryHall);
                       setHallForm({
                         name: primaryHall.name,
                         name_ar: primaryHall.name_ar,
@@ -727,7 +766,7 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
               <div className="flex items-end gap-2">
                 <button type="submit" disabled={busy} className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 text-xs font-bold text-slate-950">
                   <Plus className="h-3.5 w-3.5" />
-                  <span>{editingHallId ? tr('حفظ التعديل', 'Update Hall') : tr('إنشاء القاعة الرئيسية', 'Create Primary Hall')}</span>
+                  <span>{editingHallId ? tr('حفظ التعديل', 'Update Hall') : tr('إنشاء القاعة', 'Create Hall')}</span>
                 </button>
                 {editingHallId && (
                   <BackButton
@@ -737,6 +776,8 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                     labelEn="Back"
                     onClick={() => {
                       setEditingHallId(null);
+                      setHallGps(EMPTY_GPS_LOCATION);
+                      setShowHallGps(false);
                       setHallForm({
                         name: '',
                         name_ar: '',
@@ -755,6 +796,33 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                   />
                 )}
               </div>
+            </div>
+
+            <div className="border-t border-slate-200 pt-2 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowHallGps((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--brand-primary,#D4AF37)] hover:underline"
+              >
+                <MapPin className="h-3.5 w-3.5" />
+                <span>
+                  {showHallGps
+                    ? tr('إخفاء تخصيص إحداثيات GPS للقاعة', 'Hide Hall GPS Pin Override')
+                    : tr('تخصيص موقع GPS منفصل لهذه القاعة (اختياري)', 'Optional Per-Hall GPS Pin Override')}
+                </span>
+              </button>
+              {showHallGps && (
+                <div className="mt-3">
+                  <GpsLocationEditor
+                    locale={locale}
+                    compact
+                    value={hallGps}
+                    onChange={setHallGps}
+                    titleAr="إحداثيات GPS الخاصة بهذه القاعة (تجاوز موقع المنشأة الافتراضي)"
+                    titleEn="Hall-Specific GPS Pin (Overrides Tenant Default Pin)"
+                  />
+                </div>
+              )}
             </div>
           </form>
           )}
@@ -821,6 +889,7 @@ export function CatalogControlPlane({ locale, tenantSlug, onCatalogChanged }: Pr
                       type="button"
                       onClick={() => {
                         setEditingHallId(r.id);
+                        hydrateHallGps(r);
                         setHallForm({
                           name: r.name,
                           name_ar: r.name_ar,

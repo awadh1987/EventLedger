@@ -21,6 +21,7 @@ from app.models.venue import Hall
 from app.services.accounting_service import DoubleEntryService
 from app.services.availability_service import AvailabilityService
 from app.services.comms_service import CommsService
+from app.services.entitlement_service import require_feature
 
 router = APIRouter(prefix="/api/v1", tags=["AI Contract Studio & Review"])
 
@@ -145,6 +146,8 @@ async def _execute_generate_ai_contract(
     db: AsyncSession,
 ) -> dict:
     assert auth.tenant_id is not None
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one()
+    require_feature(tenant, "ai_contracts")
     ev = (
         await db.execute(
             select(Event)
@@ -167,7 +170,6 @@ async def _execute_generate_ai_contract(
     if existing and existing.client_signed_at:
         raise HTTPException(status_code=400, detail="Cannot overwrite a contract that has already been e-signed by the client")
 
-    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one()
     tenant_ar = _localized_tenant_name(tenant.name, "ar")
     tenant_en = _localized_tenant_name(tenant.name, "en")
     hall = (await db.execute(select(Hall).where(Hall.id == ev.hall_id, Hall.tenant_id == auth.tenant_id))).scalar_one_or_none()

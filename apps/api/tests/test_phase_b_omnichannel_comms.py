@@ -298,7 +298,8 @@ async def test_whatsapp_2fa_otp_and_password_reset_and_retry():
                 )
             ).scalar_one_or_none()
             assert wa_2fa is not None
-            assert dev_otp in wa_2fa.content
+            assert dev_otp not in wa_2fa.content
+            assert "••••••" in wa_2fa.content
             assert wa_2fa.sender_address == "+967770555444"
 
         r_otp_ok = await client.post(

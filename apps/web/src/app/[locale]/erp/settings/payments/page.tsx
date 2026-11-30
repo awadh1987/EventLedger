@@ -100,6 +100,26 @@ const inputCls =
   'min-h-[40px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950';
 const labelCls = 'mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300';
 
+function providerTypeLabel(t: string, locale: 'ar' | 'en'): string {
+  const isRtl = locale === 'ar';
+  const v = (t || '').toUpperCase();
+  if (v === 'BANK_ACCOUNT') return isRtl ? 'حساب بنكي' : 'Bank Account';
+  if (v === 'DIGITAL_WALLET') return isRtl ? 'محفظة رقمية' : 'Digital Wallet';
+  if (v === 'CASH') return isRtl ? 'نقدي / خزينة' : 'Cash Desk';
+  return isRtl ? 'مخصص' : 'Custom Channel';
+}
+
+function platformInvStatusLabel(s: string, locale: 'ar' | 'en'): string {
+  const isRtl = locale === 'ar';
+  const v = (s || '').toUpperCase();
+  if (v === 'PAID') return isRtl ? 'مدفوعة' : 'Paid';
+  if (v === 'ISSUED') return isRtl ? 'صادرة' : 'Issued';
+  if (v === 'UNDER_REVIEW') return isRtl ? 'قيد المراجعة' : 'Under Review';
+  if (v === 'OVERDUE') return isRtl ? 'متأخرة' : 'Overdue';
+  if (v === 'VOIDED') return isRtl ? 'ملغاة' : 'Voided';
+  return s;
+}
+
 export default function TenantPaymentSettingsPage() {
   const params = useParams<{ locale: string }>();
   const locale: 'ar' | 'en' = params?.locale === 'en' ? 'en' : 'ar';
@@ -396,7 +416,7 @@ export default function TenantPaymentSettingsPage() {
                 rows={2}
                 value={generalAr}
                 onChange={(e) => setGeneralAr(e.target.value)}
-                placeholder={tr('مثال: يرجى إرسال الحوالة خلال 12 ساعة ورفع الإيصال في بوابة العميل...', 'e.g. Complete transfer within 12h and attach slip...')}
+                placeholder={tr('مثال: يرجى إرسال الحوالة وفق مهلة سياسة القاعة ورفع الإيصال في بوابة العميل...', 'e.g. Complete transfer within venue hold window and attach slip...')}
                 className={inputCls}
               />
             </div>
@@ -474,7 +494,7 @@ export default function TenantPaymentSettingsPage() {
           </div>
 
           <form onSubmit={saveMethod} className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
-            <div className="grid gap-3 md:grid-cols-4">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <div>
                 <label className={labelCls}>{tr('الرمز الفريد (Code)', 'Method Code')}</label>
                 <input
@@ -527,7 +547,7 @@ export default function TenantPaymentSettingsPage() {
               </div>
             </div>
 
-            <div className="grid gap-3 md:grid-cols-5">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
               <div>
                 <label className={labelCls}>{tr('اسم صاحب الحساب / المستفيد', 'Account Holder Name')}</label>
                 <input
@@ -586,6 +606,7 @@ export default function TenantPaymentSettingsPage() {
                 <div>
                   <label className={labelCls}>{tr('الترتيب', 'Order')}</label>
                   <input
+                    dir="ltr"
                     type="number"
                     value={form.sort_order}
                     onChange={(e) => setForm({ ...form, sort_order: e.target.value })}
@@ -625,7 +646,7 @@ export default function TenantPaymentSettingsPage() {
                     checked={form.supports_booking_payment}
                     onChange={(e) => setForm({ ...form, supports_booking_payment: e.target.checked })}
                   />
-                  <span>{tr('تظهر في الحجز وفواتير PDF (PAYMENT_METHOD)', 'Booking & Invoice Checkout (PAYMENT_METHOD)')}</span>
+                  <span>{tr('تظهر في الحجز وفواتير PDF', 'Booking & Invoice Checkout')}</span>
                 </label>
                 <label className="flex items-center gap-1.5 font-semibold">
                   <input
@@ -633,7 +654,7 @@ export default function TenantPaymentSettingsPage() {
                     checked={form.supports_refund}
                     onChange={(e) => setForm({ ...form, supports_refund: e.target.checked })}
                   />
-                  <span>{tr('متاحة لرد التأمين (REFUND_METHOD)', 'Security Deposit Refund (REFUND_METHOD)')}</span>
+                  <span>{tr('متاحة لرد التأمين المسترد', 'Security Deposit Refunds')}</span>
                 </label>
                 <label className="flex items-center gap-1.5 font-semibold">
                   <input
@@ -678,8 +699,8 @@ export default function TenantPaymentSettingsPage() {
                 render: (m) => (
                   <div className="text-xs">
                     <div className="font-bold">{isRtl ? m.label_ar : m.label_en}</div>
-                    <div dir="ltr" className="font-mono text-[10px] text-amber-600 dark:text-amber-300">
-                      {m.code} · {m.provider_type} · {m.currency || currency}
+                    <div className="text-[10px] font-medium text-amber-600 dark:text-amber-300">
+                      <span dir="ltr" className="font-mono">{m.code}</span> · {providerTypeLabel(m.provider_type, locale)} · <span dir="ltr" className="font-mono">{m.currency || currency}</span>
                     </div>
                   </div>
                 ),
@@ -871,8 +892,8 @@ export default function TenantPaymentSettingsPage() {
                   headerEn: 'Status & Ref',
                   render: (inv) => (
                     <div className="text-xs">
-                      <span className="rounded bg-slate-200 px-2 py-0.5 font-mono text-[10px] font-bold dark:bg-slate-800">
-                        {inv.status}
+                      <span className="rounded bg-slate-200 px-2 py-0.5 text-[10px] font-bold dark:bg-slate-800">
+                        {platformInvStatusLabel(inv.status, locale)}
                       </span>
                       {inv.transfer_reference && (
                         <div dir="ltr" className="mt-0.5 font-mono text-[10px] text-slate-500">

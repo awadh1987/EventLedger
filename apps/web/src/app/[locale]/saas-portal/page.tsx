@@ -28,7 +28,7 @@ import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownl
 import { PlatformWorkspaceSelectorCard } from '@/components/workspace/PlatformWorkspaceSelectorCard';
 import { apiFetch, downloadAuthorizedFile, getExplicitTenantSlugFromLocation, setTenantSlug, tenantPath } from '@/lib/api';
 import { clampNumber, sanitizePhoneInput, sanitizeSlugInput, validatePhoneClient } from '@/lib/validation';
-import type { AuthUser, HallInfo, PaymentMethodRecord, PlatformInvoiceRecord, SubscriptionTier } from '@/lib/types';
+import type { AuthUser, HallInfo, PaymentMethodRecord, PlanInfo, PlatformInvoiceRecord, SubscriptionTier } from '@/lib/types';
 
 const CURRENCY_RATES: Record<'USD' | 'SAR' | 'YER', { symbol: string; mult: number }> = {
   USD: { symbol: '$', mult: 1 },
@@ -125,6 +125,7 @@ export default function SaasOwnerPortalPage() {
   const hasActiveTenantWorkspace = Boolean(isAuthenticated && isOwnerOrStaff && effectiveWorkspaceSlug);
 
   const [displayCurrency, setDisplayCurrency] = useState<'USD' | 'SAR' | 'YER'>('USD');
+  const [livePlans, setLivePlans] = useState<PlanInfo[]>([]);
   const [slugAvailable, setSlugAvailable] = useState<boolean | null>(null);
   const [platformMethods, setPlatformMethods] = useState<PaymentMethodRecord[]>([]);
   const [platformBillingNote, setPlatformBillingNote] = useState<{ ar: string; en: string } | null>(null);
@@ -176,6 +177,18 @@ export default function SaasOwnerPortalPage() {
   useAutoDismiss(statusMsg, () => setStatusMsg(null), 4000);
 
   const rate = CURRENCY_RATES[displayCurrency];
+
+  useEffect(() => {
+    let alive = true;
+    apiFetch<PlanInfo[]>(`/api/v1/public/plans?currency=${displayCurrency}`, { skipAuth: true })
+      .then((plans) => {
+        if (alive && Array.isArray(plans) && plans.length > 0) setLivePlans(plans);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [displayCurrency]);
 
   useEffect(() => {
     const clean = regForm.slug.toLowerCase().replace(/[^a-z0-9-]/g, '');
@@ -539,11 +552,11 @@ export default function SaasOwnerPortalPage() {
                 </div>
               )}
 
-              {halls.length >= 1 && !editingHallId ? (
+              {halls.length >= (overview?.max_halls || 1) && !editingHallId ? (
                 <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-slate-600 dark:text-slate-300">
                   {tr(
-                    'كل منشأة تضم قاعة رئيسية واحدة فقط. اضغط «تعديل» لتحديث بيانات القاعة أو استخدم لوحة ERP لضبط أسعار الفترات والوسائط.',
-                    'Each venue workspace supports 1 primary hall. Click Edit above to modify hall details or configure slot pricing inside ERP.'
+                    `حد القاعات المسموح (${halls.length} / ${overview?.max_halls || 1}). اضغط «تعديل» لتحديث القاعات الحالية أو اطلب الترقية من ERP.`,
+                    `Hall limit reached (${halls.length} / ${overview?.max_halls || 1}). Click Edit above or upgrade your plan in ERP.`
                   )}
                 </div>
               ) : (
@@ -717,8 +730,20 @@ export default function SaasOwnerPortalPage() {
 
           <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
             {TIERS.map((tier) => {
+              const live = livePlans.find((p) => p.tier === tier.code);
               const selected = regForm.subscription_tier === tier.code;
-              const amount = Math.round(tier.baseUsd * rate.mult).toLocaleString();
+              const amount =
+                live?.price_monthly != null
+                  ? `${rate.symbol}${Math.round(live.price_monthly).toLocaleString()}`
+                  : `${rate.symbol}${Math.round(tier.baseUsd * rate.mult).toLocaleString()}`;
+              const tierTitle = live ? (isRtl ? live.name_ar : live.name_en) : isRtl ? tier.nameAr : tier.nameEn;
+              const tierFeats = live
+                ? isRtl
+                  ? live.features_ar
+                  : live.features_en
+                : isRtl
+                  ? tier.featuresAr
+                  : tier.featuresEn;
               return (
                 <SpotlightCard
                   key={tier.code}
@@ -728,18 +753,30 @@ export default function SaasOwnerPortalPage() {
                 >
                   <div>
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-lg font-bold">{isRtl ? tier.nameAr : tier.nameEn}</span>
+                      <span className="text-lg font-bold">{tierTitle}</span>
                       <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-amber-500 dark:bg-slate-800">
                         {tier.code}
                       </span>
                     </div>
                     <div dir="ltr" className="mt-4 text-start font-mono text-3xl font-extrabold text-[var(--brand-primary,#D4AF37)]">
-                      {rate.symbol}
                       {amount}
                       <span className="text-xs font-normal text-slate-500">{tr(' / شهرياً', ' / mo')}</span>
                     </div>
+                    {live && (
+                      <div className="mt-2 flex flex-wrap gap-1.5 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                        <span className="rounded bg-slate-100 px-2 py-0.5 dark:bg-slate-800">
+                          {tr(`حتى ${live.max_halls} قاعات`, `Up to ${live.max_halls} halls`)}
+                        </span>
+                        <span className="rounded bg-slate-100 px-2 py-0.5 dark:bg-slate-800">
+                          {tr(
+                            `${live.monthly_whatsapp_quota ?? 500} رسالة واتساب`,
+                            `${live.monthly_whatsapp_quota ?? 500} WhatsApp/mo`
+                          )}
+                        </span>
+                      </div>
+                    )}
                     <ul className="mt-5 space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
-                      {(isRtl ? tier.featuresAr : tier.featuresEn).map((feat) => (
+                      {tierFeats.map((feat) => (
                         <li key={feat} className="flex items-center gap-2">
                           <Check className="h-4 w-4 shrink-0 text-emerald-500" />
                           <span>{feat}</span>
@@ -750,7 +787,7 @@ export default function SaasOwnerPortalPage() {
                   <button
                     type="button"
                     onClick={() => {
-                      setRegForm({ ...regForm, subscription_tier: tier.code });
+                      setRegForm({ ...regForm, subscription_tier: tier.code, currency: displayCurrency });
                       document.getElementById('onboarding')?.scrollIntoView({ behavior: 'smooth' });
                     }}
                     className={`mt-6 min-h-[44px] w-full rounded-xl py-2.5 text-xs font-bold transition ${
@@ -767,7 +804,10 @@ export default function SaasOwnerPortalPage() {
           </div>
         </section>
 
-        {/* Section C: Instant Venue Self-Onboarding */}
+        {/* Section C: Native Windows .exe & Android .apk Download Cards */}
+        <NativeAppDownloadsSection locale={locale} mode="PLATFORM" tenantSlug={effectiveWorkspaceSlug || null} />
+
+        {/* Section D: Create Venue Account (Sign Up) at Bottom */}
         <section id="onboarding" className="scroll-mt-20 grid grid-cols-1 gap-8 lg:grid-cols-5">
           <div className="space-y-4 text-start lg:col-span-2">
             <SpotlightHeading as="h2" className="text-start text-2xl">
@@ -954,9 +994,6 @@ export default function SaasOwnerPortalPage() {
             </form>
           </SpotlightCard>
         </section>
-
-        {/* Section D: Native Windows .exe & Android .apk Download Cards */}
-        <NativeAppDownloadsSection locale={locale} mode="PLATFORM" tenantSlug={effectiveWorkspaceSlug || null} />
       </main>
     </div>
   );

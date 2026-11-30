@@ -5,7 +5,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -269,13 +269,19 @@ async def list_notifications(
             }
         return {"unread_count": 0, "items": []}
 
-    q = select(NotificationLog).where(NotificationLog.tenant_id == auth.tenant_id)
-    if auth.user.user_type == UserType.INTERNAL_STAFF or auth.user.user_type == UserType.SUPER_ADMIN:
+    q = select(NotificationLog).where(
+        NotificationLog.tenant_id == auth.tenant_id,
+        NotificationLog.channel == "IN_APP",
+    )
+    if auth.user.user_type in (UserType.INTERNAL_STAFF, UserType.SUPER_ADMIN):
+        is_not_auth = and_(
+            NotificationLog.category != "AUTH_SECURITY",
+            or_(NotificationLog.template_key.is_(None), ~NotificationLog.template_key.like("AUTH_%")),
+        )
         q = q.where(
             or_(
                 NotificationLog.recipient_user_id == auth.user.id,
-                NotificationLog.recipient_user_id.is_(None),
-                NotificationLog.channel == "WHATSAPP",
+                and_(NotificationLog.recipient_user_id.is_(None), is_not_auth),
             )
         )
     else:
@@ -345,13 +351,20 @@ async def mark_all_notifications_read(
             await db.commit()
             return {"status": "ALL_READ", "count": len(rows)}
         return {"status": "OK"}
-    q = select(NotificationLog).where(NotificationLog.tenant_id == auth.tenant_id, NotificationLog.is_read == False)  # noqa: E712
+    q = select(NotificationLog).where(
+        NotificationLog.tenant_id == auth.tenant_id,
+        NotificationLog.channel == "IN_APP",
+        NotificationLog.is_read == False,  # noqa: E712
+    )
     if auth.user.user_type in (UserType.INTERNAL_STAFF, UserType.SUPER_ADMIN):
+        is_not_auth = and_(
+            NotificationLog.category != "AUTH_SECURITY",
+            or_(NotificationLog.template_key.is_(None), ~NotificationLog.template_key.like("AUTH_%")),
+        )
         q = q.where(
             or_(
                 NotificationLog.recipient_user_id == auth.user.id,
-                NotificationLog.recipient_user_id.is_(None),
-                NotificationLog.channel == "WHATSAPP",
+                and_(NotificationLog.recipient_user_id.is_(None), is_not_auth),
             )
         )
     else:

@@ -31,7 +31,7 @@ export function CycleSpinner({ size = 'md', className = '' }: CycleSpinnerProps)
             animation: `elCycleRayFade 1.2s linear infinite`,
             animationDelay: `${-(1.2 - idx * 0.1).toFixed(2)}s`,
           }}
-          className={`absolute left-1/2 ${dims.offset} ${dims.rayW} rounded-full bg-white will-change-[opacity]`}
+          className={`absolute left-1/2 ${dims.offset} ${dims.rayW} rounded-full bg-[var(--brand-primary,#D4AF37)] will-change-[opacity]`}
         />
       ))}
       <style jsx>{`
@@ -100,16 +100,16 @@ export function CycleLoadingOverlay({
         aria-live="assertive"
         className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px]"
       >
-        <div className="w-full max-w-sm rounded-3xl border border-violet-400/30 bg-white p-6 text-center shadow-2xl dark:bg-slate-900">
-          <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-[#673AB7] shadow-lg shadow-[#673AB7]/35">
+        <div className="w-full max-w-sm rounded-3xl border border-amber-500/35 bg-white/95 p-6 text-center shadow-2xl dark:border-[var(--brand-primary,#D4AF37)]/40 dark:bg-slate-900/95">
+          <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-slate-950 shadow-lg shadow-[var(--brand-primary,#D4AF37)]/25 ring-1 ring-[var(--brand-primary,#D4AF37)]/50">
             <CycleSpinner size="lg" />
           </div>
           <h3 className="text-base font-bold text-slate-900 dark:text-white">{title}</h3>
           <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
             {detail}
           </p>
-          <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-violet-100 dark:bg-violet-950/60">
-            <div className="h-full w-2/5 animate-pulse rounded-full bg-[#673AB7]" />
+          <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-amber-500/15 dark:bg-slate-800">
+            <div className="h-full w-2/5 animate-pulse rounded-full bg-[var(--brand-primary,#D4AF37)]" />
           </div>
           <div className="mt-3 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
             <span>{isRtl ? 'إيفنت ليدجر • قيد التنفيذ' : 'EventLedger • Processing'}</span>
@@ -127,12 +127,12 @@ export function CycleLoadingOverlay({
       dir={isRtl ? 'rtl' : 'ltr'}
       role="status"
       aria-live="polite"
-      className="fixed inset-0 z-[9990] flex flex-col items-center justify-center bg-white/75 p-4 backdrop-blur-[1px] dark:bg-slate-950/75"
+      className="fixed inset-0 z-[9990] flex flex-col items-center justify-center bg-slate-50/80 p-4 backdrop-blur-[2px] dark:bg-slate-950/80"
     >
-      <div className="flex h-20 w-20 items-center justify-center rounded-2xl bg-[#673AB7] shadow-xl shadow-[#673AB7]/30">
+      <div className="flex h-20 w-20 items-center justify-center rounded-2xl bg-slate-950 shadow-xl shadow-[var(--brand-primary,#D4AF37)]/25 ring-1 ring-[var(--brand-primary,#D4AF37)]/50">
         <CycleSpinner size="lg" />
       </div>
-      <span className="mt-3 rounded-full bg-white/95 px-3.5 py-1 text-xs font-semibold text-slate-800 shadow-sm ring-1 ring-slate-200/80 dark:bg-slate-900/95 dark:text-slate-100 dark:ring-slate-800">
+      <span className="mt-3 rounded-full bg-white/95 px-3.5 py-1 text-xs font-semibold text-slate-800 shadow-sm ring-1 ring-amber-500/30 dark:bg-slate-900/95 dark:text-slate-100 dark:ring-[var(--brand-primary,#D4AF37)]/40">
         {title}
       </span>
     </div>

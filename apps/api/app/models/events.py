@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
+import sqlalchemy as sa
 from sqlalchemy import JSON, Boolean, DateTime, Enum, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -42,6 +43,18 @@ class ApprovalStatus(str, enum.Enum):
     REJECTED = "REJECTED"
 
 
+class PublicAgendaDisplayMode(str, enum.Enum):
+    EVENT_AND_HALL = "EVENT_AND_HALL"
+    CATEGORY_ONLY = "CATEGORY_ONLY"
+
+
+class PublicAgendaStatus(str, enum.Enum):
+    NONE = "NONE"
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    HIDDEN = "HIDDEN"
+
+
 class Event(UUIDPkMixin, TenantOwnedMixin, Base):
     __tablename__ = "events"
     __table_args__ = (UniqueConstraint("tenant_id", "event_code", name="uq_events_tenant_code"),)
@@ -61,6 +74,17 @@ class Event(UUIDPkMixin, TenantOwnedMixin, Base):
     closed_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("users.id"), nullable=True)
     closing_remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     reopened_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    hold_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    client_ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    show_on_public_agenda: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false(), index=True)
+    public_agenda_display_mode: Mapped[str] = mapped_column(
+        String(32), default="EVENT_AND_HALL", server_default="EVENT_AND_HALL"
+    )
+    public_agenda_status: Mapped[str] = mapped_column(String(32), default="NONE", server_default="NONE", index=True)
+    public_agenda_moderated_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    public_agenda_moderated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

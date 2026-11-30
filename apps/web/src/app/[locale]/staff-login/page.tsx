@@ -2,14 +2,15 @@
 
 import React, { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useParams, useRouter, useSearchParams } from 'next/navigation';
-import { KeyRound, Loader2, MessageSquare, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { KeyRound, Loader2, MessageSquare, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
 import {
   apiFetch,
   createIdempotencyKey,
   getActiveTenantSlug,
-  getNativeWorkspace,
+  getExplicitTenantSlugFromLocation,
   isNativeRuntime,
+  localizedVenueName,
   setTenantSlug,
   tenantPath,
 } from '@/lib/api';
@@ -24,12 +25,14 @@ import type { AuthUser } from '@/lib/types';
 
 function StaffLoginInner() {
   const params = useParams<{ locale: string }>();
+  const pathname = usePathname() || '/';
   const searchParams = useSearchParams();
   const locale = params?.locale === 'en' ? 'en' : 'ar';
   const isRtl = locale === 'ar';
   const router = useRouter();
   const { setSession } = useAuth();
   const { busy, isBusy, runLocked } = useActionLock();
+  const explicitSlug = getExplicitTenantSlugFromLocation(pathname);
 
   const rawNext = searchParams.get('next') || '';
   const safeNext = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '';
@@ -44,7 +47,8 @@ function StaffLoginInner() {
       return [];
     }
   })();
-  const [showConnect, setShowConnect] = useState(isNativeRuntime() && !getNativeWorkspace());
+  const [showConnect, setShowConnect] = useState(false);
+  const [nativeApp, setNativeApp] = useState(false);
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [otpStep, setOtpStep] = useState(false);
@@ -60,9 +64,17 @@ function StaffLoginInner() {
   const [otpNotice, setOtpNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loginTenantSlug, setLoginTenantSlug] = useState<string>(explicitSlug || '');
+  const [workspaceChoices, setWorkspaceChoices] = useState<
+    { tenant_id: string; tenant_slug: string; tenant_name: string; user_type: string }[]
+  >([]);
   const isSubmitting = loading || busy;
 
   useAutoDismiss(otpNotice, () => setOtpNotice(null), 4000, Boolean(otpNotice && !otpStep && !resetMode));
+
+  useEffect(() => {
+    setNativeApp(isNativeRuntime());
+  }, []);
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -71,7 +83,13 @@ function StaffLoginInner() {
   }, [resendCooldown]);
 
   if (showConnect) {
-    return <WorkspaceConnectScreen locale={locale} onConnected={() => setShowConnect(false)} />;
+    return (
+      <WorkspaceConnectScreen
+        locale={locale}
+        onConnected={() => setShowConnect(false)}
+        onCancel={() => setShowConnect(false)}
+      />
+    );
   }
 
   const isStaffUser = (u: AuthUser) => u.user_type === 'SUPER_ADMIN' || u.user_type === 'INTERNAL_STAFF';
@@ -103,7 +121,7 @@ function StaffLoginInner() {
       setTenantSlug(null);
       setSession(token, u, undefined);
     } else {
-      const slug = u.tenant_slug || getActiveTenantSlug();
+      const slug = u.tenant_slug || loginTenantSlug || explicitSlug || getActiveTenantSlug();
       setSession(token, u, slug || undefined);
     }
     routeAfterLogin(u);
@@ -126,27 +144,52 @@ function StaffLoginInner() {
     setDevOtpHint(res.dev_otp || null);
   };
 
-  const handlePasswordSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitLoginWithSlug = async (slugOverride?: string) => {
     await runLocked('staff-password-login', async () => {
       setError(null);
       setLoading(true);
+      const targetSlug = (slugOverride ?? (loginTenantSlug || explicitSlug || '')).trim();
       try {
         const res = await apiFetch<{
           status: string;
           access_token?: string;
           user?: AuthUser;
+          workspaces?: {
+            tenant_id: string;
+            tenant_slug: string;
+            tenant_name: string;
+            user_type: string;
+          }[];
           dev_otp?: string;
           otp_channel?: string;
           delivery_status?: string;
           masked_destination?: string;
           masked_phone?: string;
           resend_cooldown_seconds?: number;
-        }>('/api/v1/auth/login', {
-          method: 'POST',
-          body: { identifier: identifier.trim(), password },
-          skipAuth: true,
-        });
+        }>(
+          '/api/v1/auth/login',
+          {
+            method: 'POST',
+            body: {
+              identifier: identifier.trim(),
+              password,
+              ...(targetSlug ? { tenant_slug: targetSlug } : {}),
+            },
+            skipAuth: true,
+          },
+          targetSlug
+        );
+        if (res.status === 'WORKSPACE_SELECTION_REQUIRED') {
+          setWorkspaceChoices(res.workspaces || []);
+          setOtpNotice(
+            isRtl
+              ? 'هذا الحساب مرتبط بأكثر من منشأة. اختر المنشأة التي تريد الدخول إليها.'
+              : 'This account belongs to multiple venues. Choose the workspace to sign in.'
+          );
+          return;
+        }
+        setWorkspaceChoices([]);
+        if (targetSlug) setLoginTenantSlug(targetSlug);
         if (res.status === 'OTP_REQUIRED') {
           setOtpStep(true);
           setOtpCode('');
@@ -168,10 +211,16 @@ function StaffLoginInner() {
     });
   };
 
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitLoginWithSlug();
+  };
+
   const handleResend2faOtp = () => {
     if (resendCooldown > 0) return;
     return runLocked('staff-resend-2fa', async () => {
       setError(null);
+      const targetSlug = (loginTenantSlug || explicitSlug || '').trim();
       try {
         const res = await apiFetch<{
           dev_otp?: string;
@@ -180,12 +229,21 @@ function StaffLoginInner() {
           masked_destination?: string;
           masked_phone?: string;
           resend_cooldown_seconds?: number;
-        }>('/api/v1/auth/otp-request', {
-          method: 'POST',
-          body: { identifier: identifier.trim(), password, purpose: '2FA' },
-          skipAuth: true,
-          idempotencyKey: createIdempotencyKey('staff2fa'),
-        });
+        }>(
+          '/api/v1/auth/otp-request',
+          {
+            method: 'POST',
+            body: {
+              identifier: identifier.trim(),
+              password,
+              purpose: '2FA',
+              ...(targetSlug ? { tenant_slug: targetSlug } : {}),
+            },
+            skipAuth: true,
+            idempotencyKey: createIdempotencyKey('staff2fa'),
+          },
+          targetSlug
+        );
         applyOtpDispatchMeta(res);
         setOtpNotice(
           isRtl
@@ -204,14 +262,20 @@ function StaffLoginInner() {
       setError(null);
       setOtpNotice(null);
       setLoading(true);
+      const targetSlug = (loginTenantSlug || explicitSlug || '').trim();
       try {
         const res = await apiFetch<{ dev_otp?: string; otp_channel?: string; delivery_status?: string }>(
           '/api/v1/auth/otp-request',
           {
             method: 'POST',
-            body: { identifier: identifier.trim(), purpose: 'PASSWORD_RESET' },
+            body: {
+              identifier: identifier.trim(),
+              purpose: 'PASSWORD_RESET',
+              ...(targetSlug ? { tenant_slug: targetSlug } : {}),
+            },
             skipAuth: true,
-          }
+          },
+          targetSlug
         );
         setResetOtpSent(true);
         if (res.dev_otp) setDevOtpHint(res.dev_otp);
@@ -234,12 +298,22 @@ function StaffLoginInner() {
       setError(null);
       setOtpNotice(null);
       setLoading(true);
+      const targetSlug = (loginTenantSlug || explicitSlug || '').trim();
       try {
-        await apiFetch('/api/v1/auth/reset-password', {
-          method: 'POST',
-          body: { identifier: identifier.trim(), otp_code: otpCode.trim(), new_password: newPassword },
-          skipAuth: true,
-        });
+        await apiFetch(
+          '/api/v1/auth/reset-password',
+          {
+            method: 'POST',
+            body: {
+              identifier: identifier.trim(),
+              otp_code: otpCode.trim(),
+              new_password: newPassword,
+              ...(targetSlug ? { tenant_slug: targetSlug } : {}),
+            },
+            skipAuth: true,
+          },
+          targetSlug
+        );
         setResetMode(false);
         setResetOtpSent(false);
         setOtpCode('');
@@ -263,12 +337,21 @@ function StaffLoginInner() {
     await runLocked('staff-otp-verify', async () => {
       setError(null);
       setLoading(true);
+      const targetSlug = (loginTenantSlug || explicitSlug || '').trim();
       try {
-        const res = await apiFetch<{ access_token: string; user: AuthUser }>('/api/v1/auth/otp-login', {
-          method: 'POST',
-          body: { identifier, otp_code: otpCode },
-          skipAuth: true,
-        });
+        const res = await apiFetch<{ access_token: string; user: AuthUser }>(
+          '/api/v1/auth/otp-login',
+          {
+            method: 'POST',
+            body: {
+              identifier,
+              otp_code: otpCode,
+              ...(targetSlug ? { tenant_slug: targetSlug } : {}),
+            },
+            skipAuth: true,
+          },
+          targetSlug
+        );
         acceptStaffSession(res.access_token, res.user);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Invalid OTP');
@@ -347,6 +430,33 @@ function StaffLoginInner() {
               >
                 <X className="h-3.5 w-3.5" />
               </button>
+            </div>
+          )}
+
+          {workspaceChoices.length > 0 && (
+            <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+              <div className="font-bold text-amber-700 dark:text-amber-300">
+                {isRtl ? 'اختر المنشأة المطلوب تسجيل الدخول إليها:' : 'Select the venue workspace to sign in:'}
+              </div>
+              <div className="flex flex-col gap-1.5">
+                {workspaceChoices.map((ws) => (
+                  <button
+                    key={ws.tenant_id}
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => {
+                      setLoginTenantSlug(ws.tenant_slug);
+                      void submitLoginWithSlug(ws.tenant_slug);
+                    }}
+                    className="flex min-h-[38px] items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-white/90 px-3 py-1.5 text-start font-semibold text-slate-900 hover:border-[var(--brand-primary,#D4AF37)] dark:bg-slate-900 dark:text-white"
+                  >
+                    <span className="min-w-0 truncate">{localizedVenueName(ws.tenant_name, locale) || ws.tenant_name}</span>
+                    <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                      {isRtl ? 'فتح القاعة' : 'Open Venue'}
+                    </span>
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
@@ -613,14 +723,24 @@ function StaffLoginInner() {
             )}
             <Link
               href={
-                getActiveTenantSlug()
-                  ? tenantPath(locale, getActiveTenantSlug(), '/portal/login')
-                  : `/${locale}/login`
+                explicitSlug
+                  ? tenantPath(locale, explicitSlug, '/portal/login')
+                  : `/${locale}/portal/login`
               }
               className="block text-center text-xs font-medium text-[var(--brand-primary,#D4AF37)] hover:underline"
             >
               {isRtl ? 'هل أنت عميل؟ سجّل الدخول من بوابة العميل ›' : 'Are you a client? Go to the Client Portal sign-in ›'}
             </Link>
+            {nativeApp && (
+              <button
+                type="button"
+                onClick={() => setShowConnect(true)}
+                className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-[11px] font-medium text-slate-500 transition hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-800 dark:border-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+              >
+                <Server className="h-3.5 w-3.5" />
+                <span>{isRtl ? 'إعدادات الخادم / الشبكة المحلية (LAN)' : 'Server & LAN Connection Settings'}</span>
+              </button>
+            )}
           </div>
         </SpotlightCard>
       </main>

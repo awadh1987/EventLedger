@@ -57,10 +57,20 @@ export function ModalOverlay({
         onClose();
       }
     };
+    const onCloseTopLayer = (e: Event) => {
+      if (busy) {
+        e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      onClose();
+    };
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('el:close-top-layer', onCloseTopLayer);
     return () => {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('el:close-top-layer', onCloseTopLayer);
     };
   }, [open, busy, onClose]);
 

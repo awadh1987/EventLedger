@@ -92,7 +92,18 @@ async def seed_all() -> None:
             settings={
                 "cateringLockHours": 72,
                 "floorPlanLockHours": 24,
-                "holdExpiryHours": 48,
+                "holdExpiryHours": 12,
+                "hold_policy": {
+                    "holds_enabled": True,
+                    "hold_window_hours": 12,
+                    "max_active_holds_per_client": 3,
+                    "max_active_holds_per_phone": 3,
+                    "max_holds_per_ip_per_day": 15,
+                    "require_phone_otp": False,
+                    "require_transfer_reference": False,
+                    "min_deposit_percent": 50.0,
+                    "auto_release_enabled": True,
+                },
                 "defaultSecurityDeposit": 150000,
             },
         )

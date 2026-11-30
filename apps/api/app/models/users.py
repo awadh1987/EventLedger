@@ -58,6 +58,7 @@ class User(UUIDPkMixin, Base):
     phone: Mapped[str] = mapped_column(String(40), index=True)
     password_hash: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     full_name: Mapped[str] = mapped_column(String(255))
+    avatar_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     preferred_lang: Mapped[str] = mapped_column(String(10), default="ar")
     is_2fa_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     phone_verified: Mapped[bool] = mapped_column(Boolean, default=False)

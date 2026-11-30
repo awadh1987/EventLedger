@@ -287,7 +287,7 @@ async def update_client_security_remarks(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    await verify_event_access(db, auth, event_id)
+    await verify_event_access(db, auth, event_id, client_realm_only=True)
     profile = (
         await db.execute(
             select(EventSecurityProfile).where(
@@ -596,7 +596,7 @@ async def client_respond_to_inspection(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    await verify_event_access(db, auth, event_id)
+    await verify_event_access(db, auth, event_id, primary_client_only=True)
     insp = (
         await db.execute(
             select(DamageInspection).where(

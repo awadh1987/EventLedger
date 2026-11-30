@@ -5,13 +5,15 @@ import Link from 'next/link';
 import { ArrowUpRight, Building2, LayoutDashboard, ShieldCheck, Sparkles, Store } from 'lucide-react';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { apiFetch, localizedVenueName, tenantPath } from '@/lib/api';
+import { apiFetch, hasSessionForContext, localizedVenueCity, localizedVenueName, tenantPath } from '@/lib/api';
 
 interface PublicTenantCardItem {
   id: string;
   name: string;
   slug: string;
   currency: string;
+  city_ar?: string | null;
+  city_en?: string | null;
   halls_count: number;
 }
 
@@ -61,8 +63,8 @@ export function PlatformWorkspaceSelectorCard({
 
   const cleanTargetSub = targetSubPath && targetSubPath.startsWith('/') ? targetSubPath : '/erp/dashboard';
   const normalizedTarget = cleanTargetSub === '/gate' ? '/gate' : cleanTargetSub.startsWith('/erp') ? cleanTargetSub : '/erp/dashboard';
-  const isSuperAdmin = user?.user_type === 'SUPER_ADMIN';
-  const isStaff = isSuperAdmin || user?.user_type === 'INTERNAL_STAFF';
+  const isStaffFor = (slug: string) => hasSessionForContext(slug, 'STAFF');
+  const isSuperAdmin = hasSessionForContext(null, 'PLATFORM') || user?.user_type === 'SUPER_ADMIN';
 
   return (
     <SpotlightCard className="space-y-5 border-[var(--brand-primary,#D4AF37)]/30 text-start">
@@ -82,13 +84,13 @@ export function PlatformWorkspaceSelectorCard({
           <p className="max-w-2xl text-xs text-slate-600 dark:text-slate-300">
             {mode === 'SAAS_PORTAL'
               ? tr(
-                  'أنت تتصفح بوابة المنصة على النطاق الجذري دون تحديد منشأة. اختر إحدى مساحات العمل النشطة لإدارة قاعتها وهويتها في ERP، أو استخدم الباقات والتفعيل الفوري أدناه.',
-                  'You are viewing SaaS Control Plane on the platform apex without an active tenant workspace. Select an active venue workspace below or manage tenants in Super Admin Console.'
-                )
+                'أنت تتصفح بوابة المنصة على النطاق الجذري دون تحديد منشأة. اختر إحدى مساحات العمل النشطة لإدارة قاعتها وهويتها في ERP، أو استخدم الباقات والتفعيل الفوري أدناه.',
+                'You are viewing SaaS Control Plane on the platform apex without an active tenant workspace. Select an active venue workspace below or manage tenants in Super Admin Console.'
+              )
               : tr(
-                  'مسارات ERP تابعة لكل منشأة على حدة عبر بادئة /t/{slug}. اختر المنشأة المطلوبة لفتح نظامها أو عد مباشرة إلى لوحة تحكم مدير المنصة.',
-                  'ERP workspace routes require an active tenant slug (/t/{slug}/...). Choose a registered venue below or return to the Platform Super Admin Console.'
-                )}
+                'مسارات ERP تابعة لكل منشأة على حدة عبر بادئة /t/{slug}. اختر المنشأة المطلوبة لفتح نظامها أو عد مباشرة إلى لوحة تحكم مدير المنصة.',
+                'ERP workspace routes require an active tenant slug (/t/{slug}/...). Choose a registered venue below or return to the Platform Super Admin Console.'
+              )}
           </p>
         </div>
 
@@ -123,14 +125,15 @@ export function PlatformWorkspaceSelectorCard({
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         {tenants.map((t) => {
-          const erpHref = isStaff
+          const staffAuthenticated = isStaffFor(t.slug);
+          const erpHref = staffAuthenticated
             ? tenantPath(locale, t.slug, normalizedTarget)
             : tenantPath(locale, t.slug, '/staff-login');
           const storefrontHref = tenantPath(locale, t.slug, '/venue');
           return (
             <div
               key={t.slug}
-              className="flex flex-col justify-between gap-3 rounded-xl border border-slate-200 bg-white/90 p-4 dark:border-slate-800 dark:bg-slate-900/80"
+              className="flex flex-col justify-between gap-3 rounded-xl border border-slate-200 bg-white/90 p-4 transition-colors hover:border-[var(--brand-primary,#D4AF37)]/55 hover:bg-amber-500/[0.03] dark:border-slate-800 dark:bg-slate-900/80 dark:hover:bg-[var(--brand-primary,#D4AF37)]/[0.04]"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0 space-y-1">
@@ -141,7 +144,7 @@ export function PlatformWorkspaceSelectorCard({
                     </span>
                   </div>
                   <div dir="ltr" className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                    /t/{t.slug} · {t.currency}
+                    {localizedVenueCity(t, locale) ? `${localizedVenueCity(t, locale)} · ` : ''}/t/{t.slug} · {t.currency}
                   </div>
                 </div>
                 <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-600 dark:text-emerald-300">
@@ -156,7 +159,7 @@ export function PlatformWorkspaceSelectorCard({
                   className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 py-1.5 text-xs font-bold text-slate-950"
                 >
                   <LayoutDashboard className="h-3.5 w-3.5" />
-                  <span>{isStaff ? tr('فتح نظام ERP', 'Open ERP Workspace') : tr('دخول موظفي القاعة', 'Staff Sign In')}</span>
+                  <span>{staffAuthenticated ? tr('فتح نظام ERP', 'Open ERP Workspace') : tr('دخول موظفي القاعة', 'Staff Sign In')}</span>
                   <ArrowUpRight className="h-3.5 w-3.5" />
                 </Link>
                 <Link

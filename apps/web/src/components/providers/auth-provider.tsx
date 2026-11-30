@@ -5,22 +5,26 @@ import { usePathname, useRouter } from 'next/navigation';
 import {
   apiFetch,
   clearAuthStorage,
-  getAccessToken,
+  deriveUserRealm,
+  getActiveSession,
   getActiveTenantSlug,
+  getExplicitTenantSlugFromLocation,
   isNativeBuild,
   isProtectedAppPath,
   notifyBackendLogoutBestEffort,
+  resolveRouteRealm,
   setAccessToken,
   setTenantSlug,
   tenantPath,
+  writePartitionedSession,
 } from '@/lib/api';
-import type { AuthUser } from '@/lib/types';
+import type { AuthUser, PortalRealm } from '@/lib/types';
 
 const KNOWN_SLUGS_KEY = 'el_known_slugs';
-const USER_CACHE_KEY = 'el_auth_user';
 
 interface AuthContextValue {
   user: AuthUser | null;
+  realm: PortalRealm | null;
   loading: boolean;
   isAuthenticated: boolean;
   tenantSlug: string;
@@ -29,11 +33,13 @@ interface AuthContextValue {
   refreshUser: () => Promise<void>;
   setSession: (token: string, user: AuthUser, slug?: string) => void;
   loginSession: (token: string, user: AuthUser, slug?: string) => void;
+  updateUserSnapshot: (patch: Partial<AuthUser>) => void;
   logout: (redirectLocale?: string) => void;
 }
 
 const AuthContext = createContext<AuthContextValue>({
   user: null,
+  realm: null,
   loading: true,
   isAuthenticated: false,
   tenantSlug: '',
@@ -42,6 +48,7 @@ const AuthContext = createContext<AuthContextValue>({
   refreshUser: async () => undefined,
   setSession: () => undefined,
   loginSession: () => undefined,
+  updateUserSnapshot: () => undefined,
   logout: () => undefined,
 });
 
@@ -70,17 +77,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() || '/ar';
   const router = useRouter();
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [realm, setRealm] = useState<PortalRealm | null>(null);
   const [loading, setLoading] = useState(true);
   const [tenantSlug, setTenantSlugState] = useState('');
   const [knownSlugs, setKnownSlugs] = useState<string[]>([]);
 
   useEffect(() => {
-    const pathMatch = pathname.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i);
-    if (pathMatch?.[1]) {
-      const pathSlug = pathMatch[1].toLowerCase();
-      setTenantSlug(pathSlug);
-      setTenantSlugState(pathSlug);
-      setKnownSlugs(loadKnownSlugs(pathSlug));
+    const explicitSlug = getExplicitTenantSlugFromLocation(pathname);
+    if (explicitSlug) {
+      setTenantSlug(explicitSlug);
+      setTenantSlugState(explicitSlug);
+      setKnownSlugs(loadKnownSlugs(explicitSlug));
+    } else if (/^\/(?:(?:ar|en)\/)?admin(?:\/|$)/i.test(pathname)) {
+      setTenantSlugState('');
     } else {
       const active = getActiveTenantSlug();
       setTenantSlugState(active);
@@ -89,29 +98,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [pathname]);
 
   const refreshUser = useCallback(async () => {
-    const token = getAccessToken();
-    if (!token) {
+    const explicitSlug = getExplicitTenantSlugFromLocation(pathname);
+    const session = getActiveSession(explicitSlug, undefined, pathname);
+    if (!session?.token) {
       setUser(null);
+      setRealm(resolveRouteRealm(pathname));
       setLoading(false);
       return;
     }
+
+    setLoading(true);
     try {
-      const me = await apiFetch<AuthUser>('/api/v1/auth/me');
-      setUser(me);
-      const hasPathSlug = /^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i.test(pathname);
-      if (me.tenant_slug && !hasPathSlug) {
-        setTenantSlug(me.tenant_slug);
-        setTenantSlugState(me.tenant_slug);
-      }
-      if (typeof window !== 'undefined') {
-        localStorage.setItem(USER_CACHE_KEY, JSON.stringify(me));
+      const me = await apiFetch<AuthUser>(
+        '/api/v1/auth/me',
+        { realmOverride: session.realm },
+        session.realm === 'PLATFORM' ? undefined : session.tenantSlug || explicitSlug || undefined
+      );
+      const effectiveRealm = deriveUserRealm(me);
+      const enrichedUser: AuthUser = { ...me, realm: effectiveRealm };
+      writePartitionedSession(session.token, enrichedUser, session.tenantSlug || me.tenant_slug);
+      setUser(enrichedUser);
+      setRealm(effectiveRealm);
+
+      const hasPathSlug = Boolean(explicitSlug);
+      if (enrichedUser.tenant_slug && !hasPathSlug && effectiveRealm !== 'PLATFORM') {
+        setTenantSlug(enrichedUser.tenant_slug);
+        setTenantSlugState(enrichedUser.tenant_slug);
       }
     } catch {
-      setAccessToken(null);
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem(USER_CACHE_KEY);
-      }
+      setAccessToken(null, null, session.tenantSlug || explicitSlug || null, session.realm);
       setUser(null);
+      setRealm(resolveRouteRealm(pathname));
     } finally {
       setLoading(false);
     }
@@ -121,19 +138,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     refreshUser();
   }, [refreshUser]);
 
-  const setSession = useCallback((token: string, nextUser: AuthUser, slug?: string) => {
-    setAccessToken(token);
-    if (slug) {
-      const clean = slug.trim().toLowerCase();
-      setTenantSlug(clean);
-      setTenantSlugState(clean);
-      setKnownSlugs(loadKnownSlugs(clean));
-    }
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(USER_CACHE_KEY, JSON.stringify(nextUser));
-    }
-    setUser(nextUser);
-  }, [pathname]);
+  const setSession = useCallback(
+    (token: string, nextUser: AuthUser, slug?: string) => {
+      const saved = writePartitionedSession(token, nextUser, slug);
+      if (saved.tenantSlug) {
+        setTenantSlugState(saved.tenantSlug);
+        setKnownSlugs(loadKnownSlugs(saved.tenantSlug));
+      } else if (saved.realm === 'PLATFORM') {
+        setTenantSlugState('');
+      }
+      setUser(saved.user);
+      setRealm(saved.realm);
+      setLoading(false);
+    },
+    []
+  );
+
+  const updateUserSnapshot = useCallback(
+    (patch: Partial<AuthUser>) => {
+      setUser((prev) => {
+        if (!prev) return prev;
+        const nextRealm = deriveUserRealm({ ...prev, ...patch });
+        const nextUser: AuthUser = { ...prev, ...patch, realm: nextRealm };
+        const explicitSlug =
+          typeof window !== 'undefined' ? getExplicitTenantSlugFromLocation(pathname) : null;
+        const session = getActiveSession(explicitSlug || nextUser.tenant_slug, nextRealm, pathname);
+        if (session?.token) {
+          writePartitionedSession(session.token, nextUser, session.tenantSlug || nextUser.tenant_slug);
+        }
+        return nextUser;
+      });
+    },
+    [pathname]
+  );
 
   const switchWorkspace = useCallback(
     (nextSlug: string, locale?: string) => {
@@ -162,32 +199,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(
     (redirectLocale?: string) => {
       const currentPath = typeof window !== 'undefined' ? window.location.pathname : pathname;
-      const detectedLocale = (redirectLocale || currentPath.match(/^\/(ar|en)(?=\/|$)/)?.[1] || 'ar') as
-        | 'ar'
-        | 'en';
-      const isAdminPath = /^\/(?:ar|en)\/admin(?:\/|$)/i.test(currentPath);
-      const pathSlug =
-        currentPath.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() ||
-        (!isAdminPath ? tenantSlug : '') ||
-        '';
-      const wasStaffOrSuper =
-        user?.user_type === 'INTERNAL_STAFF' || user?.user_type === 'SUPER_ADMIN';
+      const detectedLocale = (redirectLocale || currentPath.match(/^\/(ar|en)(?=\/|$)/)?.[1] || 'ar') as 'ar' | 'en';
+      const rel = currentPath.replace(/^\/(?:ar|en)(?:\/t\/[a-z0-9-]+)?/i, '') || '/';
+      const isAdminPath = rel.startsWith('/admin');
+      const isPortalPath = rel.startsWith('/portal');
+      const isErpOrGate = rel.startsWith('/erp') || rel.startsWith('/gate');
 
-      notifyBackendLogoutBestEffort();
-      clearAuthStorage(!isAdminPath && pathSlug ? pathSlug : null);
+      const pathSlug =
+        getExplicitTenantSlugFromLocation(currentPath) || (!isAdminPath ? user?.tenant_slug || tenantSlug : '') || '';
+      const activeRealm = realm ?? (user ? deriveUserRealm(user) : resolveRouteRealm(currentPath));
+
+      notifyBackendLogoutBestEffort(pathSlug || null, activeRealm);
+      clearAuthStorage(!isAdminPath && pathSlug ? pathSlug : null, {
+        realm: activeRealm,
+        targetSlug: pathSlug || null,
+      });
       setUser(null);
+      setRealm(resolveRouteRealm(currentPath));
       setLoading(false);
 
       let target: string;
-      if (!isAdminPath && pathSlug) {
-        setTenantSlugState(pathSlug);
-        target = tenantPath(detectedLocale, pathSlug, '/venue');
-      } else if (isAdminPath || wasStaffOrSuper) {
+      if (isAdminPath || activeRealm === 'PLATFORM') {
         setTenantSlugState('');
         target = `/${detectedLocale}/staff-login`;
+      } else if (isErpOrGate || activeRealm === 'STAFF') {
+        target = pathSlug ? tenantPath(detectedLocale, pathSlug, '/staff-login') : `/${detectedLocale}/staff-login`;
+      } else if (isPortalPath || activeRealm === 'CLIENT') {
+        target = pathSlug ? tenantPath(detectedLocale, pathSlug, '/portal/login') : `/${detectedLocale}/login`;
+      } else if (pathSlug) {
+        setTenantSlugState(pathSlug);
+        target = tenantPath(detectedLocale, pathSlug, '/venue');
       } else {
         setTenantSlugState('');
-        target = `/${detectedLocale}/login`;
+        target = `/${detectedLocale}`;
       }
 
       if (typeof window !== 'undefined') {
@@ -200,7 +244,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       router.replace(target);
     },
-    [pathname, router, tenantSlug, user?.user_type]
+    [pathname, realm, router, tenantSlug, user]
   );
 
   useEffect(() => {
@@ -208,17 +252,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const resolveLoginForPath = (p: string): string => {
       const loc = p.match(/^\/(ar|en)(?=\/|$)/)?.[1] || 'ar';
-      const slugMatch = p.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() || '';
+      const slugMatch = getExplicitTenantSlugFromLocation(p) || '';
       const rel = p.replace(/^\/(?:ar|en)(?:\/t\/[a-z0-9-]+)?/i, '') || '/';
-      if (rel.startsWith('/admin')) return `/${loc}/staff-login`;
+      if (rel.startsWith('/admin')) return `/${loc}/staff-login?next=${encodeURIComponent(`/${loc}/admin`)}`;
       if (rel.startsWith('/erp') || rel.startsWith('/gate')) return tenantPath(loc, slugMatch, '/staff-login');
       return tenantPath(loc, slugMatch, '/portal/login');
     };
 
     const handleExpired = () => {
       const p = window.location.pathname || pathname;
-      const slugMatch = p.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() || null;
-      clearAuthStorage(slugMatch);
+      const slugMatch = getExplicitTenantSlugFromLocation(p);
+      const rRealm = resolveRouteRealm(p);
+      clearAuthStorage(slugMatch, { realm: rRealm, targetSlug: slugMatch });
       setUser(null);
       setLoading(false);
       if (isProtectedAppPath(p)) {
@@ -229,19 +274,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
 
     const handleStorage = (e: StorageEvent) => {
-      if (e.key === 'el_access_token' && !e.newValue) {
-        setUser(null);
-        setLoading(false);
+      if ((e.key?.startsWith('el_session:') || e.key === 'el_access_token') && !e.newValue) {
         const p = window.location.pathname || pathname;
-        if (isProtectedAppPath(p)) {
-          router.replace(resolveLoginForPath(p));
+        const active = getActiveSession(getExplicitTenantSlugFromLocation(p), undefined, p);
+        if (!active) {
+          setUser(null);
+          setLoading(false);
+          if (isProtectedAppPath(p)) {
+            router.replace(resolveLoginForPath(p));
+          }
         }
       }
     };
 
     const handlePageShow = (e: PageTransitionEvent) => {
       const p = window.location.pathname || pathname;
-      if (e.persisted && !getAccessToken() && isProtectedAppPath(p)) {
+      const active = getActiveSession(getExplicitTenantSlugFromLocation(p), undefined, p);
+      if (e.persisted && !active && isProtectedAppPath(p)) {
         window.location.replace(resolveLoginForPath(p));
       }
     };
@@ -260,6 +309,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     <AuthContext.Provider
       value={{
         user,
+        realm,
         loading,
         isAuthenticated: Boolean(user),
         tenantSlug,
@@ -268,6 +318,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         refreshUser,
         setSession,
         loginSession: setSession,
+        updateUserSnapshot,
         logout,
       }}
     >

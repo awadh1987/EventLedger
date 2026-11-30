@@ -14,7 +14,13 @@ import {
 } from 'lucide-react';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { tenantPath } from '@/lib/api';
-import type { HallInfo } from '@/lib/types';
+import { formatEventStatusLabel } from '@/lib/hold-policy';
+import type {
+  HallInfo,
+  PublicAgendaDisplayMode,
+  PublicAgendaEffectiveState,
+  PublicAgendaStatus,
+} from '@/lib/types';
 
 export type OutlookCalView = 'MONTH' | 'WEEK' | 'DAY' | 'AGENDA';
 
@@ -28,6 +34,7 @@ export interface CalendarEventRow {
   hall_name: string;
   hall_name_ar: string;
   client_id?: string;
+  hold_expires_at?: string | null;
   client_name: string;
   client_phone?: string;
   start_time: string;
@@ -42,6 +49,11 @@ export interface CalendarEventRow {
   closed_at?: string | null;
   closing_remarks?: string | null;
   security_status?: string;
+  show_on_public_agenda?: boolean;
+  public_agenda_display_mode?: PublicAgendaDisplayMode;
+  public_agenda_status?: PublicAgendaStatus;
+  public_agenda_moderated_at?: string | null;
+  public_agenda_effective_state?: PublicAgendaEffectiveState;
 }
 
 interface Props {
@@ -292,7 +304,7 @@ export function OutlookHallCalendar({
             <option value="ALL">{tr('كل الحالات', 'All Statuses')}</option>
             {['HOLD_48H', 'CONTRACT_PENDING', 'CONFIRMED', 'COMPLETED', 'CLOSED', 'CANCELLED'].map((st) => (
               <option key={st} value={st}>
-                {st}
+                {formatEventStatusLabel(st, locale)}
               </option>
             ))}
           </select>
@@ -549,7 +561,7 @@ export function OutlookHallCalendar({
                     {ev.start_time.slice(0, 16).replace('T', ' ')} → {ev.end_time.slice(11, 16)}
                   </span>
                   <span className={`rounded border px-2 py-0.5 font-bold ${STATUS_STYLE[ev.status] || STATUS_STYLE.CONFIRMED}`}>
-                    {ev.status}
+                    {formatEventStatusLabel(ev.status, locale)}
                   </span>
                   {onJumpToSecurity && (
                     <button

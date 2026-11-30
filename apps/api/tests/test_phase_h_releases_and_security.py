@@ -43,7 +43,25 @@ async def setup_phase_h_db():
 
 
 @pytest.mark.asyncio
-async def test_phase_h_public_releases_and_tenant_downloads(monkeypatch):
+async def test_phase_h_public_releases_and_tenant_downloads(monkeypatch, tmp_path):
+    from app.routers import releases as releases_mod
+
+    if not (releases_mod._RELEASES_DIR / "EventLedger-Setup-3.0.0-x64.exe").is_file():
+        # Code-Only Git checkouts exclude compiled .exe/.apk binaries; synthesize ephemeral test artifacts in OS tmp_path.
+        exe_buf = bytearray(b"MZ" + b"\x00" * 0x7E + b"PE\x00\x00" + b"\x00" * 128)
+        zip_bio = io.BytesIO()
+        with zipfile.ZipFile(zip_bio, "w") as zf:
+            zf.writestr("tauri.conf.json", '{"productName":"EventLedger"}')
+            zf.writestr("release-manifest.json", '{"version":"3.0.0"}')
+        (tmp_path / "EventLedger-Setup-3.0.0-x64.exe").write_bytes(bytes(exe_buf) + zip_bio.getvalue())
+
+        apk_bio = io.BytesIO()
+        with zipfile.ZipFile(apk_bio, "w") as zf:
+            zf.writestr("AndroidManifest.xml", "<manifest package='com.eventledger.app'/>")
+            zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\n")
+        (tmp_path / "EventLedger-Mobile-3.0.0.apk").write_bytes(apk_bio.getvalue())
+        monkeypatch.setattr(releases_mod, "_RELEASES_DIR", tmp_path)
+
     slug = f"ph-rel-{uuid.uuid4().hex[:6]}"
     async with AsyncSessionLocal() as db:
         tenant = Tenant(

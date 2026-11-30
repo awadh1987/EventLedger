@@ -4,13 +4,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation';
 import { Loader2, X } from 'lucide-react';
 import { ApiError, apiFetch, createIdempotencyKey, getAccessToken, localizedVenueName, setTenantSlug, tenantPath } from '@/lib/api';
+import { DEFAULT_HOLD_POLICY, formatEventStatusLabel, parseUtcTimestamp } from '@/lib/hold-policy';
 import { buildSanitizedWhatsAppUrl, sanitizePhoneInput, validatePhoneClient } from '@/lib/validation';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { BackButton } from '@/components/ui/BackButton';
 import { SelectOrOther } from '@/components/ui/SelectOrOther';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import type { AuthUser } from '@/lib/types';
+import type { AuthUser, HoldPolicy, PublicAgendaDisplayMode, PublicAgendaPolicy } from '@/lib/types';
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -43,6 +44,8 @@ interface CatalogFields {
   payment_accounts?: PaymentAccount[];
   payment_instructions_ar?: string;
   payment_instructions_en?: string;
+  hold_policy?: HoldPolicy;
+  public_agenda?: PublicAgendaPolicy;
 }
 
 interface CalTenant extends CatalogFields {
@@ -100,6 +103,7 @@ interface HoldResponse {
   event_code: string;
   title?: string | null;
   hold_expires_at: string;
+  expires_in_hours?: number;
   portal_auth_hint?: string;
   access_token?: string | null;
   user?: AuthUser | null;
@@ -182,7 +186,7 @@ const TXT = {
   next: { ar: 'الأشهر الثلاثة التالية ›', en: 'Next 3 Months ›' },
   today: { ar: 'اليوم', en: 'Today' },
   green: { ar: 'أخضر = متاح', en: 'Green = Available' },
-  amber: { ar: 'عنبري = حجز مؤقت 12 ساعة / محدود', en: 'Amber = 12h Hold / Limited' },
+  amber: { ar: 'عنبري = حجز مؤقت / محدود', en: 'Amber = Provisional Hold / Limited' },
   rose: { ar: 'وردي = محجوز / غير متاح', en: 'Rose = Booked / Unavailable' },
   selectedHall: { ar: '✔ القاعة المختارة', en: '✔ Selected Hall' },
   loading: { ar: 'جارٍ التحميل…', en: 'Loading…' },
@@ -215,7 +219,7 @@ const TXT = {
   company: { ar: 'اسم الشركة', en: 'Company Name' },
   taxId: { ar: 'الرقم الضريبي', en: 'Tax ID' },
   portalNote: { ar: 'سيتم إنشاء حسابك في بوابة العميل تلقائياً.', en: 'A client portal account is created for you automatically.' },
-  holdOpt: { ar: 'حجز مؤقت لمدة 12 ساعة', en: '12-Hour Tentative Hold' },
+  holdOpt: { ar: 'حجز مؤقت قبل الدفع', en: 'Provisional Hold' },
   payNowOpt: { ar: 'دفع العربون الآن', en: 'Immediate Deposit Payment' },
   copy: { ar: 'نسخ', en: 'Copy' },
   copied: { ar: 'تم النسخ', en: 'Copied' },
@@ -224,7 +228,7 @@ const TXT = {
   noAddons: { ar: 'لم تنشر هذه القاعة أي إضافات بعد.', en: 'This venue has not published any add-ons yet.' },
   noCatering: { ar: 'لا توجد باقات ضيافة منشورة.', en: 'No catering packages published yet.' },
   transferRef: { ar: 'رقم الحوالة / المرجع', en: 'Transfer reference' },
-  holdDesc: { ar: 'نثبّت التاريخ لمدة 12 ساعة دون دفع الآن.', en: 'We keep the date for 12 hours with no payment now.' },
+  holdDesc: { ar: 'تثبيت مؤقت للتاريخ لحين إتمام العربون وفق سياسة القاعة.', en: 'Lock the date temporarily while arranging the deposit under venue policy.' },
   payNowDesc: { ar: 'ادفع العربون الآن وأرفق الإيصال ليراجعه الحسابات فوراً.', en: 'Pay the deposit now and attach the receipt so Finance can review it immediately.' },
   receiptUploaded: { ar: 'تم رفع الإيصال — الحالة: قيد المراجعة (UNDER_REVIEW)', en: 'Receipt uploaded — status: UNDER_REVIEW' },
   receiptUploading: { ar: 'جارٍ رفع الإيصال بأمان…', en: 'Uploading receipt…' },
@@ -334,6 +338,8 @@ export default function ThreeMonthBookingEngine({
   const [guests, setGuests] = useState(250);
   const [eventType, setEventType] = useState('WEDDING');
   const [eventTitle, setEventTitle] = useState('');
+  const [showOnPublicAgenda, setShowOnPublicAgenda] = useState(false);
+  const [agendaDisplayMode, setAgendaDisplayMode] = useState<PublicAgendaDisplayMode>('EVENT_AND_HALL');
   const [cateringId, setCateringId] = useState<string>('');
   const [cateringGuests, setCateringGuests] = useState<number | null>(null);
   const [cateringNotes, setCateringNotes] = useState('');
@@ -363,6 +369,11 @@ export default function ThreeMonthBookingEngine({
   const [company, setCompany] = useState('');
   const [taxId, setTaxId] = useState('');
   const [payMode, setPayMode] = useState<'HOLD' | 'PAY_NOW'>('HOLD');
+  const [holdOtpCode, setHoldOtpCode] = useState('');
+  const [holdOtpSent, setHoldOtpSent] = useState(false);
+  const [holdOtpSending, setHoldOtpSending] = useState(false);
+  const [holdOtpInfo, setHoldOtpInfo] = useState<string | null>(null);
+  const [holdOtpDevHint, setHoldOtpDevHint] = useState<string | null>(null);
   const [payMethod, setPayMethod] = useState<string>('KURAIMI_BANK');
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
   const [transferRef, setTransferRef] = useState('');
@@ -583,6 +594,26 @@ export default function ThreeMonthBookingEngine({
   const paymentInstructions = isAr
     ? detail?.payment_instructions_ar || selectedCtx?.tenant.payment_instructions_ar || ''
     : detail?.payment_instructions_en || selectedCtx?.tenant.payment_instructions_en || '';
+  const activeHoldPolicy: HoldPolicy = useMemo(
+    () => detail?.hold_policy ?? selectedCtx?.tenant.hold_policy ?? visibleTenants[0]?.hold_policy ?? DEFAULT_HOLD_POLICY,
+    [detail?.hold_policy, selectedCtx?.tenant.hold_policy, visibleTenants]
+  );
+  const activePublicAgendaPolicy: PublicAgendaPolicy = useMemo(
+    () =>
+      detail?.public_agenda ??
+      selectedCtx?.tenant.public_agenda ??
+      visibleTenants[0]?.public_agenda ?? {
+        public_agenda_enabled: true,
+        public_agenda_requires_approval: true,
+      },
+    [detail?.public_agenda, selectedCtx?.tenant.public_agenda, visibleTenants]
+  );
+
+  useEffect(() => {
+    if (!activeHoldPolicy.holds_enabled && payMode === 'HOLD') {
+      setPayMode('PAY_NOW');
+    }
+  }, [activeHoldPolicy.holds_enabled, payMode]);
 
   useEffect(() => {
     if (paymentAccounts.length > 0 && !paymentAccounts.some((a) => a.code === payMethod)) {
@@ -711,6 +742,8 @@ export default function ThreeMonthBookingEngine({
     setFormError(null);
     setCateringId('');
     setQty({});
+    setShowOnPublicAgenda(false);
+    setAgendaDisplayMode('EVENT_AND_HALL');
     const free = day.available_slots;
     const first = SESSIONS.find((s) => free.includes(s.code));
     if (first) setSlot(first.code);
@@ -843,6 +876,40 @@ export default function ThreeMonthBookingEngine({
     setStep((s) => Math.min(4, s + 1));
   };
 
+  const requestHoldOtp = async () => {
+    if (!selected || holdOtpSending) return;
+    const phoneCheck = validatePhoneClient(phone, locale);
+    if (!phoneCheck.valid || !phoneCheck.normalized) {
+      setFormError(phoneCheck.error || (isAr ? 'أدخل رقم جوال صحيح أولاً.' : 'Enter a valid phone number first.'));
+      return;
+    }
+    setHoldOtpSending(true);
+    setFormError(null);
+    setHoldOtpInfo(null);
+    try {
+      const res = await apiFetch<{ status: string; masked_destination?: string; dev_otp?: string; expires_in_seconds?: number }>(
+        '/api/v1/public/bookings/hold-otp',
+        {
+          method: 'POST',
+          skipAuth: true,
+          body: { phone: phoneCheck.normalized, locale },
+        },
+        selected.slug
+      );
+      setHoldOtpSent(true);
+      if (res.dev_otp) setHoldOtpDevHint(res.dev_otp);
+      setHoldOtpInfo(
+        isAr
+          ? `تم إرسال رمز تأكيد الحجز المؤقت إلى ${res.masked_destination || phoneCheck.normalized}.`
+          : `Hold verification OTP sent to ${res.masked_destination || phoneCheck.normalized}.`
+      );
+    } catch (e: unknown) {
+      setFormError(e instanceof ApiError ? e.message : String(e));
+    } finally {
+      setHoldOtpSending(false);
+    }
+  };
+
   const submit = async () => {
     if (!selected || !selectedCtx || submitLockRef.current) return;
     const step1Err = getStepValidationError(1);
@@ -857,9 +924,34 @@ export default function ThreeMonthBookingEngine({
       setFormError(step3Err);
       return;
     }
+    if (!activeHoldPolicy.holds_enabled && payMode === 'HOLD') {
+      setPayMode('PAY_NOW');
+      setFormError(
+        isAr
+          ? 'القاعة أوقفت الحجوزات المؤقتة؛ يلزم دفع العربون لتأكيد التاريخ.'
+          : 'Temporary holds are disabled by this venue; deposit payment is required.'
+      );
+      return;
+    }
     const selectedAcct = paymentAccounts.find((a) => a.code === payMethod);
     if (payMode === 'PAY_NOW' && !transferRef.trim() && !receiptFile && selectedAcct?.provider_type !== 'CASH') {
       setFormError(t('refRequired'));
+      return;
+    }
+    if (payMode === 'HOLD' && activeHoldPolicy.require_transfer_reference && !transferRef.trim()) {
+      setFormError(
+        isAr
+          ? 'سياسة القاعة تشترط إدخال رقم مرجع الحوالة لتأكيد الحجز المؤقت.'
+          : 'This venue requires a transfer reference to lock a provisional hold.'
+      );
+      return;
+    }
+    if (payMode === 'HOLD' && activeHoldPolicy.require_phone_otp && !authUser?.phone_verified && holdOtpCode.trim().length < 4) {
+      setFormError(
+        isAr
+          ? 'يرجى طلب وإدخال رمز التحقق OTP لتثبيت الحجز المؤقت.'
+          : 'Please request and enter the OTP code to confirm a provisional hold.'
+      );
       return;
     }
     submitLockRef.current = true;
@@ -911,7 +1003,8 @@ export default function ThreeMonthBookingEngine({
             addons,
             payment_mode: payMode === 'HOLD' ? 'HOLD_48H' : 'IMMEDIATE_DEPOSIT',
             selected_payment_method: payMode === 'HOLD' ? 'PAY_LATER_48H' : payMethod,
-            transfer_reference: payMode === 'PAY_NOW' ? transferRef.trim() || null : null,
+            transfer_reference: transferRef.trim() || null,
+            ...(payMode === 'HOLD' && holdOtpCode.trim() ? { hold_otp_code: holdOtpCode.trim() } : {}),
             client_full_name: fullName.trim(),
             client_phone: normalizedClientPhone,
             client_email: email.trim() || null,
@@ -928,6 +1021,8 @@ export default function ThreeMonthBookingEngine({
             client_category: category,
             company_name: category === 'CORPORATE_B2B' ? company.trim() : null,
             tax_id: category === 'CORPORATE_B2B' ? taxId.trim() : null,
+            show_on_public_agenda: activePublicAgendaPolicy.public_agenda_enabled ? showOnPublicAgenda : false,
+            public_agenda_display_mode: agendaDisplayMode,
           },
         },
         selected.slug
@@ -958,7 +1053,37 @@ export default function ThreeMonthBookingEngine({
         }
       }
     } catch (e: unknown) {
-      setFormError(e instanceof ApiError ? e.message : String(e));
+      if (e instanceof ApiError) {
+        const det = e.detail && typeof e.detail === 'object' ? (e.detail as Record<string, unknown>) : null;
+        const code = String(det?.code || '');
+        if (code === 'TEMPORARY_HOLDS_DISABLED') {
+          setPayMode('PAY_NOW');
+          setStep(4);
+          setFormError(
+            isAr
+              ? 'القاعة أوقفت الحجوزات المؤقتة؛ يرجى إتمام دفع العربون لتأكيد الحجز.'
+              : 'Temporary holds are disabled by this venue; please complete a deposit payment instead.'
+          );
+        } else if (code === 'HOLD_OTP_REQUIRED' || code === 'HOLD_OTP_INVALID') {
+          setStep(4);
+          setFormError(
+            isAr
+              ? 'رمز التحقق OTP غير صحيح أو مطلوب لتأكيد الحجز المؤقت.'
+              : 'A valid verification OTP is required to confirm this provisional hold.'
+          );
+        } else if (code === 'TRANSFER_REFERENCE_REQUIRED') {
+          setStep(4);
+          setFormError(
+            isAr
+              ? 'رقم مرجع الحوالة مطلوب حسب سياسة القاعة.'
+              : 'Transfer reference is required under this venue’s hold policy.'
+          );
+        } else {
+          setFormError(e.message);
+        }
+      } else {
+        setFormError(String(e));
+      }
     } finally {
       submitLockRef.current = false;
       setSubmitting(false);
@@ -1321,19 +1446,24 @@ export default function ThreeMonthBookingEngine({
                   {row(t('contract'), result.contract.contract_number)}
                   {row(t('total'), money(result.quote.total_amount, result.quote.currency), true)}
                   {row(t('deposit'), money(result.quote.security_deposit_amount, result.quote.currency))}
-                  {row(t('expires'), new Date(result.hold_expires_at + 'Z').toLocaleString(isAr ? 'ar-YE-u-nu-latn' : 'en-US'))}
+                  {row(
+                    t('expires'),
+                    (parseUtcTimestamp(result.hold_expires_at) ?? new Date(result.hold_expires_at)).toLocaleString(
+                      isAr ? 'ar-YE-u-nu-latn' : 'en-US'
+                    )
+                  )}
                 </div>
                 {payMode === 'PAY_NOW' && (receiptState === 'UPLOADED' || transferRef.trim()) ? (
                   <p className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs text-sky-800 dark:text-sky-200">
                     {isAr
                       ? 'تم تسجيل إثبات دفع العربون وهو قيد المراجعة من قسم المالية (UNDER_REVIEW)، ما يحمي الموعد من الإلغاء التلقائي أثناء المراجعة.'
-                      : 'Immediate deposit proof is submitted and UNDER_REVIEW with Finance, protecting this slot from 12-hour auto-expiry during verification.'}
+                      : 'Immediate deposit proof is submitted and UNDER_REVIEW with Finance, protecting this slot from auto-expiry during verification.'}
                   </p>
                 ) : (
                   <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
                     {isAr
-                      ? `حجز مؤقت (HOLD_48H): يرجى رفع إيصال دفعة التأكيد قبل ${new Date(result.hold_expires_at + 'Z').toLocaleString('ar-YE-u-nu-latn')} لتجنب تحرير الموعد تلقائياً.`
-                      : `12-Hour Provisional Hold: upload your confirmation deposit receipt before ${new Date(result.hold_expires_at + 'Z').toLocaleString('en-US')} to avoid automatic release.`}
+                      ? `${formatEventStatusLabel('HOLD_48H', locale)} (${result.expires_in_hours || activeHoldPolicy.hold_window_hours} ساعة): يرجى رفع إيصال دفعة التأكيد قبل ${(parseUtcTimestamp(result.hold_expires_at) ?? new Date(result.hold_expires_at)).toLocaleString('ar-YE-u-nu-latn')} لتجنب تحرير الموعد تلقائياً.`
+                      : `${formatEventStatusLabel('HOLD_48H', locale)} (${result.expires_in_hours || activeHoldPolicy.hold_window_hours}h): upload your confirmation deposit receipt before ${(parseUtcTimestamp(result.hold_expires_at) ?? new Date(result.hold_expires_at)).toLocaleString('en-US')} to avoid automatic release.`}
                   </p>
                 )}
                 {result.portal_auth_hint === 'OTP_LOGIN_REQUIRED' && (
@@ -1411,7 +1541,7 @@ export default function ThreeMonthBookingEngine({
                           })
                         );
                       }
-                      const hasToken = Boolean(getAccessToken());
+                      const hasToken = Boolean(getAccessToken(selected.slug, 'CLIENT'));
                       router.push(
                         hasToken
                           ? tenantPath(locale, selected.slug, '/portal/dashboard')
@@ -1462,9 +1592,9 @@ export default function ThreeMonthBookingEngine({
                       {row(
                         t('hall'),
                         hallName(selectedCtx.hall) +
-                          (activeExtraHalls.length > 0
-                            ? ` + ${activeExtraHalls.map((h) => hallName(h)).join(' + ')}`
-                            : '')
+                        (activeExtraHalls.length > 0
+                          ? ` + ${activeExtraHalls.map((h) => hallName(h)).join(' + ')}`
+                          : '')
                       )}
                       {row('📅', selected.date)}
                     </div>
@@ -1591,6 +1721,58 @@ export default function ThreeMonthBookingEngine({
                         className={inputCls}
                       />
                     </div>
+                    {activePublicAgendaPolicy.public_agenda_enabled && (
+                      <div className="space-y-3 rounded-xl border border-slate-200/90 bg-slate-50/70 p-3.5 transition-colors motion-reduce:transition-none hover:border-[var(--brand-primary,#D4AF37)]/45 dark:border-slate-800 dark:bg-slate-900/50">
+                        <label className="flex cursor-pointer items-start gap-2.5 text-xs">
+                          <input
+                            type="checkbox"
+                            checked={showOnPublicAgenda}
+                            onChange={(e) => setShowOnPublicAgenda(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--brand-primary,#D4AF37)]"
+                          />
+                          <span className="space-y-1">
+                            <span className="block font-bold text-slate-900 dark:text-white">
+                              {isAr
+                                ? 'عرض المناسبة في الأجندة العامة للمنشأة وإيفنت ليدجر (اختياري)'
+                                : 'Publish this event on the Public Agenda (Optional)'}
+                            </span>
+                            <span className="block text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                              {isAr
+                                ? activePublicAgendaPolicy.public_agenda_requires_approval
+                                  ? 'يظهر التاريخ والقاعة والفئة فقط بعد تأكيد الحجز وموافقة إدارة القاعة. لا يتم نشر أي بيانات تواصل أو أسعار أو أعداد ضيوف.'
+                                  : 'يظهر التاريخ والقاعة والفئة فقط بعد تأكيد الحجز. لا يتم نشر أي بيانات تواصل أو أسعار أو أعداد ضيوف.'
+                                : activePublicAgendaPolicy.public_agenda_requires_approval
+                                  ? 'Only date, time, hall, and title/category appear after confirmation & venue admin approval. Contact details, pricing, and guest count are never shared.'
+                                  : 'Only date, time, hall, and title/category appear once the booking is confirmed. Contact details, pricing, and guest count are never shared.'}
+                            </span>
+                          </span>
+                        </label>
+
+                        {showOnPublicAgenda && (
+                          <div className="space-y-1.5 border-t border-slate-200/80 pt-2.5 dark:border-slate-800">
+                            <span className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                              {isAr ? 'نمط العرض العام:' : 'Public Display Mode:'}
+                            </span>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setAgendaDisplayMode('EVENT_AND_HALL')}
+                                className={pill(agendaDisplayMode === 'EVENT_AND_HALL')}
+                              >
+                                {isAr ? 'اسم المناسبة والقاعة' : 'Event Title & Hall'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setAgendaDisplayMode('CATEGORY_ONLY')}
+                                className={pill(agendaDisplayMode === 'CATEGORY_ONLY')}
+                              >
+                                {isAr ? 'الفئة والقاعة فقط (دون عنوان)' : 'Category & Hall Only (No Title)'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -2030,39 +2212,121 @@ export default function ThreeMonthBookingEngine({
 
                 {step === 4 && (
                   <div className="space-y-3">
+                    {!activeHoldPolicy.holds_enabled && (
+                      <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs font-semibold text-amber-700 dark:text-amber-300">
+                        {isAr
+                          ? 'الحجز المؤقت غير متاح حالياً وفق سياسة هذه القاعة؛ يرجى إتمام دفع العربون مباشرة لتثبيت الموعد.'
+                          : 'Temporary unpaid holds are disabled by this venue; immediate deposit payment is required to reserve this date.'}
+                      </div>
+                    )}
                     <div className="grid gap-2 sm:grid-cols-2">
-                      <button
-                        type="button"
-                        onClick={() => setPayMode('HOLD')}
-                        className={`rounded-xl border p-3 text-start text-sm ${payMode === 'HOLD'
-                          ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/10'
-                          : 'border-slate-200 dark:border-slate-700'
-                          }`}
-                      >
-                        <span className="block font-semibold">{t('holdOpt')}</span>
-                        <span className="text-xs text-slate-500">{t('holdDesc')}</span>
-                      </button>
+                      {activeHoldPolicy.holds_enabled && (
+                        <button
+                          type="button"
+                          onClick={() => setPayMode('HOLD')}
+                          className={`rounded-xl border p-3 text-start text-sm ${payMode === 'HOLD'
+                            ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/10'
+                            : 'border-slate-200 dark:border-slate-700'
+                            }`}
+                        >
+                          <span className="block font-semibold">
+                            {isAr
+                              ? `حجز مؤقت لمدة ${activeHoldPolicy.hold_window_hours} ساعة`
+                              : `${activeHoldPolicy.hold_window_hours}-Hour Provisional Hold`}
+                          </span>
+                          <span className="text-xs text-slate-500">
+                            {isAr
+                              ? `تثبيت التاريخ لمدة ${activeHoldPolicy.hold_window_hours} ساعة ريثما ترفع إيصال العربون.`
+                              : `Keep the date locked for ${activeHoldPolicy.hold_window_hours} hours while arranging your deposit.`}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setPayMode('PAY_NOW')}
-                        className={`rounded-xl border p-3 text-start text-sm ${payMode === 'PAY_NOW'
+                        className={`rounded-xl border p-3 text-start text-sm ${!activeHoldPolicy.holds_enabled ? 'sm:col-span-2' : ''} ${payMode === 'PAY_NOW'
                           ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/10'
                           : 'border-slate-200 dark:border-slate-700'
                           }`}
                       >
                         <span className="block font-semibold">{t('payNowOpt')}</span>
-                        <span className="text-xs text-slate-500">{t('payNowDesc')}</span>
+                        <span className="text-xs text-slate-500">
+                          {activeHoldPolicy.min_deposit_percent > 0
+                            ? isAr
+                              ? `ادفع العربون المطلوب (${activeHoldPolicy.min_deposit_percent}% = ${money((pricing.total * activeHoldPolicy.min_deposit_percent) / 100, currency)}) وأرفق الإيصال فوراً.`
+                              : `Pay minimum deposit (${activeHoldPolicy.min_deposit_percent}% = ${money((pricing.total * activeHoldPolicy.min_deposit_percent) / 100, currency)}) and attach receipt now.`
+                            : t('payNowDesc')}
+                        </span>
                       </button>
                     </div>
+                    {payMode === 'HOLD' && activeHoldPolicy.holds_enabled && (activeHoldPolicy.require_phone_otp || activeHoldPolicy.require_transfer_reference) && (
+                      <div className="space-y-3 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-xs">
+                        {activeHoldPolicy.require_phone_otp && !authUser?.phone_verified && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-bold text-amber-700 dark:text-amber-300">
+                                {isAr ? 'التحقق من رقم الجوال للحجز المؤقت (OTP مطلوب)' : 'Phone OTP Verification Required for Holds'}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={holdOtpSending}
+                                onClick={requestHoldOtp}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 py-1.5 font-bold text-slate-950 disabled:opacity-50"
+                              >
+                                {holdOtpSending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                                <span>{holdOtpSent ? (isAr ? 'إعادة إرسال الرمز' : 'Resend OTP') : (isAr ? 'إرسال رمز التأكيد' : 'Send Hold OTP')}</span>
+                              </button>
+                            </div>
+                            {holdOtpInfo && <p className="text-emerald-600 dark:text-emerald-300">{holdOtpInfo}</p>}
+                            {holdOtpDevHint && (
+                              <p dir="ltr" className="font-mono text-amber-600 dark:text-amber-300">
+                                Dev OTP: {holdOtpDevHint}
+                              </p>
+                            )}
+                            <div>
+                              <label className={labelCls} htmlFor="tmbe-hold-otp">
+                                {isAr ? 'أدخل رمز التحقق OTP' : 'Enter Verification OTP'}
+                              </label>
+                              <input
+                                id="tmbe-hold-otp"
+                                dir="ltr"
+                                inputMode="numeric"
+                                maxLength={8}
+                                className={inputCls}
+                                value={holdOtpCode}
+                                onChange={(e) => setHoldOtpCode(e.target.value)}
+                                placeholder="123456"
+                              />
+                            </div>
+                          </div>
+                        )}
+                        {activeHoldPolicy.require_transfer_reference && (
+                          <div>
+                            <label className={labelCls} htmlFor="tmbe-hold-ref">
+                              {t('transferRef')} ({isAr ? 'مطلوب' : 'Required'})
+                            </label>
+                            <input
+                              id="tmbe-hold-ref"
+                              dir="ltr"
+                              maxLength={80}
+                              className={inputCls}
+                              value={transferRef}
+                              onChange={(e) => setTransferRef(e.target.value)}
+                              placeholder="TXN-..."
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {payMode === 'PAY_NOW' && (
                       <div className="space-y-3">
                         <div className="flex flex-wrap gap-2">
                           {(paymentAccounts.length > 0
                             ? paymentAccounts.map((pa) => ({
-                                code: pa.code,
-                                ar: pa.label_ar || pa.labelAr || pa.code,
-                                en: pa.label_en || pa.labelEn || pa.code,
-                              }))
+                              code: pa.code,
+                              ar: pa.label_ar || pa.labelAr || pa.code,
+                              en: pa.label_en || pa.labelEn || pa.code,
+                            }))
                             : PAY_OPTIONS
                           ).map((p) => (
                             <button type="button" key={p.code} className={pill(payMethod === p.code)} onClick={() => setPayMethod(p.code)}>

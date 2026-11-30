@@ -21,8 +21,11 @@ const DEFAULT_STATE: ActionProgressState = {
 let state: ActionProgressState = { ...DEFAULT_STATE };
 const listeners = new Set<Listener>();
 let showTimer: ReturnType<typeof setTimeout> | null = null;
+let hideTimer: ReturnType<typeof setTimeout> | null = null;
+let visibleSince = 0;
 let modalVisible = false;
-let modalListeners = new Set<(visible: boolean, current: ActionProgressState) => void>();
+const MIN_VISIBLE_MS = 280;
+const modalListeners = new Set<(visible: boolean, current: ActionProgressState) => void>();
 
 function emit() {
   for (const fn of listeners) fn({ ...state });
@@ -50,6 +53,11 @@ export function beginActionProgress(opts?: {
   detailEn?: string;
   delayMs?: number;
 }): () => void {
+  if (hideTimer) {
+    clearTimeout(hideTimer);
+    hideTimer = null;
+  }
+
   state = {
     activeCount: state.activeCount + 1,
     titleAr: opts?.titleAr || DEFAULT_STATE.titleAr,
@@ -60,13 +68,20 @@ export function beginActionProgress(opts?: {
 
   const delay = opts?.delayMs ?? 120;
   if (!modalVisible && !showTimer) {
-    showTimer = setTimeout(() => {
-      showTimer = null;
-      if (state.activeCount > 0) {
-        modalVisible = true;
-        emit();
-      }
-    }, delay);
+    if (delay <= 0) {
+      modalVisible = true;
+      visibleSince = Date.now();
+      emit();
+    } else {
+      showTimer = setTimeout(() => {
+        showTimer = null;
+        if (state.activeCount > 0) {
+          modalVisible = true;
+          visibleSince = Date.now();
+          emit();
+        }
+      }, delay);
+    }
   } else {
     emit();
   }
@@ -84,11 +99,51 @@ export function beginActionProgress(opts?: {
         clearTimeout(showTimer);
         showTimer = null;
       }
+      if (modalVisible) {
+        const elapsed = Date.now() - visibleSince;
+        const remaining = Math.max(0, MIN_VISIBLE_MS - elapsed);
+        if (remaining > 0) {
+          hideTimer = setTimeout(() => {
+            hideTimer = null;
+            if (state.activeCount === 0) {
+              modalVisible = false;
+              state = { ...DEFAULT_STATE };
+              emit();
+            }
+          }, remaining);
+          emit();
+          return;
+        }
+      }
       modalVisible = false;
       state = { ...DEFAULT_STATE };
     }
     emit();
   };
+}
+
+/**
+ * Triggers brief, non-flickering 12-cycle visual feedback during section/tab/modal transitions.
+ */
+export function pulseTransitionProgress(opts?: {
+  titleAr?: string;
+  titleEn?: string;
+  detailAr?: string;
+  detailEn?: string;
+  durationMs?: number;
+}): void {
+  if (typeof window === 'undefined') return;
+  const duration = Math.max(180, opts?.durationMs ?? 300);
+  const stop = beginActionProgress({
+    delayMs: 0,
+    titleAr: opts?.titleAr || 'جاري تحديث الواجهة...',
+    titleEn: opts?.titleEn || 'Updating view...',
+    detailAr: opts?.detailAr || 'يرجى الانتظار لحظة لإتمام الانتقال',
+    detailEn: opts?.detailEn || 'Preparing the selected view cleanly',
+  });
+  window.setTimeout(() => {
+    stop();
+  }, duration);
 }
 
 export async function runWithActionPopup<T>(

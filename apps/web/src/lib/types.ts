@@ -1,5 +1,7 @@
 export type Locale = 'ar' | 'en';
 
+export type PortalRealm = 'STAFF' | 'CLIENT' | 'PLATFORM';
+
 export type UserType =
   | 'SUPER_ADMIN'
   | 'INTERNAL_STAFF'
@@ -27,7 +29,9 @@ export interface AuthUser {
   id: string;
   tenant_id: string | null;
   tenant_slug?: string | null;
+  realm?: PortalRealm;
   full_name: string;
+  avatar_url?: string | null;
   email: string | null;
   phone: string;
   user_type: UserType;
@@ -38,6 +42,67 @@ export interface AuthUser {
   is_2fa_enabled: boolean;
   phone_verified?: boolean;
   last_login_at?: string | null;
+}
+
+export interface VenueLocation {
+  latitude: number | null;
+  longitude: number | null;
+  map_zoom: number;
+  google_maps_url: string | null;
+  embed_url: string | null;
+  plus_code: string | null;
+  city_ar: string | null;
+  city_en: string | null;
+  address_ar: string | null;
+  address_en: string | null;
+  has_coordinates: boolean;
+  inherited_from_tenant?: boolean;
+}
+
+export interface HoldPolicy {
+  holds_enabled: boolean;
+  hold_window_hours: number;
+  max_active_holds_per_client: number;
+  max_active_holds_per_phone: number;
+  max_holds_per_ip_per_day: number;
+  require_phone_otp: boolean;
+  require_transfer_reference: boolean;
+  min_deposit_percent: number;
+  auto_release_enabled: boolean;
+}
+
+export type PublicAgendaDisplayMode = 'EVENT_AND_HALL' | 'CATEGORY_ONLY';
+export type PublicAgendaStatus = 'NONE' | 'PENDING' | 'APPROVED' | 'HIDDEN';
+export type PublicAgendaEffectiveState =
+  | 'VISIBLE'
+  | 'AWAITING_ADMIN_APPROVAL'
+  | 'AWAITING_BOOKING_CONFIRMATION'
+  | 'HIDDEN_BY_ADMIN'
+  | 'AGENDA_DISABLED_BY_VENUE'
+  | 'OPTED_OUT';
+
+export interface PublicAgendaPolicy {
+  public_agenda_enabled: boolean;
+  public_agenda_requires_approval: boolean;
+}
+
+export interface PublicAgendaItem {
+  id: string;
+  tenant_slug: string;
+  venue_name: string;
+  city_ar?: string | null;
+  city_en?: string | null;
+  hall_id: string;
+  hall_ids?: string[];
+  hall_name: string;
+  hall_name_ar: string;
+  start_time: string;
+  end_time: string;
+  event_type: string;
+  category_label_ar: string;
+  category_label_en: string;
+  display_mode: PublicAgendaDisplayMode;
+  public_title?: string | null;
 }
 
 export interface BrandingTokens {
@@ -77,6 +142,9 @@ export interface PublicTenant {
   tax_rate: number;
   subscription_tier: SubscriptionTier;
   branding: TenantBrandingInfo;
+  location?: VenueLocation;
+  hold_policy?: HoldPolicy;
+  public_agenda?: PublicAgendaPolicy;
 }
 
 export interface PlanInfo {
@@ -84,10 +152,75 @@ export interface PlanInfo {
   name_ar: string;
   name_en: string;
   price_monthly_usd: number;
+  billing_currency?: 'USD' | 'SAR' | 'YER';
+  price_monthly?: number;
+  prices?: Record<'USD' | 'SAR' | 'YER', number>;
   max_halls: number;
   max_staff: number;
+  max_staff_users?: number;
+  max_monthly_bookings?: number;
+  monthly_whatsapp_quota?: number;
+  features?: Record<string, boolean>;
   features_ar: string[];
   features_en: string[];
+}
+
+export interface EntitlementSnapshot {
+  tenant_id: string;
+  subscription_tier: SubscriptionTier | string;
+  subscription_status: string;
+  billing_currency: 'USD' | 'SAR' | 'YER' | string;
+  monthly_price_usd: number;
+  custom_monthly_price?: number | null;
+  prices: Record<'USD' | 'SAR' | 'YER', number>;
+  trial_ends_at?: string | null;
+  grace_ends_at?: string | null;
+  quotas: {
+    max_halls: number;
+    max_staff_users: number;
+    max_monthly_bookings: number;
+    monthly_whatsapp_quota: number;
+  };
+  quota_overrides: Record<string, number>;
+  features: Record<string, boolean>;
+  feature_overrides: Record<string, boolean>;
+  whatsapp_used_this_month: number;
+  whatsapp_quota_reset_at?: string | null;
+  feature_descriptions?: Record<string, { ar: string; en: string }>;
+  fx_rates?: Record<string, number>;
+}
+
+export interface EntitlementCatalogResponse {
+  fx_rates: Record<string, number>;
+  tiers: Record<
+    SubscriptionTier,
+    {
+      name_ar: string;
+      name_en: string;
+      price_monthly_usd: number;
+      prices: Record<'USD' | 'SAR' | 'YER', number>;
+      max_halls: number;
+      max_staff_users: number;
+      max_monthly_bookings: number;
+      monthly_whatsapp_quota: number;
+      features: Record<string, boolean>;
+    }
+  >;
+  feature_descriptions: Record<string, { ar: string; en: string }>;
+}
+
+export interface PlatformAuditLogItem {
+  id: string;
+  actor_id?: string | null;
+  actor_email: string | null;
+  target_tenant_id: string | null;
+  target_tenant_slug?: string | null;
+  action: string;
+  reason: string;
+  previous_state?: Record<string, unknown> | null;
+  new_state?: Record<string, unknown> | null;
+  ip_address?: string | null;
+  created_at: string;
 }
 
 export interface HallInfo {
@@ -103,6 +236,7 @@ export interface HallInfo {
   combined_hall_rate_percent?: number;
   cleaning_buffer_minutes: number;
   combinable_with_hall_id: string | null;
+  location?: VenueLocation;
   lifecycle?: RecordLifecycle;
   events_count?: number;
 }
@@ -193,6 +327,12 @@ export interface PortalEvent {
   } | null;
   my_role: string;
   permissions: Record<string, boolean>;
+  show_on_public_agenda?: boolean;
+  public_agenda_display_mode?: PublicAgendaDisplayMode;
+  public_agenda_status?: PublicAgendaStatus;
+  public_agenda_effective_state?: PublicAgendaEffectiveState;
+  tenant_public_agenda_enabled?: boolean;
+  tenant_public_agenda_requires_approval?: boolean;
   invoice: {
     id: string;
     invoice_number: string;

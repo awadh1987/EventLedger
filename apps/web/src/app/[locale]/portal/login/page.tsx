@@ -1,26 +1,53 @@
 'use client';
 
-import React, { Suspense, useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { KeyRound, Loader2, MessageSquare, RefreshCw, UserRound, X } from 'lucide-react';
-import { apiFetch, createIdempotencyKey, setTenantSlug, tenantPath } from '@/lib/api';
+import { Building2, CheckCircle2, KeyRound, Loader2, MapPin, MessageSquare, RefreshCw, Search, Server, UserRound, X } from 'lucide-react';
+import {
+  apiFetch,
+  createIdempotencyKey,
+  formatVenueDisplayLabel,
+  isNativeRuntime,
+  localizedVenueCity,
+  localizedVenueName,
+  setTenantSlug,
+  tenantPath,
+} from '@/lib/api';
+import { pulseTransitionProgress } from '@/lib/action-progress';
 import { sanitizePhoneInput, validatePhoneClient } from '@/lib/validation';
 import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { useAuth } from '@/components/providers/auth-provider';
 import { useTenantBranding } from '@/components/providers/theme-branding-provider';
 import { AppHeader } from '@/components/layout/AppHeader';
+import { WorkspaceConnectScreen } from '@/components/native/WorkspaceConnectScreen';
 import { BackButton } from '@/components/ui/BackButton';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import type { AuthUser } from '@/lib/types';
 
 type Tab = 'SIGN_IN' | 'REGISTER' | 'RESET';
 
+interface PublicVenueOption {
+  id?: string;
+  name: string;
+  slug: string;
+  city_ar?: string | null;
+  city_en?: string | null;
+  address_ar?: string | null;
+  address_en?: string | null;
+}
+
 interface AuthResponse {
   status: string;
   access_token?: string;
   user?: AuthUser;
+  workspaces?: {
+    tenant_id: string;
+    tenant_slug: string;
+    tenant_name: string;
+    user_type: string;
+  }[];
   dev_otp?: string;
   otp_channel?: string;
   delivery_status?: string;
@@ -53,21 +80,30 @@ function ClientPortalLoginInner() {
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
 
   const hasSlugInPath = /^\/(?:ar|en)\/t\/([a-z0-9-]+)/i.test(pathname);
-  const [venues, setVenues] = useState<{ name: string; slug: string }[]>([]);
-  const [selectedSlug, setSelectedSlug] = useState<string>(tenantSlug || '');
+  const [venues, setVenues] = useState<PublicVenueOption[]>([]);
+  const [venueQuery, setVenueQuery] = useState('');
+  const [selectedSlug, setSelectedSlug] = useState<string>(hasSlugInPath ? tenantSlug || '' : '');
+  const [nativeApp, setNativeApp] = useState(false);
+  const [showConnect, setShowConnect] = useState(false);
 
   useEffect(() => {
-    setSelectedSlug(tenantSlug || '');
-  }, [tenantSlug]);
+    setNativeApp(isNativeRuntime());
+  }, []);
+
+  useEffect(() => {
+    if (hasSlugInPath) {
+      setSelectedSlug(tenantSlug || '');
+    }
+  }, [hasSlugInPath, tenantSlug]);
 
   useEffect(() => {
     if (hasSlugInPath) return;
     let alive = true;
-    apiFetch<{ tenants: { name: string; slug: string }[] }>('/api/v1/public/tenants', { skipAuth: true })
+    apiFetch<{ tenants: PublicVenueOption[] }>('/api/v1/public/tenants', { skipAuth: true })
       .then((res) => {
         if (!alive || !res.tenants?.length) return;
         setVenues(res.tenants);
-        setSelectedSlug((prev) => (res.tenants.some((v) => v.slug === prev) ? prev : res.tenants[0].slug));
+        setSelectedSlug((prev) => (prev && res.tenants.some((v) => v.slug === prev) ? prev : ''));
       })
       .catch(() => undefined);
     return () => {
@@ -76,6 +112,27 @@ function ClientPortalLoginInner() {
   }, [hasSlugInPath]);
 
   const effectiveSlug = hasSlugInPath ? tenantSlug : selectedSlug;
+
+  const filteredVenues = useMemo(() => {
+    const q = venueQuery.trim().toLowerCase();
+    if (!q) return venues;
+    return venues.filter((v) => {
+      const arName = localizedVenueName(v.name, 'ar').toLowerCase();
+      const enName = localizedVenueName(v.name, 'en').toLowerCase();
+      const cityAr = (v.city_ar || '').toLowerCase();
+      const cityEn = (v.city_en || '').toLowerCase();
+      const addrAr = (v.address_ar || '').toLowerCase();
+      const addrEn = (v.address_en || '').toLowerCase();
+      return (
+        arName.includes(q) ||
+        enName.includes(q) ||
+        cityAr.includes(q) ||
+        cityEn.includes(q) ||
+        addrAr.includes(q) ||
+        addrEn.includes(q)
+      );
+    });
+  }, [venues, venueQuery]);
 
   const initialTab: Tab = searchParams.get('tab') === 'register' ? 'REGISTER' : 'SIGN_IN';
   const [tab, setTab] = useState<Tab>(initialTab);
@@ -100,6 +157,9 @@ function ClientPortalLoginInner() {
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [bookingCode, setBookingCode] = useState<string | null>(null);
+  const [workspaceChoices, setWorkspaceChoices] = useState<
+    { tenant_id: string; tenant_slug: string; tenant_name: string; user_type: string }[]
+  >([]);
   const { busy, isBusy, runLocked } = useActionLock();
   const isSubmitting = loading || busy;
 
@@ -114,6 +174,12 @@ function ClientPortalLoginInner() {
   useEffect(() => {
     if (searchParams.get('tab') === 'register') setTab('REGISTER');
   }, [searchParams]);
+
+  useEffect(() => {
+    if (tab === 'REGISTER' && !hasSlugInPath && !selectedSlug && venues.length === 1) {
+      setSelectedSlug(venues[0].slug);
+    }
+  }, [tab, hasSlugInPath, selectedSlug, venues]);
 
   useEffect(() => {
     const code = searchParams.get('booking');
@@ -132,6 +198,11 @@ function ClientPortalLoginInner() {
   }, [searchParams]);
 
   const switchTab = (next: Tab) => {
+    pulseTransitionProgress({
+      durationMs: 220,
+      titleAr: 'جاري تحديث بوابة العميل...',
+      titleEn: 'Updating Client Portal...',
+    });
     setTab(next);
     setTwoFaRequired(false);
     setOtpSent(false);
@@ -172,18 +243,33 @@ function ClientPortalLoginInner() {
     });
   };
 
-  const onSignIn = (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitPortalSignIn = (slugOverride?: string) => {
     void run(async () => {
+      const targetSlug = (slugOverride ?? effectiveSlug ?? '').trim();
       const res = await apiFetch<AuthResponse>(
         '/api/v1/auth/login',
         {
           method: 'POST',
-          body: { identifier: identifier.trim(), password },
+          body: {
+            identifier: identifier.trim(),
+            password,
+            ...(targetSlug ? { tenant_slug: targetSlug } : {}),
+          },
           skipAuth: true,
         },
-        effectiveSlug
+        targetSlug
       );
+      if (res.status === 'WORKSPACE_SELECTION_REQUIRED') {
+        setWorkspaceChoices(res.workspaces || []);
+        setInfo(
+          tr(
+            'رقمك مسجل لدى أكثر من قاعة. اختر القاعة للمتابعة.',
+            'Your account is linked to multiple venues. Choose the venue to continue.'
+          )
+        );
+        return;
+      }
+      setWorkspaceChoices([]);
       if (res.status === 'OTP_REQUIRED') {
         setTwoFaRequired(true);
         setOtpCode('');
@@ -205,6 +291,11 @@ function ClientPortalLoginInner() {
     });
   };
 
+  const onSignIn = (e: React.FormEvent) => {
+    e.preventDefault();
+    submitPortalSignIn();
+  };
+
   const onResend2faOtp = () => {
     if (resendCooldown > 0) return;
     return runLocked('portal-resend-2fa', async () => {
@@ -214,7 +305,12 @@ function ClientPortalLoginInner() {
           '/api/v1/auth/otp-request',
           {
             method: 'POST',
-            body: { identifier: identifier.trim(), password, purpose: '2FA' },
+            body: {
+              identifier: identifier.trim(),
+              password,
+              purpose: '2FA',
+              ...(effectiveSlug ? { tenant_slug: effectiveSlug } : {}),
+            },
             skipAuth: true,
             idempotencyKey: createIdempotencyKey('portal2fa'),
           },
@@ -244,7 +340,11 @@ function ClientPortalLoginInner() {
         '/api/v1/auth/otp-login',
         {
           method: 'POST',
-          body: { identifier: identifier.trim(), otp_code: otpCode.trim() },
+          body: {
+            identifier: identifier.trim(),
+            otp_code: otpCode.trim(),
+            ...(effectiveSlug ? { tenant_slug: effectiveSlug } : {}),
+          },
           skipAuth: true,
         },
         effectiveSlug
@@ -257,6 +357,15 @@ function ClientPortalLoginInner() {
 
   const onRegister = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!effectiveSlug) {
+      setError(
+        tr(
+          'يرجى اختيار القاعة التي ترغب بإنشاء حساب عميل عليها أولاً.',
+          'Please select the venue you want to register with first.'
+        )
+      );
+      return;
+    }
     const phoneCheck = validatePhoneClient(phone, locale);
     if (!phoneCheck.valid) {
       setError(phoneCheck.error || tr('رقم الجوال غير صالح', 'Invalid phone number'));
@@ -364,6 +473,16 @@ function ClientPortalLoginInner() {
 
   const hasSubStep = (tab === 'SIGN_IN' && twoFaRequired) || tab === 'REGISTER' || tab === 'RESET';
 
+  if (showConnect) {
+    return (
+      <WorkspaceConnectScreen
+        locale={locale}
+        onConnected={() => setShowConnect(false)}
+        onCancel={() => setShowConnect(false)}
+      />
+    );
+  }
+
   return (
     <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 dark:bg-slate-950">
       <AppHeader locale={locale} />
@@ -374,7 +493,7 @@ function ClientPortalLoginInner() {
               <UserRound className="h-6 w-6 shrink-0 text-[var(--brand-primary,#D4AF37)]" />
               <SpotlightHeading as="h1" className="text-lg sm:text-xl">
                 {tr('بوابة العميل', 'Client Portal')}
-                {hasSlugInPath ? ` — ${branding.venueName}` : ''}
+                {hasSlugInPath ? ` — ${localizedVenueName(branding.venueName, locale) || branding.venueName}` : ''}
               </SpotlightHeading>
             </div>
             {hasSubStep && (
@@ -390,31 +509,31 @@ function ClientPortalLoginInner() {
             )}
           </div>
 
-          {!hasSlugInPath && venues.length > 0 && (
+          {!hasSlugInPath && tab !== 'REGISTER' && venues.length > 0 && (
             <div>
               <label className={labelCls} htmlFor="cp-venue">
-                {tr('اختر القاعة / المنشأة', 'Select Venue Workspace')}
+                {tr('القاعة / المنشأة (اختياري — التحديد التلقائي مفعّل)', 'Venue Workspace (optional — auto-detect enabled)')}
               </label>
               <select
                 id="cp-venue"
                 value={selectedSlug}
                 onChange={(e) => {
                   setSelectedSlug(e.target.value);
-                  setTenantSlug(e.target.value);
+                  setTenantSlug(e.target.value || null);
                 }}
                 className={inputCls}
               >
-                <option value="">{tr('دخول موحد عبر إيفنت ليدجر (تلقائي)', 'Unified EventLedger Sign In (Auto-Detect)')}</option>
+                <option value="">{tr('دخول تلقائي عبر إيفنت ليدجر حسب حسابك', 'Auto-detect my venue account (EventLedger)')}</option>
                 {venues.map((v) => (
                   <option key={v.slug} value={v.slug}>
-                    {v.name} (/{v.slug})
+                    {formatVenueDisplayLabel(v, locale)}
                   </option>
                 ))}
               </select>
             </div>
           )}
 
-          <div role="tablist" className="flex gap-1 border-b border-slate-200 dark:border-slate-800">
+          <div role="tablist" className="grid grid-cols-2 gap-1.5 border-b border-slate-200 pb-2 dark:border-slate-800 sm:flex sm:flex-wrap sm:gap-1 sm:pb-0">
             {tabs.map((tb) => (
               <button
                 key={tb.key}
@@ -422,15 +541,21 @@ function ClientPortalLoginInner() {
                 role="tab"
                 aria-selected={tab === tb.key}
                 onClick={() => switchTab(tb.key)}
-                className={`-mb-px flex-1 border-b-2 px-1 py-2 text-[11px] leading-tight transition ${
-                  tab === tb.key
-                    ? 'border-[var(--brand-primary)] font-semibold text-slate-900 dark:text-white'
-                    : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-                }`}
+                className={`rounded-lg border px-2 py-2 text-[11px] leading-tight transition sm:-mb-px sm:flex-1 sm:rounded-none sm:border-0 sm:border-b-2 sm:px-1 ${tab === tb.key
+                  ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/10 font-semibold text-slate-900 dark:text-white sm:bg-transparent'
+                  : 'border-slate-200 text-slate-500 hover:text-slate-800 dark:border-slate-800 dark:hover:text-slate-200 sm:border-transparent'
+                  }`}
               >
                 {tb.label}
               </button>
             ))}
+            <Link
+              href={`/${locale}/saas-portal#onboarding`}
+              className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--brand-primary,#D4AF37)]/40 bg-[var(--brand-primary,#D4AF37)]/10 px-2 py-2 text-center text-[11px] font-semibold leading-tight text-amber-700 transition hover:bg-[var(--brand-primary,#D4AF37)]/20 dark:text-amber-300 sm:-mb-px sm:rounded-none sm:border-0 sm:border-b-2 sm:border-transparent sm:bg-transparent sm:px-2"
+            >
+              <Building2 className="h-3.5 w-3.5 shrink-0" />
+              <span>{tr('إنشاء حساب قاعة', 'Create Venue Account')}</span>
+            </Link>
           </div>
 
           {bookingCode && (
@@ -447,6 +572,33 @@ function ClientPortalLoginInner() {
               <button type="button" onClick={() => setInfo(null)} aria-label={tr('إغلاق', 'Dismiss')} className="shrink-0 p-0.5">
                 <X className="h-3.5 w-3.5" />
               </button>
+            </div>
+          )}
+          {workspaceChoices.length > 0 && (
+            <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+              <div className="font-bold text-amber-700 dark:text-amber-300">
+                {tr('اختر القاعة للمتابعة:', 'Select Venue Workspace to Sign In:')}
+              </div>
+              <div className="flex flex-col gap-1.5">
+                {workspaceChoices.map((ws) => (
+                  <button
+                    key={ws.tenant_id}
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => {
+                      setSelectedSlug(ws.tenant_slug);
+                      setTenantSlug(ws.tenant_slug);
+                      submitPortalSignIn(ws.tenant_slug);
+                    }}
+                    className="flex min-h-[38px] items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-white/90 px-3 py-1.5 text-start font-semibold text-slate-900 hover:border-[var(--brand-primary,#D4AF37)] dark:bg-slate-900 dark:text-white"
+                  >
+                    <span className="min-w-0 truncate">{localizedVenueName(ws.tenant_name, locale) || ws.tenant_name}</span>
+                    <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                      {tr('دخول القاعة', 'Sign In')}
+                    </span>
+                  </button>
+                ))}
+              </div>
             </div>
           )}
           {error && (
@@ -572,28 +724,92 @@ function ClientPortalLoginInner() {
 
           {tab === 'REGISTER' && (
             <form onSubmit={onRegister} className="space-y-3.5">
+              {!hasSlugInPath && venues.length > 0 && (
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-slate-800 dark:text-slate-100" htmlFor="cp-venue-search">
+                      {tr('اختر القاعة للتسجيل', 'Select Venue to Join')}
+                    </label>
+                    {selectedSlug && (
+                      <span className="rounded-full bg-[var(--brand-primary,#D4AF37)]/15 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                        {localizedVenueName(venues.find((v) => v.slug === selectedSlug)?.name, locale) || tr('محددة', 'Selected')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute start-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                    <input
+                      id="cp-venue-search"
+                      value={venueQuery}
+                      onChange={(e) => setVenueQuery(e.target.value)}
+                      placeholder={tr('ابحث باسم القاعة أو المدينة...', 'Search venue by name or city...')}
+                      className="min-h-[36px] w-full rounded-lg border border-slate-300 bg-white ps-8 pe-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </div>
+                  <div className="max-h-44 space-y-1.5 overflow-y-auto pe-0.5">
+                    {filteredVenues.length === 0 ? (
+                      <p className="py-2 text-center text-[11px] text-slate-500">
+                        {tr('لا توجد قاعات مطابقة للبحث.', 'No venues match your search.')}
+                      </p>
+                    ) : (
+                      filteredVenues.map((v) => {
+                        const active = selectedSlug === v.slug;
+                        const city = localizedVenueCity(v, locale);
+                        return (
+                          <button
+                            key={v.slug}
+                            type="button"
+                            onClick={() => {
+                              setSelectedSlug(v.slug);
+                              setTenantSlug(v.slug);
+                              setError(null);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-start text-xs transition ${
+                              active
+                                ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/15 font-bold text-slate-900 dark:text-white'
+                                : 'border-slate-200 bg-white text-slate-700 hover:border-slate-400 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex items-center gap-1.5 truncate font-semibold">
+                                <Building2 className="h-3.5 w-3.5 shrink-0 text-[var(--brand-primary,#D4AF37)]" />
+                                <span className="truncate">{localizedVenueName(v.name, locale) || v.name}</span>
+                              </div>
+                              {city && (
+                                <div className="flex items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400">
+                                  <MapPin className="h-3 w-3 shrink-0" />
+                                  <span className="truncate">{city}</span>
+                                </div>
+                              )}
+                            </div>
+                            {active && <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--brand-primary,#D4AF37)]" />}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
               <div>
                 <label className={labelCls}>{tr('نوع الحساب', 'Client Type')}</label>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <button
                     type="button"
                     onClick={() => setClientCategory('INDIVIDUAL_B2C')}
-                    className={`min-h-[40px] rounded-lg border text-xs font-semibold ${
-                      clientCategory === 'INDIVIDUAL_B2C'
-                        ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)]/15 text-slate-900 dark:text-white'
-                        : 'border-slate-300 dark:border-slate-700'
-                    }`}
+                    className={`min-h-[40px] rounded-lg border text-xs font-semibold ${clientCategory === 'INDIVIDUAL_B2C'
+                      ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)]/15 text-slate-900 dark:text-white'
+                      : 'border-slate-300 dark:border-slate-700'
+                      }`}
                   >
                     {tr('أفراد (B2C)', 'Individual (B2C)')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setClientCategory('CORPORATE_B2B')}
-                    className={`min-h-[40px] rounded-lg border text-xs font-semibold ${
-                      clientCategory === 'CORPORATE_B2B'
-                        ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)]/15 text-slate-900 dark:text-white'
-                        : 'border-slate-300 dark:border-slate-700'
-                    }`}
+                    className={`min-h-[40px] rounded-lg border text-xs font-semibold ${clientCategory === 'CORPORATE_B2B'
+                      ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)]/15 text-slate-900 dark:text-white'
+                      : 'border-slate-300 dark:border-slate-700'
+                      }`}
                   >
                     {tr('شركات (B2B)', 'Corporate (B2B)')}
                   </button>
@@ -755,12 +971,24 @@ function ClientPortalLoginInner() {
             </form>
           )}
 
-          <Link
-            href={tenantPath(locale, effectiveSlug, '/staff-login')}
-            className="block border-t border-slate-200 pt-3 text-center text-xs font-medium text-[var(--brand-primary,#D4AF37)] hover:underline dark:border-slate-800"
-          >
-            {tr('موظف أو مالك قاعة؟ ادخل من هنا ›', 'Venue staff or owner? Sign in here ›')}
-          </Link>
+          <div className="space-y-2.5 border-t border-slate-200 pt-3 dark:border-slate-800">
+            <Link
+              href={tenantPath(locale, effectiveSlug, '/staff-login')}
+              className="block text-center text-xs font-medium text-[var(--brand-primary,#D4AF37)] hover:underline"
+            >
+              {tr('موظف أو مالك قاعة؟ ادخل من هنا ›', 'Venue staff or owner? Sign in here ›')}
+            </Link>
+            {nativeApp && (
+              <button
+                type="button"
+                onClick={() => setShowConnect(true)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-[11px] font-medium text-slate-500 transition hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-800 dark:border-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+              >
+                <Server className="h-3.5 w-3.5" />
+                <span>{tr('إعدادات الخادم / الشبكة المحلية (LAN)', 'Server & LAN Connection Settings')}</span>
+              </button>
+            )}
+          </div>
         </SpotlightCard>
       </main>
     </div>

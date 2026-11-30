@@ -1,18 +1,19 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { useParams } from 'next/navigation';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useParams, usePathname, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { CheckCircle2, CloudOff, Loader2, QrCode, RefreshCw, ScanLine, Search, ShieldCheck, XCircle } from 'lucide-react';
+import { Camera, CheckCircle2, CloudOff, Loader2, QrCode, RefreshCw, ScanLine, Search, ShieldCheck, X, XCircle } from 'lucide-react';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
 import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { BackButton } from '@/components/ui/BackButton';
+import { ModalOverlay } from '@/components/ui/ModalOverlay';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { apiFetch, getAccessToken, tenantPath } from '@/lib/api';
+import { ApiError, apiFetch, getAccessToken, getExplicitTenantSlugFromLocation, tenantPath } from '@/lib/api';
 
 interface QueuedScan {
   mutation_id: string;
@@ -37,8 +38,17 @@ interface ManifestPassRow {
   checked_in_at?: string | null;
 }
 
-const QUEUE_KEY = 'el_gate_offline_queue';
-const MANIFEST_KEY = 'el_gate_offline_manifest';
+interface CapacitorBarcodeScannerPlugin {
+  checkPermissions?: () => Promise<{ camera?: string }>;
+  requestPermissions?: () => Promise<{ camera?: string }>;
+  isSupported?: () => Promise<{ supported?: boolean }>;
+  isGoogleBarcodeScannerModuleAvailable?: () => Promise<{ available?: boolean }>;
+  installGoogleBarcodeScannerModule?: () => Promise<void>;
+  scan?: (options?: { formats?: string[] }) => Promise<{ barcodes?: { rawValue?: string; displayValue?: string }[] }>;
+}
+
+const queueStorageKey = (slug: string) => `el_gate_offline_queue:${slug || 'default'}`;
+const manifestStorageKey = (slug: string) => `el_gate_offline_manifest:${slug || 'default'}`;
 
 const PASS_BADGE: Record<string, string> = {
   VIP_PASS: 'bg-amber-500/20 text-amber-500 border border-amber-500/40',
@@ -48,9 +58,19 @@ const PASS_BADGE: Record<string, string> = {
 
 export default function SecurityGatePage() {
   const params = useParams<{ locale?: string }>();
+  const pathname = usePathname() || '/';
+  const router = useRouter();
   const locale: 'ar' | 'en' = params?.locale === 'en' ? 'en' : 'ar';
   const isRtl = locale === 'ar';
-  const { tenantSlug } = useAuthSession();
+  const { user, realm, loading: authLoading, tenantSlug } = useAuthSession();
+  const explicitSlug = getExplicitTenantSlugFromLocation(pathname);
+  const effectiveSlug = explicitSlug || tenantSlug || 'default';
+  const authorized = Boolean(
+    user &&
+      realm === 'STAFF' &&
+      user.user_type === 'INTERNAL_STAFF' &&
+      (!explicitSlug || !user.tenant_slug || user.tenant_slug === explicitSlug)
+  );
 
   const [qrToken, setQrToken] = useState('');
   const [validationState, setValidationState] = useState<{
@@ -62,6 +82,12 @@ export default function SecurityGatePage() {
   const [passes, setPasses] = useState<ManifestPassRow[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [passFilter, setPassFilter] = useState<'ALL' | 'VIP_PASS' | 'GUEST_PASS' | 'VENDOR_PASS'>('ALL');
+  const [showCameraModal, setShowCameraModal] = useState(false);
+  const [cameraStatus, setCameraStatus] = useState<string>('');
+  const [detectorSupported, setDetectorSupported] = useState(true);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const scanTimerRef = useRef<number | null>(null);
   const { busy, isBusy, runLocked } = useActionLock();
 
   useAutoDismiss(
@@ -71,11 +97,38 @@ export default function SecurityGatePage() {
     validationState?.tone === 'GREEN'
   );
 
+  useEffect(() => {
+    if (authLoading || authorized) return;
+    const nextUrl = encodeURIComponent(pathname || tenantPath(locale, effectiveSlug, '/gate'));
+    router.replace(`${tenantPath(locale, effectiveSlug, '/staff-login')}?next=${nextUrl}`);
+  }, [authLoading, authorized, effectiveSlug, locale, pathname, router]);
+
+  const stopWebRtcScanner = useCallback(() => {
+    if (scanTimerRef.current !== null) {
+      window.clearInterval(scanTimerRef.current);
+      scanTimerRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setShowCameraModal(false);
+  }, []);
+
+  useEffect(() => () => stopWebRtcScanner(), [stopWebRtcScanner]);
+
   const syncManifest = useCallback(async (silent = false) => {
-    if (!getAccessToken()) return;
+    if (!authorized || !getAccessToken(effectiveSlug, 'STAFF')) return;
     try {
-      const man = await apiFetch<{ gate_passes: ManifestPassRow[] }>('/api/v1/sync/manifest');
-      localStorage.setItem(MANIFEST_KEY, JSON.stringify(man));
+      const man = await apiFetch<{ gate_passes: ManifestPassRow[] }>(
+        '/api/v1/sync/manifest',
+        { realmOverride: 'STAFF' },
+        effectiveSlug
+      );
+      localStorage.setItem(manifestStorageKey(effectiveSlug), JSON.stringify(man));
       setPasses(man.gate_passes || []);
       if (!silent) {
         setValidationState({
@@ -89,33 +142,43 @@ export default function SecurityGatePage() {
     } catch {
       // Offline: keep cached localStorage manifest
     }
-  }, [isRtl]);
+  }, [authorized, effectiveSlug, isRtl]);
 
   useEffect(() => {
+    if (!authorized) return;
     try {
-      const raw = localStorage.getItem(QUEUE_KEY);
-      if (raw) setQueue(JSON.parse(raw));
-      const man = localStorage.getItem(MANIFEST_KEY);
-      if (man) setPasses(JSON.parse(man).gate_passes || []);
+      const raw = localStorage.getItem(queueStorageKey(effectiveSlug));
+      setQueue(raw ? JSON.parse(raw) : []);
+      const man = localStorage.getItem(manifestStorageKey(effectiveSlug));
+      setPasses(man ? JSON.parse(man).gate_passes || [] : []);
     } catch {
-      // ignore
+      setQueue([]);
+      setPasses([]);
     }
     syncManifest(true);
-  }, [syncManifest]);
+  }, [authorized, effectiveSlug, syncManifest]);
 
-  const persistQueue = (next: QueuedScan[]) => {
-    setQueue(next);
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(next));
-  };
+  const persistQueue = useCallback(
+    (next: QueuedScan[]) => {
+      setQueue(next);
+      localStorage.setItem(queueStorageKey(effectiveSlug), JSON.stringify(next));
+    },
+    [effectiveSlug]
+  );
 
-  const flushOfflineQueue = () => {
-    if (queue.length === 0) return;
+  const flushOfflineQueue = useCallback(() => {
+    if (queue.length === 0 || !authorized) return;
     return runLocked('gate-flush', async () => {
       try {
-        const res = await apiFetch<{ processed_count: number }>('/api/v1/sync/batch', {
-          method: 'POST',
-          body: { device_id: 'web-gate-01', mutations: queue },
-        });
+        const res = await apiFetch<{ processed_count: number }>(
+          '/api/v1/sync/batch',
+          {
+            method: 'POST',
+            realmOverride: 'STAFF',
+            body: { device_id: 'web-gate-01', mutations: queue },
+          },
+          effectiveSlug
+        );
         persistQueue([]);
         setValidationState({
           tone: 'GREEN',
@@ -131,97 +194,237 @@ export default function SecurityGatePage() {
         });
       }
     });
-  };
+  }, [authorized, effectiveSlug, isRtl, persistQueue, queue, runLocked, syncManifest]);
 
-  const verifyToken = (tokenToScan: string) => {
-    const clean = tokenToScan.trim();
-    if (!clean) return;
-    return runLocked(`scan:${clean}`, async () => {
-      try {
-        const res = await apiFetch<{
-          result: string;
-          holder_name: string;
-          pass_type: string;
-          event_code: string;
-        }>('/api/v1/gate/check-in', { method: 'POST', body: { qr_token: clean } });
+  useEffect(() => {
+    if (!authorized) return;
+    const handleOnline = () => {
+      if (queue.length > 0) {
+        void flushOfflineQueue();
+      } else {
+        void syncManifest(true);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [authorized, flushOfflineQueue, queue.length, syncManifest]);
 
-        if (res.result === 'ADMITTED') {
-          setValidationState({
-            tone: 'GREEN',
-            title: isRtl ? 'تصريح صالح — تم السماح بالدخول' : 'VALID PASS — ADMITTED',
-            detail: `${res.holder_name} · ${res.pass_type} (${res.event_code})`,
-          });
-          setPasses((prev) =>
-            prev.map((p) => (p.qr_token === clean ? { ...p, is_checked_in: true } : p))
+  const verifyToken = useCallback(
+    (tokenToScan: string) => {
+      const clean = tokenToScan.trim();
+      if (!clean) return;
+      return runLocked(`scan:${clean}`, async () => {
+        try {
+          const res = await apiFetch<{
+            result: string;
+            holder_name: string;
+            pass_type: string;
+            event_code: string;
+          }>(
+            '/api/v1/gate/check-in',
+            { method: 'POST', realmOverride: 'STAFF', body: { qr_token: clean } },
+            effectiveSlug
           );
-        } else {
-          setValidationState({
-            tone: 'RED',
-            title:
-              res.result === 'ALREADY_CHECKED_IN'
-                ? isRtl
-                  ? 'تم استخدام هذا التصريح مسبقاً'
-                  : 'ALREADY CHECKED IN'
-                : res.result.startsWith('CLEARANCE_')
+
+          if (res.result === 'ADMITTED') {
+            setValidationState({
+              tone: 'GREEN',
+              title: isRtl ? 'تصريح صالح — تم السماح بالدخول' : 'VALID PASS — ADMITTED',
+              detail: `${res.holder_name} · ${res.pass_type} (${res.event_code})`,
+            });
+            setPasses((prev) =>
+              prev.map((p) => (p.qr_token === clean ? { ...p, is_checked_in: true } : p))
+            );
+          } else {
+            setValidationState({
+              tone: 'RED',
+              title:
+                res.result === 'ALREADY_CHECKED_IN'
                   ? isRtl
-                    ? `التصريح غير مصرح به (${res.result})`
-                    : `CLEARANCE BLOCKED (${res.result})`
-                  : res.result === 'OUTSIDE_WINDOW'
+                    ? 'تم استخدام هذا التصريح مسبقاً'
+                    : 'ALREADY CHECKED IN'
+                  : res.result.startsWith('CLEARANCE_')
                     ? isRtl
-                      ? 'خارج نافذة وقت الفعالية'
-                      : 'OUTSIDE VALID WINDOW'
-                    : isRtl
-                      ? 'تصريح غير صالح'
-                      : 'INVALID QR PASS',
-            detail: res.holder_name ? `${res.holder_name} (${res.event_code})` : clean,
+                      ? `التصريح غير مصرح به (${res.result})`
+                      : `CLEARANCE BLOCKED (${res.result})`
+                    : res.result === 'OUTSIDE_WINDOW'
+                      ? isRtl
+                        ? 'خارج نافذة وقت الفعالية'
+                        : 'OUTSIDE VALID WINDOW'
+                      : isRtl
+                        ? 'تصريح غير صالح'
+                        : 'INVALID QR PASS',
+              detail: res.holder_name ? `${res.holder_name} (${res.event_code})` : clean,
+            });
+          }
+        } catch (err) {
+          if (err instanceof ApiError) {
+            setValidationState({
+              tone: 'RED',
+              title: isRtl ? 'تعذر قبول التصريح' : 'CHECK-IN REJECTED',
+              detail: err.message,
+            });
+            return;
+          }
+
+          // True offline / network disconnect fallback validated against tenant manifest
+          const match = passes.find((p) => p.qr_token.trim().toLowerCase() === clean.toLowerCase());
+          if (!match) {
+            setValidationState({
+              tone: 'RED',
+              title: isRtl ? 'غير صالح (غير موجود في القائمة المحلية)' : 'INVALID OFFLINE PASS',
+              detail: isRtl ? `الرمز ${clean} غير مدرج في التصاريح المحملة` : `Token ${clean} not in offline manifest`,
+            });
+            return;
+          }
+          if (match.clearance_status && match.clearance_status !== 'APPROVED') {
+            setValidationState({
+              tone: 'RED',
+              title: isRtl ? `موقوف أمنياً (${match.clearance_status})` : `CLEARANCE BLOCKED (${match.clearance_status})`,
+              detail: match.holder_name,
+            });
+            return;
+          }
+          if (match.is_checked_in) {
+            setValidationState({
+              tone: 'RED',
+              title: isRtl ? 'تم استخدام هذا التصريح مسبقاً (محلياً)' : 'ALREADY CHECKED IN (OFFLINE)',
+              detail: match.holder_name,
+            });
+            return;
+          }
+
+          const updatedPasses = passes.map((p) =>
+            p.qr_token === match.qr_token ? { ...p, is_checked_in: true } : p
+          );
+          setPasses(updatedPasses);
+          try {
+            localStorage.setItem(
+              manifestStorageKey(effectiveSlug),
+              JSON.stringify({ gate_passes: updatedPasses })
+            );
+          } catch {
+            // ignore storage quota errors
+          }
+          const item: QueuedScan = {
+            mutation_id: `scan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            action_type: 'GATE_QR_CHECKIN',
+            payload: { qr_token: match.qr_token },
+            recorded_at: new Date().toISOString(),
+          };
+          persistQueue([...queue, item]);
+          setValidationState({
+            tone: 'AMBER',
+            title: isRtl ? 'دخول مؤكد دون اتصال — محفوظ للمزامنة' : 'OFFLINE ADMITTED — QUEUED FOR SYNC',
+            detail: `${match.holder_name} · ${match.pass_type} (${match.event_code || match.qr_token})`,
           });
         }
-      } catch {
-        const item: QueuedScan = {
-          mutation_id: `scan_${Date.now()}`,
-          action_type: 'GATE_QR_CHECKIN',
-          payload: { qr_token: clean },
-          recorded_at: new Date().toISOString(),
+      });
+    },
+    [effectiveSlug, isRtl, passes, persistQueue, queue, runLocked]
+  );
+
+  const startWebRtcScanner = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setValidationState({
+        tone: 'AMBER',
+        title: isRtl ? 'الكاميرا غير مدعومة في هذا المتصفح' : 'Camera Unavailable',
+        detail: isRtl
+          ? 'يرجى استخدام تطبيق الأندرويد (.apk) أو إدخال رمز QR يدوياً.'
+          : 'Use the Android .apk app or enter the QR token manually.',
+      });
+      return;
+    }
+
+    stopWebRtcScanner();
+    setShowCameraModal(true);
+    setCameraStatus(isRtl ? 'جارٍ تشغيل الكاميرا...' : 'Starting camera preview...');
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      window.setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          void videoRef.current.play().catch(() => undefined);
+        }
+      }, 40);
+
+      const win = window as unknown as {
+        BarcodeDetector?: new (opts: { formats: string[] }) => {
+          detect: (source: HTMLVideoElement) => Promise<{ rawValue?: string }[]>;
         };
-        persistQueue([...queue, item]);
-        setValidationState({
-          tone: 'AMBER',
-          title: isRtl ? 'وضع عدم الاتصال — محفوظ للمزامنة' : 'OFFLINE QUEUED',
-          detail: clean,
-        });
+      };
+      const DetectorCtor = win.BarcodeDetector;
+      if (!DetectorCtor) {
+        setDetectorSupported(false);
+        setCameraStatus(
+          isRtl
+            ? 'المتصفح يعرض الكاميرا ولكن لا يدعم القراءة التلقائية (BarcodeDetector). الصق الرمز أدناه أو استخدم تطبيق الأندرويد.'
+            : 'Camera preview is active, but BarcodeDetector is unavailable in this browser. Enter QR manually or use the Android .apk.'
+        );
+        return;
       }
-    });
-  };
+
+      setDetectorSupported(true);
+      const detector = new DetectorCtor({ formats: ['qr_code'] });
+      setCameraStatus(isRtl ? 'وجّه الكاميرا نحو رمز QR...' : 'Point camera at QR code...');
+      scanTimerRef.current = window.setInterval(async () => {
+        const videoEl = videoRef.current;
+        if (!videoEl || videoEl.readyState < 2) return;
+        try {
+          const hits = await detector.detect(videoEl);
+          const raw = hits?.[0]?.rawValue?.trim();
+          if (raw) {
+            stopWebRtcScanner();
+            setQrToken(raw);
+            await verifyToken(raw);
+          }
+        } catch {
+          // ignore transient detection frame errors
+        }
+      }, 220);
+    } catch (err) {
+      stopWebRtcScanner();
+      setValidationState({
+        tone: 'AMBER',
+        title: isRtl ? 'تعذر تشغيل الكاميرا' : 'Camera Access Denied',
+        detail: err instanceof Error ? err.message : isRtl ? 'تحقق من أذونات الكاميرا.' : 'Check camera permissions.',
+      });
+    }
+  }, [isRtl, stopWebRtcScanner, verifyToken]);
 
   const scanWithCapacitor = async () => {
     const w = window as unknown as {
       Capacitor?: {
         isNativePlatform?: () => boolean;
         Plugins?: {
-          BarcodeScanning?: {
-            checkPermissions?: () => Promise<{ camera?: string }>;
-            requestPermissions?: () => Promise<{ camera?: string }>;
-            scan?: () => Promise<{ barcodes?: { rawValue?: string; displayValue?: string }[] }>;
-          };
+          BarcodeScanner?: CapacitorBarcodeScannerPlugin;
+          BarcodeScanning?: CapacitorBarcodeScannerPlugin;
         };
       };
     };
 
     const isNative = Boolean(w.Capacitor?.isNativePlatform?.() ?? w.Capacitor);
-    const scanner = w.Capacitor?.Plugins?.BarcodeScanning;
+    const scanner = w.Capacitor?.Plugins?.BarcodeScanner ?? w.Capacitor?.Plugins?.BarcodeScanning;
 
     if (!isNative || !scanner?.scan) {
-      setValidationState({
-        tone: 'AMBER',
-        title: isRtl ? 'الماسح بالكاميرا' : 'Camera Scanner',
-        detail: isRtl
-          ? 'الماسح بالكاميرا متاح في تطبيق الأندرويد (.apk) أو أدخل الرمز يدوياً'
-          : 'Camera scanner is active inside Android .apk or enter the code manually',
-      });
+      await startWebRtcScanner();
       return;
     }
 
     try {
+      if (scanner.isSupported) {
+        const sup = await scanner.isSupported();
+        if (sup?.supported === false) {
+          await startWebRtcScanner();
+          return;
+        }
+      }
+
       if (scanner.checkPermissions) {
         const perm = await scanner.checkPermissions();
         if (perm?.camera !== 'granted' && scanner.requestPermissions) {
@@ -237,18 +440,32 @@ export default function SecurityGatePage() {
         }
       }
 
-      const result = await scanner.scan();
+      if (scanner.isGoogleBarcodeScannerModuleAvailable && scanner.installGoogleBarcodeScannerModule) {
+        const avail = await scanner.isGoogleBarcodeScannerModuleAvailable();
+        if (avail?.available === false) {
+          setValidationState({
+            tone: 'AMBER',
+            title: isRtl ? 'جارٍ تهيئة ماسح Google...' : 'Preparing Google Barcode Scanner...',
+            detail: isRtl
+              ? 'يتم تنزيل وحدة القراءة الضوئية لأول مرة على هذا الجهاز.'
+              : 'Downloading Google Barcode Scanner module for first-time use.',
+          });
+          await scanner.installGoogleBarcodeScannerModule();
+        }
+      }
+
+      const result = await scanner.scan({ formats: ['QR_CODE'] });
       const raw = result?.barcodes?.[0]?.rawValue || result?.barcodes?.[0]?.displayValue;
       if (raw) {
         setQrToken(raw);
         await verifyToken(raw);
       }
     } catch (err) {
-      setValidationState({
-        tone: 'RED',
-        title: 'Scanner Error',
-        detail: err instanceof Error ? err.message : 'Scanner error',
-      });
+      const msg = err instanceof Error ? err.message : String(err || '');
+      if (msg.toLowerCase().includes('cancel')) {
+        return;
+      }
+      await startWebRtcScanner();
     }
   };
 
@@ -270,6 +487,14 @@ export default function SecurityGatePage() {
     if (passType === 'VENDOR_PASS') return isRtl ? 'مورد' : 'Vendor';
     return isRtl ? 'ضيف' : 'Guest';
   };
+
+  if (authLoading || !authorized) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 text-xs text-slate-500 dark:bg-slate-950" dir={isRtl ? 'rtl' : 'ltr'}>
+        {isRtl ? 'جاري التحقق من صلاحيات البوابة الأمنية...' : 'Verifying Security Gate staff session...'}
+      </div>
+    );
+  }
 
   return (
     <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
@@ -488,6 +713,55 @@ export default function SecurityGatePage() {
         </SpotlightCard>
       </main>
       <MobileBottomNav persona="SECURITY_GATE" locale={locale} />
+
+      <ModalOverlay
+        open={showCameraModal}
+        onClose={stopWebRtcScanner}
+        maxWidthClass="max-w-md"
+        title={
+          <span className="inline-flex items-center gap-2">
+            <Camera className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
+            <span>{isRtl ? 'مسح رمز QR بالكاميرا' : 'WebRTC QR Camera Scanner'}</span>
+          </span>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <div className="relative overflow-hidden rounded-xl border border-slate-300 bg-black dark:border-slate-700">
+            <video ref={videoRef} playsInline autoPlay muted className="aspect-video w-full object-cover" />
+            <div className="pointer-events-none absolute inset-4 rounded-xl border-2 border-dashed border-amber-400/70" />
+          </div>
+          <p className="text-slate-600 dark:text-slate-300">{cameraStatus}</p>
+          {!detectorSupported && (
+            <div className="flex gap-2">
+              <input
+                dir="ltr"
+                value={qrToken}
+                onChange={(e) => setQrToken(e.target.value)}
+                placeholder="QR-EVT-..."
+                className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  stopWebRtcScanner();
+                  void verifyToken(qrToken);
+                }}
+                className="min-h-[38px] rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 font-bold text-slate-950"
+              >
+                {isRtl ? 'تحقق' : 'Verify'}
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={stopWebRtcScanner}
+            className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 font-semibold dark:border-slate-700"
+          >
+            <X className="h-4 w-4" />
+            <span>{isRtl ? 'إغلاق الكاميرا' : 'Close Camera'}</span>
+          </button>
+        </div>
+      </ModalOverlay>
     </div>
   );
 }

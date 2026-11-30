@@ -1,11 +1,14 @@
+import csv
+import io
 import re
 import secrets
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +21,7 @@ from app.models.accounting import Invoice
 from app.models.base import RecordLifecycle, utcnow
 from app.models.events import AuditLog, Event, GatePass
 from app.models.events_extensions import EventContract
+from app.models.governance import PlatformAuditLog
 from app.models.tenant import (
     PlatformInvoice,
     PlatformPaymentMethod,
@@ -31,7 +35,19 @@ from app.models.venue import CateringMenuItem, Hall, InventoryItem
 from app.routers.tenant_settings import CreateHallBody, SINGLE_HALL_LIMIT_MSG, resolve_branding_tokens
 from app.services.availability_service import AvailabilityService
 from app.services.comms_service import CommsService
+from app.services.entitlement_service import (
+    FEATURE_DESCRIPTIONS,
+    FX_RATES,
+    TIER_CATALOG,
+    apply_tier_defaults,
+    compute_currency_prices,
+    enforce_hall_quota,
+    get_entitlement_snapshot,
+    log_platform_audit,
+)
+from app.services.location_service import serialize_location, validate_and_resolve_gps
 from app.services.payment_methods_service import PaymentMethodsService
+from app.services.public_agenda_service import PublicAgendaService
 
 router = APIRouter(prefix="/api/v1", tags=["Tier 1: SaaS Super-Admin & Tenant Directory"])
 
@@ -46,10 +62,25 @@ class UpdateTenantAdminBody(BaseModel):
     subscription_status: Optional[SubscriptionStatus] = None
     custom_domain: Optional[str] = Field(default=None, max_length=255)
     custom_domain_verified: Optional[bool] = None
-    max_halls: Optional[int] = Field(default=None, ge=1, le=50)
+    max_halls: Optional[int] = Field(default=None, ge=1, le=999)
+    max_staff_users: Optional[int] = Field(default=None, ge=1, le=9999)
+    max_monthly_bookings: Optional[int] = Field(default=None, ge=1, le=999999)
     monthly_whatsapp_quota: Optional[int] = Field(default=None, ge=0)
     whatsapp_monthly_quota: Optional[int] = Field(default=None, ge=0)
     whatsapp_used_this_month: Optional[int] = Field(default=None, ge=0)
+    billing_currency: Optional[Literal["USD", "SAR", "YER"]] = None
+    custom_monthly_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    grace_ends_at: Optional[datetime] = None
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
+    map_zoom: Optional[int] = Field(default=None, ge=1, le=21)
+    google_maps_url: Optional[str] = Field(default=None, max_length=1024)
+    plus_code: Optional[str] = Field(default=None, max_length=32)
+    city_ar: Optional[str] = Field(default=None, max_length=120)
+    city_en: Optional[str] = Field(default=None, max_length=120)
+    address_ar: Optional[str] = Field(default=None, max_length=500)
+    address_en: Optional[str] = Field(default=None, max_length=500)
+    reason: Optional[str] = Field(default=None, max_length=1000)
 
     @field_validator("slug")
     @classmethod
@@ -85,7 +116,12 @@ async def list_public_tenants(db: AsyncSession = Depends(get_db)):
                 "name": t.name,
                 "slug": t.slug,
                 "currency": t.currency,
+                "city_ar": t.city_ar,
+                "city_en": t.city_en,
+                "address_ar": t.address_ar,
+                "address_en": t.address_en,
                 "halls_count": halls_count,
+                "public_agenda_enabled": PublicAgendaService.get_policy(t)["public_agenda_enabled"],
                 "branding": {
                     "primaryColor": branding.primary_color if branding else "#D4AF37",
                     "accentColor": branding.accent_color if branding else "#0F172A",
@@ -192,19 +228,29 @@ async def _build_public_storefront(db: AsyncSession, tenant: Tenant) -> dict:
         if m.is_active and m.supports_booking_payment
     ]
 
+    def _is_valid_media_ref(u: str) -> bool:
+        return u.startswith("/") or u.startswith("http://") or u.startswith("https://") or u.startswith("data:image/")
+
     def _collect_hall_media(hm: dict) -> dict:
         items_out: list[dict] = []
         seen_urls: set[str] = set()
 
         def _push(url_val: Optional[str], mtype: str, cap_ar: Optional[str] = None, cap_en: Optional[str] = None):
             u = (url_val or "").strip()
-            if not u or u in seen_urls:
+            if not _is_valid_media_ref(u) or u in seen_urls:
                 return
             seen_urls.add(u)
+            lower_u = u.lower().split("?", 1)[0]
+            if any(dom in lower_u for dom in ("youtube.com", "youtu.be", "vimeo.com")):
+                resolved_type = "youtube"
+            elif lower_u.endswith((".mp4", ".webm", ".mov", ".m4v")) or mtype == "video":
+                resolved_type = "video"
+            else:
+                resolved_type = mtype if mtype in ("image", "video", "youtube") else "image"
             items_out.append(
                 {
                     "url": u,
-                    "media_type": mtype if mtype in ("image", "video", "youtube") else "image",
+                    "media_type": resolved_type,
                     "caption_ar": cap_ar,
                     "caption_en": cap_en,
                 }
@@ -229,8 +275,9 @@ async def _build_public_storefront(db: AsyncSession, tenant: Tenant) -> dict:
 
         gallery_urls = [it["url"] for it in items_out if it["media_type"] == "image"]
         first_vid = next((it["url"] for it in items_out if it["media_type"] in ("video", "youtube")), None)
+        raw_cover = (hm.get("cover_image_url") or "").strip()
         return {
-            "cover_image_url": hm.get("cover_image_url"),
+            "cover_image_url": raw_cover if _is_valid_media_ref(raw_cover) else None,
             "gallery_urls": gallery_urls,
             "video_url": hm.get("video_url") or first_vid,
             "amenities": hm.get("amenities") or [],
@@ -253,6 +300,7 @@ async def _build_public_storefront(db: AsyncSession, tenant: Tenant) -> dict:
             "combinable_with_hall_id": (
                 lambda pids: str(pids[0]) if pids else None
             )(AvailabilityService.resolve_combinable_partner_ids(halls, h.id)),
+            "location": serialize_location(h, fallback_tenant=tenant),
             **_collect_hall_media(hall_media.get(str(h.id)) or {}),
         }
         for h in halls
@@ -266,10 +314,11 @@ async def _build_public_storefront(db: AsyncSession, tenant: Tenant) -> dict:
                 seen_gallery_urls.add(item["url"])
                 media_gallery.append(item)
     hero_vid = (meta.get("heroVideoUrl") or "").strip()
-    if hero_vid and hero_vid not in seen_gallery_urls:
+    if _is_valid_media_ref(hero_vid) and hero_vid not in seen_gallery_urls:
         is_yt = any(dom in hero_vid.lower() for dom in ("youtube.com", "youtu.be", "vimeo.com"))
         media_gallery.append({"url": hero_vid, "media_type": "youtube" if is_yt else "video", "caption_ar": None, "caption_en": None})
 
+    tenant_location = serialize_location(tenant)
     return {
         "id": str(tenant.id),
         "name": tenant.name,
@@ -281,6 +330,8 @@ async def _build_public_storefront(db: AsyncSession, tenant: Tenant) -> dict:
         "default_security_deposit": float(settings_dict.get("defaultSecurityDeposit", 0)),
         "subscription_tier": tenant.subscription_tier.value,
         "subscription_status": tenant.subscription_status.value,
+        "public_agenda": PublicAgendaService.get_policy(tenant),
+        "location": tenant_location,
         "payment_accounts": payment_accounts,
         "payment_instructions_ar": settings_dict.get("payment_general_instructions_ar") or "",
         "payment_instructions_en": settings_dict.get("payment_general_instructions_en") or "",
@@ -306,8 +357,8 @@ async def _build_public_storefront(db: AsyncSession, tenant: Tenant) -> dict:
             "heroBannerUrl": meta.get("heroBannerUrl"),
             "contactPhone": meta.get("contactPhone"),
             "whatsappNumber": meta.get("whatsappNumber"),
-            "addressAr": meta.get("addressAr"),
-            "addressEn": meta.get("addressEn"),
+            "addressAr": meta.get("addressAr") or tenant_location.get("address_ar"),
+            "addressEn": meta.get("addressEn") or tenant_location.get("address_en"),
             "socialLinks": meta.get("socialLinks") or {},
         },
         "halls": hall_entries,
@@ -413,6 +464,8 @@ async def list_all_tenants(
                 "owner_name": owner.full_name if owner else None,
                 "owner_email": owner.email if owner else None,
                 "owner_phone": owner.phone if owner else None,
+                "entitlements": get_entitlement_snapshot(t),
+                "location": serialize_location(t),
                 "created_at": t.created_at.isoformat(),
             }
         )
@@ -431,6 +484,7 @@ async def list_all_tenants(
 async def update_tenant_admin(
     tenant_id: uuid.UUID,
     body: UpdateTenantAdminBody,
+    request: Request,
     auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
     db: AsyncSession = Depends(get_db),
 ):
@@ -438,7 +492,9 @@ async def update_tenant_admin(
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
 
+    prev_snap = get_entitlement_snapshot(tenant)
     updates = body.model_dump(exclude_none=True)
+    reason_text = updates.pop("reason", None)
     if "name" in updates:
         updates["name"] = updates["name"].strip()
     if "slug" in updates:
@@ -456,6 +512,24 @@ async def update_tenant_admin(
         updates["currency"] = updates["currency"].strip().upper()
     if "custom_domain" in updates:
         updates["custom_domain"] = updates["custom_domain"].strip().lower() or None
+    if "grace_ends_at" in updates and isinstance(updates["grace_ends_at"], datetime):
+        dt_val = updates["grace_ends_at"]
+        updates["grace_ends_at"] = dt_val.astimezone(timezone.utc).replace(tzinfo=None) if dt_val.tzinfo else dt_val
+
+    if any(k in updates for k in ("latitude", "longitude", "map_zoom", "google_maps_url")):
+        lat_dec, lon_dec, zoom_out, clean_url = validate_and_resolve_gps(
+            latitude=updates.pop("latitude", None),
+            longitude=updates.pop("longitude", None),
+            map_zoom=updates.pop("map_zoom", None),
+            google_maps_url=updates.pop("google_maps_url", None),
+        )
+        if lat_dec is not None and lon_dec is not None:
+            tenant.latitude = lat_dec
+            tenant.longitude = lon_dec
+        if zoom_out is not None:
+            tenant.map_zoom = zoom_out
+        if clean_url is not None:
+            tenant.google_maps_url = clean_url
 
     wa_quota = updates.pop("whatsapp_monthly_quota", None) or updates.get("monthly_whatsapp_quota")
     if wa_quota is not None:
@@ -465,9 +539,31 @@ async def update_tenant_admin(
     old_sub_status = tenant.subscription_status.value
     old_tier = tenant.subscription_tier.value
     old_active = tenant.is_active
+
+    if "subscription_tier" in updates and updates["subscription_tier"] is not None:
+        new_tier = updates.pop("subscription_tier")
+        if new_tier != tenant.subscription_tier and "max_halls" not in updates and wa_quota is None:
+            apply_tier_defaults(tenant, new_tier)
+        else:
+            tenant.subscription_tier = new_tier
+
     for field, val in updates.items():
         if hasattr(tenant, field):
             setattr(tenant, field, val)
+
+    new_snap = get_entitlement_snapshot(tenant)
+    if new_snap != prev_snap or body.reason:
+        log_platform_audit(
+            db,
+            actor_id=auth.user.id,
+            actor_email=auth.user.email,
+            target_tenant_id=tenant.id,
+            action="ADMIN_TENANT_UPDATED",
+            reason=reason_text.strip() if reason_text and reason_text.strip() else "Super Admin tenant configuration update",
+            previous_state=prev_snap,
+            new_state=new_snap,
+            request=request,
+        )
 
     if (
         tenant.subscription_status.value != old_sub_status
@@ -481,7 +577,13 @@ async def update_tenant_admin(
             status_label=tenant.subscription_status.value,
         )
     await db.commit()
-    return {"status": "UPDATED", "tenant_id": str(tenant.id), "is_active": tenant.is_active}
+    return {
+        "status": "UPDATED",
+        "tenant_id": str(tenant.id),
+        "is_active": tenant.is_active,
+        "entitlements": new_snap,
+        "location": serialize_location(tenant),
+    }
 
 
 @router.post("/admin/tenants/{tenant_id}/reset-owner-password")
@@ -748,6 +850,11 @@ async def update_platform_invoice_admin(
             tenant = (await db.execute(select(Tenant).where(Tenant.id == inv.tenant_id))).scalar_one_or_none()
             if tenant:
                 tenant.subscription_status = SubscriptionStatus.ACTIVE
+                if inv.subscription_tier and inv.subscription_tier != tenant.subscription_tier.value:
+                    try:
+                        apply_tier_defaults(tenant, SubscriptionTier(inv.subscription_tier))
+                    except ValueError:
+                        pass
     if "payment_method_code" in updates:
         inv.payment_method_code = (updates["payment_method_code"] or "").strip().upper() or None
     if "transfer_reference" in updates:
@@ -853,11 +960,15 @@ async def admin_create_tenant_hall(
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
 
-    existing_hall_count = (
-        await db.execute(select(func.count(Hall.id)).where(Hall.tenant_id == tenant.id))
-    ).scalar() or 0
-    if existing_hall_count >= 1:
-        raise HTTPException(status_code=409, detail=SINGLE_HALL_LIMIT_MSG)
+    if body.lifecycle != RecordLifecycle.ARCHIVED:
+        await enforce_hall_quota(db, tenant)
+
+    lat_dec, lon_dec, zoom_out, clean_url = validate_and_resolve_gps(
+        latitude=getattr(body, "latitude", None),
+        longitude=getattr(body, "longitude", None),
+        map_zoom=getattr(body, "map_zoom", None),
+        google_maps_url=getattr(body, "google_maps_url", None),
+    )
 
     hall = Hall(
         tenant_id=tenant.id,
@@ -872,6 +983,15 @@ async def admin_create_tenant_hall(
         combined_hall_rate_percent=body.combined_hall_rate_percent,
         cleaning_buffer_minutes=body.cleaning_buffer_minutes,
         combinable_with_hall_id=None,
+        latitude=lat_dec,
+        longitude=lon_dec,
+        map_zoom=zoom_out,
+        google_maps_url=clean_url,
+        plus_code=getattr(body, "plus_code", None),
+        city_ar=getattr(body, "city_ar", None),
+        city_en=getattr(body, "city_en", None),
+        address_ar=getattr(body, "address_ar", None),
+        address_en=getattr(body, "address_en", None),
         lifecycle=body.lifecycle,
     )
     db.add(hall)
@@ -899,5 +1019,253 @@ async def admin_create_tenant_hall(
         "full_day_price": float(hall.full_day_price) if hall.full_day_price is not None else None,
         "combined_hall_rate_percent": float(hall.combined_hall_rate_percent or 85),
         "cleaning_buffer_minutes": hall.cleaning_buffer_minutes,
+        "location": serialize_location(hall, fallback_tenant=tenant),
         "lifecycle": hall.lifecycle.value,
     }
+
+
+class PutTenantEntitlementsBody(BaseModel):
+    subscription_tier: Optional[SubscriptionTier] = None
+    subscription_status: Optional[SubscriptionStatus] = None
+    reset_to_tier_defaults: bool = False
+    billing_currency: Optional[Literal["USD", "SAR", "YER"]] = None
+    custom_monthly_price: Optional[Decimal] = Field(default=None, ge=0, allow_inf_nan=False)
+    clear_custom_monthly_price: bool = False
+    grace_ends_at: Optional[datetime] = None
+    clear_grace_ends_at: bool = False
+    quota_overrides: Optional[dict[str, Optional[int]]] = None
+    feature_overrides: Optional[dict[str, Optional[bool]]] = None
+    reason: str = Field(..., min_length=5, max_length=1000)
+
+
+_ALLOWED_QUOTA_KEYS = {"max_halls", "max_staff_users", "max_monthly_bookings", "monthly_whatsapp_quota"}
+
+
+@router.get("/admin/entitlements/catalog")
+async def get_admin_entitlements_catalog(
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+):
+    return {
+        "fx_rates": {k: float(v) for k, v in FX_RATES.items()},
+        "tiers": {
+            tier.value: {
+                "name_ar": spec["name_ar"],
+                "name_en": spec["name_en"],
+                "price_monthly_usd": float(spec["price_monthly_usd"]),
+                "prices": compute_currency_prices(spec["price_monthly_usd"]),
+                "max_halls": spec["max_halls"],
+                "max_staff_users": spec["max_staff_users"],
+                "max_monthly_bookings": spec["max_monthly_bookings"],
+                "monthly_whatsapp_quota": spec["monthly_whatsapp_quota"],
+                "features": dict(spec["features"]),
+            }
+            for tier, spec in TIER_CATALOG.items()
+        },
+        "feature_descriptions": FEATURE_DESCRIPTIONS,
+    }
+
+
+@router.get("/erp/subscription/entitlements")
+async def get_erp_subscription_entitlements(
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    return {
+        **get_entitlement_snapshot(tenant),
+        "feature_descriptions": FEATURE_DESCRIPTIONS,
+        "fx_rates": {k: float(v) for k, v in FX_RATES.items()},
+    }
+
+
+@router.get("/admin/tenants/{tenant_id}/entitlements")
+async def get_admin_tenant_entitlements(
+    tenant_id: uuid.UUID,
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    logs = (
+        await db.execute(
+            select(PlatformAuditLog)
+            .where(PlatformAuditLog.target_tenant_id == tenant.id)
+            .order_by(PlatformAuditLog.created_at.desc())
+            .limit(25)
+        )
+    ).scalars().all()
+    return {
+        **get_entitlement_snapshot(tenant),
+        "recent_audit_logs": [
+            {
+                "id": str(lg.id),
+                "actor_email": lg.actor_email,
+                "action": lg.action,
+                "reason": lg.reason,
+                "previous_state": lg.previous_state,
+                "new_state": lg.new_state,
+                "ip_address": lg.ip_address,
+                "created_at": lg.created_at.isoformat(),
+            }
+            for lg in logs
+        ],
+    }
+
+
+@router.put("/admin/tenants/{tenant_id}/entitlements")
+async def put_admin_tenant_entitlements(
+    tenant_id: uuid.UUID,
+    body: PutTenantEntitlementsBody,
+    request: Request,
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    tenant = (
+        await db.execute(select(Tenant).where(Tenant.id == tenant_id).with_for_update())
+    ).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    prev_snap = get_entitlement_snapshot(tenant)
+
+    if body.subscription_tier is not None:
+        if body.reset_to_tier_defaults or body.subscription_tier != tenant.subscription_tier:
+            apply_tier_defaults(tenant, body.subscription_tier)
+    elif body.reset_to_tier_defaults:
+        apply_tier_defaults(tenant, tenant.subscription_tier)
+
+    if body.subscription_status is not None:
+        tenant.subscription_status = body.subscription_status
+    if body.billing_currency is not None:
+        tenant.billing_currency = body.billing_currency
+    if body.clear_custom_monthly_price:
+        tenant.custom_monthly_price = None
+    elif body.custom_monthly_price is not None:
+        tenant.custom_monthly_price = body.custom_monthly_price
+    if body.clear_grace_ends_at:
+        tenant.grace_ends_at = None
+    elif body.grace_ends_at is not None:
+        g_dt = body.grace_ends_at
+        tenant.grace_ends_at = g_dt.astimezone(timezone.utc).replace(tzinfo=None) if g_dt.tzinfo else g_dt
+
+    if body.quota_overrides is not None:
+        merged_q = dict(tenant.quota_overrides or {})
+        for k, v in body.quota_overrides.items():
+            if k not in _ALLOWED_QUOTA_KEYS:
+                raise HTTPException(status_code=422, detail=f"Unsupported quota key: {k}")
+            if v is None:
+                merged_q.pop(k, None)
+            else:
+                min_v = 0 if k == "monthly_whatsapp_quota" else 1
+                if int(v) < min_v:
+                    raise HTTPException(status_code=422, detail=f"{k} override must be >= {min_v}")
+                merged_q[k] = int(v)
+        tenant.quota_overrides = merged_q
+
+    if body.feature_overrides is not None:
+        merged_f = dict(tenant.feature_overrides or {})
+        for k, v in body.feature_overrides.items():
+            if k not in FEATURE_DESCRIPTIONS:
+                raise HTTPException(status_code=422, detail=f"Unsupported feature key: {k}")
+            if v is None:
+                merged_f.pop(k, None)
+            else:
+                merged_f[k] = bool(v)
+        tenant.feature_overrides = merged_f
+
+    new_snap = get_entitlement_snapshot(tenant)
+    audit_entry = log_platform_audit(
+        db,
+        actor_id=auth.user.id,
+        actor_email=auth.user.email,
+        target_tenant_id=tenant.id,
+        action="TENANT_ENTITLEMENTS_UPDATED",
+        reason=body.reason,
+        previous_state=prev_snap,
+        new_state=new_snap,
+        request=request,
+    )
+    await db.flush()
+    await db.commit()
+    return {
+        "status": "UPDATED",
+        "audit_log_id": str(audit_entry.id),
+        "entitlements": new_snap,
+    }
+
+
+@router.get("/admin/audit-logs")
+async def list_platform_audit_logs(
+    tenant_id: Optional[uuid.UUID] = Query(default=None),
+    action: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(PlatformAuditLog)
+    if tenant_id is not None:
+        stmt = stmt.where(PlatformAuditLog.target_tenant_id == tenant_id)
+    if action and action.strip():
+        stmt = stmt.where(PlatformAuditLog.action == action.strip().upper())
+    rows = (await db.execute(stmt.order_by(PlatformAuditLog.created_at.desc()).limit(limit))).scalars().all()
+    tids = {r.target_tenant_id for r in rows if r.target_tenant_id}
+    tenants_map = (
+        {t.id: t for t in (await db.execute(select(Tenant).where(Tenant.id.in_(tids)))).scalars().all()}
+        if tids
+        else {}
+    )
+    return {
+        "items": [
+            {
+                "id": str(r.id),
+                "actor_id": str(r.actor_id) if r.actor_id else None,
+                "actor_email": r.actor_email,
+                "target_tenant_id": str(r.target_tenant_id) if r.target_tenant_id else None,
+                "target_tenant_slug": tenants_map[r.target_tenant_id].slug if r.target_tenant_id in tenants_map else None,
+                "action": r.action,
+                "reason": r.reason,
+                "previous_state": r.previous_state,
+                "new_state": r.new_state,
+                "ip_address": r.ip_address,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/admin/audit-logs/export.csv")
+async def export_platform_audit_logs_csv(
+    tenant_id: Optional[uuid.UUID] = Query(default=None),
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(PlatformAuditLog)
+    if tenant_id is not None:
+        stmt = stmt.where(PlatformAuditLog.target_tenant_id == tenant_id)
+    rows = (await db.execute(stmt.order_by(PlatformAuditLog.created_at.desc()).limit(1000))).scalars().all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "created_at", "actor_email", "target_tenant_id", "action", "reason", "ip_address"])
+    for r in rows:
+        writer.writerow([
+            str(r.id),
+            r.created_at.isoformat(),
+            r.actor_email or "",
+            str(r.target_tenant_id) if r.target_tenant_id else "",
+            r.action,
+            r.reason,
+            r.ip_address or "",
+        ])
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="platform-audit-logs.csv"'},
+    )

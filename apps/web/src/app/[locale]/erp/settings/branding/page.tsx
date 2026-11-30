@@ -10,6 +10,7 @@ import {
   Download,
   Image as ImageIcon,
   Loader2,
+  MapPin,
   Palette,
   Plus,
   RotateCcw,
@@ -21,7 +22,9 @@ import {
 } from 'lucide-react';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
-import { useDirtyFormGuard } from '@/components/navigation/NavigationHistoryProvider';
+import { EMPTY_GPS_LOCATION, GpsLocationEditor, type GpsLocationValue } from '@/components/erp/GpsLocationEditor';
+import { PublicAgendaControlPanel } from '@/components/erp/PublicAgendaControlPanel';
+import { useDirtyFormGuard, useNavigationHistory } from '@/components/navigation/NavigationHistoryProvider';
 import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { useAuthSession } from '@/components/providers/auth-provider';
@@ -30,9 +33,10 @@ import { BackButton } from '@/components/ui/BackButton';
 import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, getAccessToken, tenantPath } from '@/lib/api';
-import type { HallInfo, TenantBrandingInfo } from '@/lib/types';
+import { pulseTransitionProgress } from '@/lib/action-progress';
+import type { HallInfo, TenantBrandingInfo, VenueLocation } from '@/lib/types';
 
-type BrandingTab = 'BRANDING' | 'HERO_CONTACT' | 'HALL_MEDIA' | 'OFFERS';
+type BrandingTab = 'BRANDING' | 'HERO_CONTACT' | 'GPS_LOCATION' | 'HALL_MEDIA' | 'OFFERS' | 'PUBLIC_AGENDA';
 
 interface OfferDraft {
   id: string;
@@ -63,11 +67,27 @@ export default function TenantBrandingSettingsPage() {
   const isRtl = locale === 'ar';
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
   const { tenantSlug } = useAuthSession();
+  const { currentSearch } = useNavigationHistory();
   const { applyBranding, refreshBranding } = useTenantBranding();
   const { setTheme } = useTheme();
   const importInputRef = useRef<HTMLInputElement>(null);
 
   const [activeTab, setActiveTab] = useState<BrandingTab>('BRANDING');
+
+  useEffect(() => {
+    if (!currentSearch) return;
+    const requested = new URLSearchParams(currentSearch).get('tab');
+    if (
+      requested === 'BRANDING' ||
+      requested === 'HERO_CONTACT' ||
+      requested === 'GPS_LOCATION' ||
+      requested === 'HALL_MEDIA' ||
+      requested === 'OFFERS' ||
+      requested === 'PUBLIC_AGENDA'
+    ) {
+      setActiveTab(requested);
+    }
+  }, [currentSearch]);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isDirty, setIsDirty] = useState(false);
@@ -115,7 +135,10 @@ export default function TenantBrandingSettingsPage() {
   const [instagramUrl, setInstagramUrl] = useState('');
   const [facebookUrl, setFacebookUrl] = useState('');
 
-  // Tab 3: Hall Media
+  // Tab 3: GPS Coordinates & Maps
+  const [gpsLocation, setGpsLocation] = useState<GpsLocationValue>(EMPTY_GPS_LOCATION);
+
+  // Tab 4: Hall Media
   const [halls, setHalls] = useState<HallInfo[]>([]);
   const [hallMedia, setHallMedia] = useState<Record<string, HallMediaDraft>>({});
 
@@ -152,6 +175,7 @@ export default function TenantBrandingSettingsPage() {
       apiFetch<TenantBrandingInfo>('/api/v1/tenant/branding'),
       apiFetch<{
         meta: Record<string, unknown>;
+        location?: VenueLocation | null;
         hall_media: Record<string, { gallery_urls?: string[]; video_url?: string; amenities?: string[] }>;
         offers: Record<string, unknown>[];
       }>('/api/v1/erp/settings/storefront').catch(() => null),
@@ -175,6 +199,19 @@ export default function TenantBrandingSettingsPage() {
           const social = (m.socialLinks as Record<string, string>) || {};
           setInstagramUrl(social.instagram || '');
           setFacebookUrl(social.facebook || '');
+
+          const loc = sf.location;
+          setGpsLocation({
+            latitude: loc?.latitude != null ? String(loc.latitude) : '',
+            longitude: loc?.longitude != null ? String(loc.longitude) : '',
+            map_zoom: loc?.map_zoom != null ? String(loc.map_zoom) : '15',
+            google_maps_url: loc?.google_maps_url || '',
+            plus_code: loc?.plus_code || '',
+            city_ar: loc?.city_ar || '',
+            city_en: loc?.city_en || '',
+            address_ar: loc?.address_ar || String(m.addressAr || ''),
+            address_en: loc?.address_en || String(m.addressEn || ''),
+          });
 
           const hmDrafts: Record<string, HallMediaDraft> = {};
           for (const h of hallList) {
@@ -428,6 +465,9 @@ export default function TenantBrandingSettingsPage() {
             .filter(Boolean),
         };
       }
+      const latVal = gpsLocation.latitude.trim() === '' ? null : Number(gpsLocation.latitude);
+      const lngVal = gpsLocation.longitude.trim() === '' ? null : Number(gpsLocation.longitude);
+      const zoomVal = gpsLocation.map_zoom.trim() === '' ? 15 : Number(gpsLocation.map_zoom);
       await apiFetch('/api/v1/erp/settings/storefront', {
         method: 'PUT',
         body: {
@@ -439,8 +479,17 @@ export default function TenantBrandingSettingsPage() {
           heroVideoUrl: heroVideoUrl.trim() || null,
           contactPhone: contactPhone.trim() || null,
           whatsappNumber: whatsappNumber.trim() || null,
-          addressAr: addressAr.trim() || null,
-          addressEn: addressEn.trim() || null,
+          addressAr: gpsLocation.address_ar.trim() || addressAr.trim() || null,
+          addressEn: gpsLocation.address_en.trim() || addressEn.trim() || null,
+          latitude: Number.isFinite(latVal) ? latVal : null,
+          longitude: Number.isFinite(lngVal) ? lngVal : null,
+          map_zoom: Number.isFinite(zoomVal) ? zoomVal : 15,
+          google_maps_url: gpsLocation.google_maps_url.trim() || null,
+          plus_code: gpsLocation.plus_code.trim() || null,
+          city_ar: gpsLocation.city_ar.trim() || null,
+          city_en: gpsLocation.city_en.trim() || null,
+          address_ar: gpsLocation.address_ar.trim() || addressAr.trim() || null,
+          address_en: gpsLocation.address_en.trim() || addressEn.trim() || null,
           socialLinks: {
             ...(instagramUrl.trim() ? { instagram: instagramUrl.trim() } : {}),
             ...(facebookUrl.trim() ? { facebook: facebookUrl.trim() } : {}),
@@ -489,8 +538,10 @@ export default function TenantBrandingSettingsPage() {
   const tabs: { id: BrandingTab; ar: string; en: string }[] = [
     { id: 'BRANDING', ar: 'الثيمات والألوان والشعارات', en: 'Themes, Tokens & Logos' },
     { id: 'HERO_CONTACT', ar: 'واجهة البطل والتواصل', en: 'Hero Banner, Video & Contact' },
+    { id: 'GPS_LOCATION', ar: 'الموقع والخريطة (GPS)', en: 'GPS & Google Maps' },
     { id: 'HALL_MEDIA', ar: 'صور وفيديوهات القاعات', en: 'Hall Galleries & Videos' },
     { id: 'OFFERS', ar: 'العروض والباقات', en: 'Offers & Packages' },
+    { id: 'PUBLIC_AGENDA', ar: 'الأجندة العامة', en: 'Public Agenda' },
   ];
 
   return (
@@ -584,7 +635,14 @@ export default function TenantBrandingSettingsPage() {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setActiveTab(tb.id)}
+                onClick={() => {
+                  pulseTransitionProgress({
+                    durationMs: 220,
+                    titleAr: `فتح ${tb.ar}...`,
+                    titleEn: `Opening ${tb.en}...`,
+                  });
+                  setActiveTab(tb.id);
+                }}
                 className={`-mb-px whitespace-nowrap border-b-2 px-1 py-3 text-xs transition ${
                   active
                     ? 'border-[var(--brand-primary)] font-semibold text-slate-900 dark:text-white'
@@ -630,7 +688,13 @@ export default function TenantBrandingSettingsPage() {
                       >
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-bold">{tr(preset.labelAr, preset.labelEn)}</span>
-                          <span className="font-mono text-[10px] text-slate-400">{preset.defaultTheme}</span>
+                          <span className="text-[10px] text-slate-400">
+                            {preset.defaultTheme === 'DARK'
+                              ? tr('داكن', 'Dark')
+                              : preset.defaultTheme === 'LIGHT'
+                                ? tr('فاتح', 'Light')
+                                : tr('تلقائي', 'System')}
+                          </span>
                         </div>
                         <div className="flex items-center gap-1.5">
                           <span className="h-4 w-4 rounded-full border border-slate-400/40" style={{ backgroundColor: preset.primaryColor }} />
@@ -1094,6 +1158,43 @@ export default function TenantBrandingSettingsPage() {
               {tr('حفظ العروض والباقات', 'Save Offers & Packages')}
             </button>
           </SpotlightCard>
+        )}
+
+        {activeTab === 'GPS_LOCATION' && (
+          <SpotlightCard className="space-y-4 text-start">
+            <div className="flex items-center gap-2 font-bold">
+              <MapPin className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
+              <span>{tr('موقع المنشأة وإحداثيات خرائط جوجل (GPS)', 'Venue Location & Google Maps Pin')}</span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {tr(
+                'ستظهر الخريطة التفاعلية وزر الاتجاهات على الصفحة العامة للقاعة ليسهل على العملاء والضيوف الوصول.',
+                'Your interactive Google Maps embed and Directions button appear directly on your public venue storefront.'
+              )}
+            </p>
+            <GpsLocationEditor
+              locale={locale}
+              value={gpsLocation}
+              onChange={(next) => {
+                setGpsLocation(next);
+                if (next.address_ar !== addressAr) setAddressAr(next.address_ar);
+                if (next.address_en !== addressEn) setAddressEn(next.address_en);
+                setIsDirty(true);
+              }}
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => handleSaveStorefront()}
+              className="min-h-[44px] w-full rounded-xl bg-[var(--brand-primary,#D4AF37)] text-sm font-bold text-slate-950 disabled:opacity-50"
+            >
+              {tr('حفظ إحداثيات الموقع والخريطة', 'Save GPS Location & Google Maps')}
+            </button>
+          </SpotlightCard>
+        )}
+
+        {activeTab === 'PUBLIC_AGENDA' && (
+          <PublicAgendaControlPanel locale={locale} />
         )}
       </main>
       <ConfirmActionModal

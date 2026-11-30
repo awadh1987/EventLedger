@@ -20,8 +20,27 @@ from app.models.events import Event, EventMessage, EventStatus
 from app.models.events_extensions import NotificationLog
 from app.models.tenant import PlatformCommunicationSettings, Tenant, TenantCommunicationSettings
 from app.models.users import StaffProfile, StaffRole, User, UserType
+from app.services.entitlement_service import check_and_consume_whatsapp_quota
+from app.services.hold_policy_service import HoldPolicyService
 
 MENTION_PATTERN = re.compile(r"@(Kitchen|Finance|Ops|Security|Sales)\b", re.IGNORECASE)
+_OTP_PHRASE_RE = re.compile(r"((?:OTP|code|رمز[^\n:]{0,25})[:\s]+)(\d{4,8})", re.IGNORECASE)
+_DIGITS_OTP_RE = re.compile(r"\b\d{4,8}\b")
+
+
+def redact_sensitive_log_content(
+    content: str,
+    template_key: Optional[str] = None,
+    category: Optional[str] = None,
+) -> str:
+    if not content:
+        return content
+    tpl = (template_key or "").strip().upper()
+    cat = (category or "").strip().upper()
+    out = _OTP_PHRASE_RE.sub(r"\1••••••", content)
+    if cat == "AUTH_SECURITY" or tpl.startswith("AUTH_"):
+        out = _DIGITS_OTP_RE.sub("••••••", out)
+    return out
 
 
 class _SafeFormatDict(dict):
@@ -51,11 +70,11 @@ DEFAULT_TENANT_TEMPLATES: dict[str, dict[str, str]] = {
         "title_en": "Provisional Hold Created · {event_code}",
         "body_ar": (
             "تم تسجيل حجزك رقم {event_code} في {venue_name} ({hall_name}) بتاريخ {start_time}.\n"
-            "الإجمالي: {total_amount} {currency}. صلاحية الحجز المؤقت 12 ساعة حتى سداد دفعة التأكيد."
+            "الإجمالي: {total_amount} {currency}. صلاحية الحجز المؤقت {hold_hours} ساعة حتى سداد دفعة التأكيد."
         ),
         "body_en": (
-            "Your booking {event_code} at {venue_name} ({hall_name}) on {start_time} is reserved on a 48-hour hold.\n"
-            "Total: {total_amount} {currency}. Please upload your deposit receipt within 12 hours."
+            "Your booking {event_code} at {venue_name} ({hall_name}) on {start_time} is reserved on a {hold_hours}-hour provisional hold.\n"
+            "Total: {total_amount} {currency}. Please upload your deposit receipt within {hold_hours} hours."
         ),
     },
     "BOOKING_CREATED_STAFF": {
@@ -93,20 +112,20 @@ DEFAULT_TENANT_TEMPLATES: dict[str, dict[str, str]] = {
         "body_en": "Your password reset code for {brand_name} is: {otp_code} (valid for 5 minutes).",
     },
     "HOLD_REMINDER_48H": {
-        "label_ar": "تذكير مهلة الـ 12 ساعة",
-        "label_en": "12h Provisional Hold Reminder",
+        "label_ar": "تذكير مهلة الحجز المؤقت",
+        "label_en": "Provisional Hold Reminder",
         "title_ar": "تذكير مهلة تثبيت الحجز · {event_code}",
-        "title_en": "12h Hold Reminder · {event_code}",
-        "body_ar": "تنبيه: يرجى سداد ورفع إيصال دفعة التأكيد للحجز {event_code} قبل انتهاء مهلة الـ 12 ساعة.",
-        "body_en": "Reminder: Please settle and upload your confirmation deposit receipt for {event_code} before the 12-hour hold expires.",
+        "title_en": "{hold_hours}h Hold Reminder · {event_code}",
+        "body_ar": "تنبيه: يرجى سداد ورفع إيصال دفعة التأكيد للحجز {event_code} قبل انتهاء مهلة الـ {hold_hours} ساعة.",
+        "body_en": "Reminder: Please settle and upload your confirmation deposit receipt for {event_code} before the {hold_hours}-hour hold expires.",
     },
     "HOLD_EXPIRED_48H": {
-        "label_ar": "انتهاء مهلة الـ 12 ساعة",
-        "label_en": "12h Provisional Hold Expired",
+        "label_ar": "انتهاء مهلة الحجز المؤقت",
+        "label_en": "Provisional Hold Expired",
         "title_ar": "انتهاء مهلة الحجز المؤقت · {event_code}",
         "title_en": "Provisional Hold Expired · {event_code}",
-        "body_ar": "تم إلغاء الحجز المؤقت {event_code} تلقائياً لانتهاء مهلة الـ 12 ساعة دون سداد دفعة التأكيد.",
-        "body_en": "Provisional hold {event_code} expired automatically after 12 hours without deposit settlement.",
+        "body_ar": "تم إلغاء الحجز المؤقت {event_code} تلقائياً لانتهاء مهلة الـ {hold_hours} ساعة دون سداد دفعة التأكيد.",
+        "body_en": "Provisional hold {event_code} expired automatically after {hold_hours} hours without deposit settlement.",
     },
     "PAYMENT_RECEIPT_UPLOADED": {
         "label_ar": "رفع إيصال دفع للمراجعة",
@@ -515,6 +534,10 @@ class CommsService:
 
     @staticmethod
     def serialize_log(r: NotificationLog, tenant_slug: Optional[str] = None) -> dict:
+        cat = getattr(r, "category", None)
+        tpl = getattr(r, "template_key", None)
+        is_auth = (str(cat or "").upper() == "AUTH_SECURITY") or str(tpl or "").upper().startswith("AUTH_")
+        safe_content = redact_sensitive_log_content(r.content or "", template_key=tpl, category=cat)
         return {
             "id": str(r.id),
             "tenant_id": str(r.tenant_id) if r.tenant_id else None,
@@ -526,18 +549,24 @@ class CommsService:
             "sender_address": getattr(r, "sender_address", None),
             "channel": r.channel,
             "category": r.category,
-            "template_key": getattr(r, "template_key", None),
+            "template_key": tpl,
             "subject": getattr(r, "subject", None),
             "title": r.title,
-            "content": r.content,
+            "content": safe_content,
             "delivery_status": r.delivery_status,
             "provider_message_id": r.provider_message_id,
             "error_detail": getattr(r, "error_detail", None),
             "retry_count": int(getattr(r, "retry_count", 0) or 0),
             "last_attempt_at": r.last_attempt_at.isoformat() if getattr(r, "last_attempt_at", None) else None,
-            "whatsapp_url": CommsService.build_whatsapp_deep_link(r.recipient_address, r.content)
-            if r.channel == "WHATSAPP" and r.recipient_address
-            else None,
+            "whatsapp_url": (
+                None
+                if is_auth
+                else (
+                    CommsService.build_whatsapp_deep_link(r.recipient_address, safe_content)
+                    if r.channel == "WHATSAPP" and r.recipient_address
+                    else None
+                )
+            ),
             "is_read": bool(r.is_read),
             "created_at": r.created_at.isoformat(),
         }
@@ -622,6 +651,16 @@ class CommsService:
         if not digits:
             return ("FAILED", None, sender_number, "Recipient WhatsApp phone number is missing or invalid")
 
+        if scope == "TENANT" and tenant is not None:
+            allowed, used, limit = check_and_consume_whatsapp_quota(tenant, increment=True)
+            if not allowed:
+                return (
+                    "QUOTA_EXCEEDED",
+                    None,
+                    sender_number,
+                    f"Monthly WhatsApp quota reached ({used}/{limit})",
+                )
+
         has_live_creds = bool(token and (phone_number_id if provider == "META_CLOUD_API" else api_url))
         if not has_live_creds:
             return ("SIMULATED_FALLBACK", f"sim-wa-{uuid.uuid4().hex[:12]}", sender_number, None)
@@ -653,8 +692,6 @@ class CommsService:
                     msg_id = ((data.get("messages") or [{}])[0]).get("id") or data.get("id") or data.get("sid")
                 except Exception:
                     msg_id = None
-                if tenant is not None:
-                    tenant.whatsapp_used_this_month = (tenant.whatsapp_used_this_month or 0) + 1
                 return ("SENT", str(msg_id or f"wa-{uuid.uuid4().hex[:10]}"), sender_number, None)
             return ("FAILED", None, sender_number, f"Provider HTTP {resp.status_code}: {resp.text[:250]}")
         except Exception as exc:
@@ -908,7 +945,10 @@ class CommsService:
             ch = "IN_APP"
             sender_address = _localized_name(tenant.name if tenant else None, locale)
 
+        stored_content = redact_sensitive_log_content(content, template_key=template_key, category=category)
+
         if existing_log is not None:
+            existing_log.content = stored_content
             existing_log.sender_address = sender_address
             existing_log.delivery_status = delivery_status
             existing_log.provider_message_id = provider_id
@@ -930,7 +970,7 @@ class CommsService:
             template_key=template_key,
             subject=subject[:250] if subject else None,
             title=title[:250],
-            content=content,
+            content=stored_content,
             delivery_status=delivery_status,
             provider_message_id=provider_id,
             error_detail=error_detail,
@@ -1338,6 +1378,7 @@ class CommsService:
             )
 
         if triggers.get("booking_created_client", True):
+            hold_hours = int(HoldPolicyService.get_policy(tenant)["hold_window_hours"])
             cl_title, cl_body = CommsService._render_template(
                 t_cfg.templates_json,
                 "BOOKING_CREATED_CLIENT",
@@ -1353,6 +1394,7 @@ class CommsService:
                     "start_time": start_str,
                     "total_amount": total_str,
                     "currency": tenant.currency,
+                    "hold_hours": hold_hours,
                 },
             )
             await CommsService.notify_and_whatsapp(
@@ -1740,11 +1782,7 @@ class CommsService:
         reminded_holds = 0
         reminded_events = 0
 
-        hold_hours = (
-            int((tenant.settings or {}).get("holdExpiryHours", 12) or 12)
-            if isinstance(tenant.settings, dict)
-            else 12
-        )
+        hold_hours = int(HoldPolicyService.get_policy(tenant)["hold_window_hours"])
         reminder_threshold_hours = max(1.0, float(hold_hours) * 0.5)
         holds = (
             await db.execute(

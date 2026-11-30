@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { SafeVenueImage, SafeVenueVideo } from "@/components/ui/SafeMedia";
 import { apiFetch } from "@/lib/api";
+import { classifyMediaType, isValidMediaReference, resolveMediaUrl, toYoutubeEmbedUrl } from "@/lib/media";
 import { resolveTenantSlug } from "@/lib/tenant-slug";
 
 type MediaItem = {
@@ -24,11 +26,6 @@ type HallMediaEntry = {
   };
 };
 
-function toYoutubeEmbed(url: string): string {
-  const match = url.match(/(?:v=|youtu\.be\/|embed\/)([A-Za-z0-9_-]{6,})/);
-  return match ? `https://www.youtube.com/embed/${match[1]}` : url;
-}
-
 export default function HallMediaShowcase({
   locale = "ar",
   tenantSlug,
@@ -49,15 +46,32 @@ export default function HallMediaShowcase({
     }>("/api/v1/public/venue/media", { skipAuth: true }, slug)
       .then((data) => {
         if (!data) return;
-        setLogoUrl(data.profile_media?.logo_dark_url || data.profile_media?.logo_light_url || null);
+        const rawLogo = data.profile_media?.logo_dark_url || data.profile_media?.logo_light_url || null;
+        setLogoUrl(isValidMediaReference(rawLogo) ? resolveMediaUrl(rawLogo) : null);
         setHalls(data.halls || []);
       })
-      .catch(() => {});
+      .catch(() => { });
   }, [tenantSlug]);
+
+  const sanitizedHalls = halls.map((hall) => {
+    const rawCover = hall.media?.cover_image_url;
+    const cover =
+      isValidMediaReference(rawCover) && classifyMediaType(rawCover, "image") === "image"
+        ? resolveMediaUrl(rawCover)
+        : null;
+    const items = (hall.media?.items || [])
+      .filter((item) => isValidMediaReference(item?.url))
+      .map((item) => ({
+        ...item,
+        url: resolveMediaUrl(item.url) || item.url,
+        media_type: classifyMediaType(item.url, item.media_type),
+      }));
+    return { ...hall, safeCover: cover, safeItems: items };
+  });
 
   const hasAnyMedia =
     Boolean(logoUrl) ||
-    halls.some((h) => h.media?.cover_image_url || (h.media?.items && h.media.items.length > 0));
+    sanitizedHalls.some((h) => Boolean(h.safeCover) || h.safeItems.length > 0);
 
   if (!hasAnyMedia) return null;
 
@@ -65,11 +79,12 @@ export default function HallMediaShowcase({
     <section className="mx-auto max-w-6xl space-y-8 px-4 py-12" dir={isRtl ? "rtl" : "ltr"}>
       <div className="flex items-center gap-4 border-b border-slate-200 pb-4 dark:border-amber-500/30">
         {logoUrl && (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
+          <SafeVenueImage
             src={logoUrl}
             alt="Venue Logo"
+            locale={locale}
             className="h-16 w-16 rounded-full border-2 border-[var(--brand-primary,#D4AF37)] object-cover"
+            fallbackClassName="hidden"
           />
         )}
         <div className="text-start">
@@ -86,22 +101,22 @@ export default function HallMediaShowcase({
       </div>
 
       <div className="grid gap-8 md:grid-cols-2">
-        {halls.map((hall) => {
-          const items = hall.media?.items || [];
-          if (!hall.media?.cover_image_url && items.length === 0) return null;
-          const hallTitle = isRtl ? hall.name_ar || hall.name : hall.name || hall.name_ar;
+        {sanitizedHalls.map((hall) => {
+          if (!hall.safeCover && hall.safeItems.length === 0) return null;
+          const hallTitle = (isRtl ? hall.name_ar || hall.name : hall.name || hall.name_ar) || tr("قاعة", "Hall");
           const hallAlt = isRtl ? hall.name : hall.name_ar;
           return (
             <div
               key={hall.id}
               className="overflow-hidden rounded-2xl border border-slate-200 bg-white text-start shadow-sm dark:border-amber-500/25 dark:bg-slate-900/90"
             >
-              {hall.media?.cover_image_url && (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={hall.media.cover_image_url}
+              {hall.safeCover && (
+                <SafeVenueImage
+                  src={hall.safeCover}
                   alt={hallTitle}
+                  locale={locale}
                   className="h-60 w-full object-cover"
+                  fallbackClassName="flex h-60 w-full items-center justify-center bg-slate-900 text-slate-400"
                 />
               )}
               <div className="space-y-4 p-5">
@@ -114,7 +129,7 @@ export default function HallMediaShowcase({
                   )}
                 </div>
                 <div className="grid grid-cols-2 gap-3">
-                  {items.map((item, idx) => {
+                  {hall.safeItems.map((item, idx) => {
                     const caption = isRtl ? item.caption_ar || item.caption_en : item.caption_en || item.caption_ar;
                     return (
                       <div
@@ -122,20 +137,27 @@ export default function HallMediaShowcase({
                         className="overflow-hidden rounded-xl border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950"
                       >
                         {item.media_type === "video" ? (
-                          <video src={item.url} controls className="h-40 w-full object-cover" />
+                          <SafeVenueVideo
+                            src={item.url}
+                            poster={hall.safeCover}
+                            title={caption || hallTitle}
+                            locale={locale}
+                            className="h-40 w-full object-cover"
+                          />
                         ) : item.media_type === "youtube" ? (
                           <iframe
-                            src={toYoutubeEmbed(item.url)}
+                            src={toYoutubeEmbedUrl(item.url)}
                             title={caption || "Hall Video"}
                             className="h-40 w-full"
                             allowFullScreen
                           />
                         ) : (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
+                          <SafeVenueImage
                             src={item.url}
                             alt={caption || hallTitle}
+                            locale={locale}
                             className="h-40 w-full object-cover"
+                            fallbackClassName="flex h-40 w-full items-center justify-center bg-slate-900 text-slate-400"
                           />
                         )}
                       </div>

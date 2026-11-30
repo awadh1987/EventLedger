@@ -21,6 +21,12 @@ from app.models.governance import (
 )
 from app.models.tenant import SubscriptionStatus, SubscriptionTier, Tenant
 from app.models.users import ClientCategory, ClientProfile, StaffRole, User, UserType
+from app.services.entitlement_service import (
+    apply_tier_defaults,
+    get_entitlement_snapshot,
+    has_feature,
+    log_platform_audit,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["Tiered Governance & Identity Change Approvals"])
 
@@ -391,6 +397,7 @@ async def resolve_governance_change_request(
             t = (await db.execute(select(Tenant).where(Tenant.id == req.target_entity_id))).scalar_one_or_none()
             if not t:
                 raise HTTPException(status_code=404, detail="Target tenant not found")
+            prev_snap = get_entitlement_snapshot(t)
             if "name" in pv and pv["name"]:
                 t.name = str(pv["name"]).strip()
             if "slug" in pv and pv["slug"]:
@@ -402,22 +409,46 @@ async def resolve_governance_change_request(
                     if dup:
                         raise HTTPException(status_code=409, detail="Tenant slug already in use")
                     t.slug = clean_s
-            if "custom_domain" in pv:
-                t.custom_domain = str(pv["custom_domain"]).strip().lower() or None if pv["custom_domain"] else None
             if "currency" in pv and pv["currency"]:
                 t.currency = str(pv["currency"]).strip().upper()
             if "tax_rate" in pv and pv["tax_rate"] is not None:
                 t.tax_rate = Decimal(str(pv["tax_rate"]))
             if "subscription_tier" in pv and pv["subscription_tier"]:
-                t.subscription_tier = SubscriptionTier(pv["subscription_tier"])
+                apply_tier_defaults(t, SubscriptionTier(pv["subscription_tier"]))
             if "subscription_status" in pv and pv["subscription_status"]:
                 t.subscription_status = SubscriptionStatus(pv["subscription_status"])
+            if "custom_domain" in pv:
+                new_dom = str(pv["custom_domain"]).strip().lower() or None if pv["custom_domain"] else None
+                if new_dom and not has_feature(t, "custom_domain"):
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "code": "FEATURE_NOT_IN_PLAN",
+                            "feature": "custom_domain",
+                            "message": "Custom domain requires Enterprise plan or Super Admin override",
+                        },
+                    )
+                t.custom_domain = new_dom
             if "max_halls" in pv and pv["max_halls"] is not None:
                 t.max_halls = int(pv["max_halls"])
             if "monthly_whatsapp_quota" in pv and pv["monthly_whatsapp_quota"] is not None:
                 q_val = int(pv["monthly_whatsapp_quota"])
                 t.monthly_whatsapp_quota = q_val
                 t.settings = {**(t.settings or {}), "whatsapp_monthly_quota": q_val}
+            log_platform_audit(
+                db,
+                actor_id=auth.user.id,
+                actor_email=auth.user.email,
+                target_tenant_id=t.id,
+                action=(
+                    "SUBSCRIPTION_UPGRADE_APPROVED"
+                    if "subscription_tier" in pv
+                    else "GOVERNANCE_TENANT_CHANGE_APPROVED"
+                ),
+                reason=body.remarks.strip() if body.remarks else (req.request_title or "Approved via Super Admin governance"),
+                previous_state=prev_snap,
+                new_state=get_entitlement_snapshot(t),
+            )
 
     req.status = body.decision
     req.reviewer_id = auth.user.id

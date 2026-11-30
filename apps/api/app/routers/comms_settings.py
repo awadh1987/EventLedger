@@ -334,6 +334,11 @@ async def retry_tenant_comms_log(
     ).scalar_one_or_none()
     if not row:
         raise HTTPException(status_code=404, detail="Communication log not found in tenant")
+    if row.category == "AUTH_SECURITY" or (row.template_key or "").upper().startswith("AUTH_"):
+        raise HTTPException(
+            status_code=400,
+            detail="Authentication and OTP security messages cannot be retried; request a new verification code instead.",
+        )
     updated = await CommsService.retry_log(db, row)
     db.add(
         AuditLog(
@@ -466,6 +471,11 @@ async def retry_platform_comms_log_admin(
     row = (await db.execute(select(NotificationLog).where(NotificationLog.id == log_id))).scalar_one_or_none()
     if not row:
         raise HTTPException(status_code=404, detail="Communication log not found")
+    if row.category == "AUTH_SECURITY" or (row.template_key or "").upper().startswith("AUTH_"):
+        raise HTTPException(
+            status_code=400,
+            detail="Authentication and OTP security messages cannot be retried; request a new verification code instead.",
+        )
     updated = await CommsService.retry_log(db, row)
     await db.commit()
     await db.refresh(updated)

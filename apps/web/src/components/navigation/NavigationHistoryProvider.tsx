@@ -242,6 +242,30 @@ export function NavigationHistoryProvider({ children }: { children: React.ReactN
   const relCurrent = pathname.replace(/^\/(?:ar|en)(?:\/t\/[a-z0-9-]+)?/i, '') || '/';
   const canGoBack = Boolean(previousPath) || (relCurrent !== '/' && relCurrent !== '');
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const win = window as unknown as Window & { __elHandleAndroidBack?: () => boolean };
+    win.__elHandleAndroidBack = (): boolean => {
+      const closeEv = new CustomEvent('el:close-top-layer', { cancelable: true });
+      window.dispatchEvent(closeEv);
+      if (closeEv.defaultPrevented) {
+        return true;
+      }
+      if (mobileDrawerOpen) {
+        setMobileDrawerOpen(false);
+        return true;
+      }
+      if (canGoBack) {
+        goBack();
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete win.__elHandleAndroidBack;
+    };
+  }, [canGoBack, goBack, mobileDrawerOpen]);
+
   const value = useMemo<NavigationHistoryContextValue>(
     () => ({
       stack,

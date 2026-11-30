@@ -1,4 +1,6 @@
 import { beginActionProgress } from './action-progress';
+import type { AuthUser, PortalRealm } from './types';
+
 const TOKEN_KEY = 'el_access_token';
 const ALT_TOKEN_KEY = 'eventledger_token';
 const SLUG_KEY = 'el_tenant_slug';
@@ -6,6 +8,143 @@ const ALT_SLUG_KEY = 'eventledger_tenant_slug';
 const USER_KEY = 'el_auth_user';
 const ALT_USER_KEY = 'eventledger_user';
 const NATIVE_WS_KEY = 'el_native_workspace';
+const SESSION_PREFIX = 'el_session:';
+
+export interface StoredSession {
+  token: string;
+  user: AuthUser;
+  realm: PortalRealm;
+  tenantSlug: string;
+}
+
+export function deriveUserRealm(user: Pick<AuthUser, 'user_type' | 'realm'> | null | undefined): PortalRealm {
+  if (user?.realm === 'PLATFORM' || user?.realm === 'STAFF' || user?.realm === 'CLIENT') {
+    return user.realm;
+  }
+  if (user?.user_type === 'SUPER_ADMIN') return 'PLATFORM';
+  if (user?.user_type === 'INTERNAL_STAFF') return 'STAFF';
+  return 'CLIENT';
+}
+
+export function resolveRouteRealm(pathnameOverride?: string): PortalRealm | null {
+  const p = pathnameOverride ?? (typeof window !== 'undefined' ? window.location.pathname : '');
+  const rel = (p || '').replace(/^\/(?:ar|en)(?:\/t\/[a-z0-9-]+)?/i, '') || '/';
+  if (rel.startsWith('/admin')) return 'PLATFORM';
+  if (rel.startsWith('/erp') || rel.startsWith('/gate') || rel.startsWith('/staff-login')) return 'STAFF';
+  if (rel.startsWith('/portal') || rel.startsWith('/login')) return 'CLIENT';
+  return null;
+}
+
+function sessionStorageKey(scopeSlug: string | null | undefined, realm: PortalRealm): string {
+  const scope = realm === 'PLATFORM' ? 'platform' : (scopeSlug || '').trim().toLowerCase() || 'default';
+  return `${SESSION_PREFIX}${scope}:${realm}`;
+}
+
+function migrateLegacySessionOnce(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const legacyToken = localStorage.getItem(TOKEN_KEY) || localStorage.getItem(ALT_TOKEN_KEY);
+    const legacyUserRaw = localStorage.getItem(USER_KEY) || localStorage.getItem(ALT_USER_KEY);
+    if (legacyToken && legacyUserRaw) {
+      const parsed = JSON.parse(legacyUserRaw) as AuthUser;
+      const realm = deriveUserRealm(parsed);
+      const slug =
+        realm === 'PLATFORM'
+          ? 'platform'
+          : (parsed.tenant_slug || localStorage.getItem(SLUG_KEY) || localStorage.getItem(ALT_SLUG_KEY) || '').toLowerCase();
+      if (realm === 'PLATFORM' || slug) {
+        const key = sessionStorageKey(slug, realm);
+        if (!localStorage.getItem(key)) {
+          localStorage.setItem(
+            key,
+            JSON.stringify({
+              token: legacyToken,
+              user: { ...parsed, realm },
+              realm,
+              tenantSlug: realm === 'PLATFORM' ? '' : slug,
+            } satisfies StoredSession)
+          );
+        }
+      }
+    }
+    if (legacyToken || legacyUserRaw) {
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(ALT_TOKEN_KEY);
+      localStorage.removeItem(USER_KEY);
+      localStorage.removeItem(ALT_USER_KEY);
+    }
+  } catch {
+    // ignore migration parse failure
+  }
+}
+
+function readPartitionedSession(scopeSlug: string | null | undefined, realm: PortalRealm): StoredSession | null {
+  if (typeof window === 'undefined') return null;
+  migrateLegacySessionOnce();
+  if (realm !== 'PLATFORM' && !(scopeSlug || '').trim()) return null;
+  try {
+    const raw = localStorage.getItem(sessionStorageKey(scopeSlug, realm));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredSession;
+    if (!parsed?.token || !parsed?.user) return null;
+    return {
+      ...parsed,
+      realm: parsed.realm || realm,
+      tenantSlug: parsed.tenantSlug || parsed.user.tenant_slug || '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writePartitionedSession(token: string, user: AuthUser, slug?: string | null): StoredSession {
+  const realm = deriveUserRealm(user);
+  const resolvedSlug =
+    realm === 'PLATFORM'
+      ? ''
+      : (slug || user.tenant_slug || getExplicitTenantSlugFromLocation() || getTenantSlug() || '').trim().toLowerCase();
+  const normalizedUser: AuthUser = {
+    ...user,
+    realm,
+    tenant_slug: realm === 'PLATFORM' ? null : resolvedSlug || user.tenant_slug || null,
+  };
+  const payload: StoredSession = {
+    token,
+    user: normalizedUser,
+    realm,
+    tenantSlug: resolvedSlug,
+  };
+  if (typeof window !== 'undefined') {
+    migrateLegacySessionOnce();
+    localStorage.setItem(sessionStorageKey(resolvedSlug, realm), JSON.stringify(payload));
+    if (realm !== 'PLATFORM' && resolvedSlug) {
+      setTenantSlug(resolvedSlug);
+    } else if (realm === 'PLATFORM') {
+      setTenantSlug(null);
+    }
+  }
+  return payload;
+}
+
+export function hasSessionForContext(slug: string | null | undefined, realm: PortalRealm): boolean {
+  return Boolean(readPartitionedSession(slug, realm));
+}
+
+export function hasAnyPartitionedSession(): boolean {
+  if (typeof window === 'undefined') return false;
+  migrateLegacySessionOnce();
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(SESSION_PREFIX) && localStorage.getItem(k)) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
 
 export function formatApiErrorDetail(detail: unknown, fallback = 'Request failed'): string {
   if (typeof detail === 'string') {
@@ -121,9 +260,19 @@ export function getApiOrigin(): string {
     const custom = localStorage.getItem('eventledger_api_base_url');
     if (custom) return custom.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
   }
-  return (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000')
-    .replace(/\/api\/v1\/?$/, '')
-    .replace(/\/+$/, '');
+  const envOrigin = (process.env.NEXT_PUBLIC_API_URL || '').trim();
+  if (envOrigin) {
+    return envOrigin.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
+  }
+  if (isNativeRuntime()) {
+    const rootDomain = (process.env.NEXT_PUBLIC_ROOT_DOMAIN || 'events-ye.services')
+      .replace(/^https?:\/\//i, '')
+      .split('/')[0]
+      .split(':')[0]
+      .trim() || 'events-ye.services';
+    return `https://${rootDomain}`;
+  }
+  return 'http://localhost:8000';
 }
 
 export function getApiBaseUrl(): string {
@@ -178,17 +327,6 @@ export function getTenantSlug(): string | null {
     if (/^\/(?:(?:ar|en)\/)?admin(?:\/|$)/i.test(pathname)) {
       return null;
     }
-    try {
-      const rawUser = localStorage.getItem(USER_KEY) || localStorage.getItem(ALT_USER_KEY);
-      if (rawUser) {
-        const parsed = JSON.parse(rawUser) as { user_type?: string };
-        if (parsed?.user_type === 'SUPER_ADMIN') {
-          return null;
-        }
-      }
-    } catch {
-      // ignore storage parse failure
-    }
     if (/^\/(?:(?:ar|en)\/)?(?:saas-portal|onboarding)(?:\/|$)/i.test(pathname)) {
       return localStorage.getItem(SLUG_KEY)?.toLowerCase() || localStorage.getItem(ALT_SLUG_KEY)?.toLowerCase() || null;
     }
@@ -216,19 +354,82 @@ export function setTenantSlug(slug: string | null): void {
   }
 }
 
-export function getAccessToken(): string | null {
+export function getActiveSession(
+  explicitSlug?: string | null,
+  realmOverride?: PortalRealm | null,
+  pathnameOverride?: string
+): StoredSession | null {
   if (typeof window === 'undefined') return null;
-  return localStorage.getItem(TOKEN_KEY) || localStorage.getItem(ALT_TOKEN_KEY);
+  const p = pathnameOverride ?? window.location.pathname ?? '/';
+  const routeRealm = realmOverride ?? resolveRouteRealm(p);
+  const pathOrHostSlug = getExplicitTenantSlugFromLocation(p);
+  const resolvedSlug = (explicitSlug ?? pathOrHostSlug ?? getTenantSlug() ?? '').trim().toLowerCase();
+
+  if (routeRealm === 'PLATFORM') {
+    return readPartitionedSession('platform', 'PLATFORM');
+  }
+  if (routeRealm === 'STAFF') {
+    if (!resolvedSlug) return null;
+    return readPartitionedSession(resolvedSlug, 'STAFF');
+  }
+  if (routeRealm === 'CLIENT') {
+    if (!resolvedSlug) return null;
+    return readPartitionedSession(resolvedSlug, 'CLIENT');
+  }
+
+  // Non-realm-pinned routes: saas-portal, onboarding, public /, /venue
+  const rel = p.replace(/^\/(?:ar|en)(?:\/t\/[a-z0-9-]+)?/i, '') || '/';
+  if (rel.startsWith('/saas-portal') || rel.startsWith('/onboarding')) {
+    if (pathOrHostSlug) {
+      return readPartitionedSession(pathOrHostSlug, 'STAFF');
+    }
+    const plat = readPartitionedSession('platform', 'PLATFORM');
+    if (plat) return plat;
+    const saved = (localStorage.getItem(SLUG_KEY) || localStorage.getItem(ALT_SLUG_KEY) || '').trim().toLowerCase();
+    return saved ? readPartitionedSession(saved, 'STAFF') : null;
+  }
+
+  if (pathOrHostSlug) {
+    return readPartitionedSession(pathOrHostSlug, 'CLIENT') || readPartitionedSession(pathOrHostSlug, 'STAFF');
+  }
+
+  if (isApexOrLocalPlatformHost()) {
+    return readPartitionedSession('platform', 'PLATFORM');
+  }
+
+  return null;
 }
 
-export function setAccessToken(token: string | null): void {
+export function getAccessToken(
+  explicitSlug?: string | null,
+  realmOverride?: PortalRealm | null,
+  pathnameOverride?: string
+): string | null {
+  return getActiveSession(explicitSlug, realmOverride, pathnameOverride)?.token ?? null;
+}
+
+export function setAccessToken(
+  token: string | null,
+  user?: AuthUser | null,
+  slug?: string | null,
+  realmOverride?: PortalRealm | null
+): void {
   if (typeof window === 'undefined') return;
-  if (token) {
-    localStorage.setItem(TOKEN_KEY, token);
-    localStorage.setItem(ALT_TOKEN_KEY, token);
-  } else {
+  if (token && user) {
+    writePartitionedSession(token, user, slug);
+    return;
+  }
+  if (!token) {
+    const active = getActiveSession(slug, realmOverride);
+    const targetRealm = realmOverride ?? active?.realm ?? resolveRouteRealm();
+    const targetSlug = slug ?? active?.tenantSlug ?? getExplicitTenantSlugFromLocation() ?? getTenantSlug();
+    if (targetRealm) {
+      localStorage.removeItem(sessionStorageKey(targetSlug, targetRealm));
+    }
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(ALT_TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+    localStorage.removeItem(ALT_USER_KEY);
   }
 }
 
@@ -240,15 +441,41 @@ export function isProtectedAppPath(pathname: string): boolean {
   return PROTECTED_APP_PATH_RE.test(bare);
 }
 
-export function clearAuthStorage(keepSlug?: string | null): void {
+export function clearAuthStorage(
+  keepSlug?: string | null,
+  opts?: { clearAll?: boolean; realm?: PortalRealm | null; targetSlug?: string | null }
+): void {
   if (typeof window === 'undefined') return;
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(ALT_TOKEN_KEY);
   localStorage.removeItem(USER_KEY);
   localStorage.removeItem(ALT_USER_KEY);
-  localStorage.removeItem('el_gate_offline_manifest');
-  localStorage.removeItem('el_gate_offline_queue');
   localStorage.removeItem('el_client_avatar');
+
+  if (opts?.clearAll) {
+    const keysToDelete: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith(SESSION_PREFIX) || k.startsWith('el_gate_offline_'))) {
+        keysToDelete.push(k);
+      }
+    }
+    for (const k of keysToDelete) localStorage.removeItem(k);
+  } else {
+    const active = getActiveSession(opts?.targetSlug, opts?.realm);
+    const targetRealm = opts?.realm ?? active?.realm ?? resolveRouteRealm();
+    const targetSlug = opts?.targetSlug ?? active?.tenantSlug ?? getExplicitTenantSlugFromLocation() ?? getTenantSlug();
+    if (targetRealm) {
+      localStorage.removeItem(sessionStorageKey(targetSlug, targetRealm));
+    }
+    if (targetRealm === 'STAFF' && targetSlug) {
+      localStorage.removeItem(`el_gate_offline_manifest:${targetSlug}`);
+      localStorage.removeItem(`el_gate_offline_queue:${targetSlug}`);
+    }
+    localStorage.removeItem('el_gate_offline_manifest');
+    localStorage.removeItem('el_gate_offline_queue');
+  }
+
   if (keepSlug && keepSlug.trim()) {
     const clean = keepSlug.trim().toLowerCase();
     localStorage.setItem(SLUG_KEY, clean);
@@ -271,14 +498,15 @@ export function clearAuthStorage(keepSlug?: string | null): void {
   }
 }
 
-export function notifyBackendLogoutBestEffort(): void {
+export function notifyBackendLogoutBestEffort(explicitSlug?: string | null, realmOverride?: PortalRealm | null): void {
   if (typeof window === 'undefined') return;
-  const token = getAccessToken();
-  if (!token) return;
+  const session = getActiveSession(explicitSlug, realmOverride);
+  if (!session?.token) return;
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
+    Authorization: `Bearer ${session.token}`,
+    'X-Portal-Realm': session.realm,
   };
-  const slug = getTenantSlug();
+  const slug = session.realm === 'PLATFORM' ? '' : session.tenantSlug || getTenantSlug() || '';
   if (slug) {
     headers['X-Tenant-Slug'] = slug;
   }
@@ -332,6 +560,7 @@ export interface FetchOptions {
   idempotencyKey?: string;
   slugOverride?: string;
   originOverride?: string;
+  realmOverride?: PortalRealm;
   skipAuth?: boolean;
   cache?: RequestCache;
   signal?: AbortSignal;
@@ -353,7 +582,8 @@ export async function apiFetch<T = any>(
       cleanPath.startsWith('/api/') ||
       cleanPath === '/health' ||
       cleanPath.startsWith('/health?') ||
-      cleanPath.startsWith('/uploads/')
+      cleanPath.startsWith('/uploads/') ||
+      cleanPath.startsWith('/media/')
     ) {
       url = `${origin}${cleanPath}`;
     } else {
@@ -367,12 +597,24 @@ export async function apiFetch<T = any>(
     headers.set('X-Idempotency-Key', opts.idempotencyKey);
   }
 
-  const slug = explicitSlug ?? opts.slugOverride ?? getTenantSlug();
-  if (slug && !headers.has('X-Tenant-Slug')) {
-    headers.set('X-Tenant-Slug', slug);
+  const resolvedSlug = explicitSlug ?? opts.slugOverride ?? getTenantSlug();
+  const activeSession = opts.skipAuth ? null : getActiveSession(resolvedSlug, opts.realmOverride);
+  const realm = opts.realmOverride ?? activeSession?.realm ?? resolveRouteRealm();
+
+  if (realm === 'PLATFORM') {
+    headers.delete('X-Tenant-Slug');
+  } else {
+    const effectiveHeaderSlug = explicitSlug ?? opts.slugOverride ?? activeSession?.tenantSlug ?? resolvedSlug;
+    if (effectiveHeaderSlug && !headers.has('X-Tenant-Slug')) {
+      headers.set('X-Tenant-Slug', effectiveHeaderSlug);
+    }
   }
 
-  const token = opts.skipAuth ? null : getAccessToken();
+  if (realm && !headers.has('X-Portal-Realm') && !opts.skipAuth) {
+    headers.set('X-Portal-Realm', realm);
+  }
+
+  const token = opts.skipAuth ? null : activeSession?.token ?? null;
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
@@ -440,12 +682,18 @@ export async function apiFetch<T = any>(
 }
 
 export function localizedVenueName(rawName: string | null | undefined, locale: 'ar' | 'en'): string {
-  const raw = (rawName || '').trim();
-  if (!raw) return '';
-  const parts = raw
-    .split('|')
-    .map((p) => p.trim())
-    .filter(Boolean);
+  const cleaned = (rawName || '')
+    .replace(/\s*\(\/[a-z0-9_-]*\)\s*$/i, '')
+    .replace(/^[\s|/]+|[\s|/]+$/g, '')
+    .trim();
+  if (!cleaned) return '';
+  const hasPipe = cleaned.includes('|');
+  const rawParts = hasPipe
+    ? cleaned.split('|')
+    : /[\u0600-\u06FF]/.test(cleaned) && /[A-Za-z]/.test(cleaned) && cleaned.includes(' / ')
+      ? cleaned.split(/\s+\/\s+/)
+      : [cleaned];
+  const parts = rawParts.map((p) => p.trim()).filter(Boolean);
   if (parts.length > 1) {
     if (locale === 'ar') {
       const arPart = parts.find((p) => /[\u0600-\u06FF]/.test(p));
@@ -454,17 +702,64 @@ export function localizedVenueName(rawName: string | null | undefined, locale: '
       const enPart = parts.find((p) => /[A-Za-z]/.test(p) && !/[\u0600-\u06FF]/.test(p));
       if (enPart) return enPart;
     }
+    return parts[0];
   }
-  return raw;
+  return parts[0] || cleaned;
 }
 
-export async function downloadAuthorizedFile(path: string, filename: string): Promise<void> {
+export function localizedVenueCity(
+  venue:
+    | {
+        city_ar?: string | null;
+        city_en?: string | null;
+        address_ar?: string | null;
+        address_en?: string | null;
+      }
+    | null
+    | undefined,
+  locale: 'ar' | 'en',
+): string {
+  if (!venue) return '';
+  const primary = locale === 'ar' ? venue.city_ar || venue.city_en : venue.city_en || venue.city_ar;
+  if (primary && primary.trim()) return localizedVenueName(primary, locale) || primary.trim();
+  const fallback = locale === 'ar' ? venue.address_ar || venue.address_en : venue.address_en || venue.address_ar;
+  return fallback && fallback.trim() ? localizedVenueName(fallback, locale) || fallback.trim() : '';
+}
+
+export function formatVenueDisplayLabel(
+  venue:
+    | {
+        name?: string | null;
+        city_ar?: string | null;
+        city_en?: string | null;
+        address_ar?: string | null;
+        address_en?: string | null;
+      }
+    | null
+    | undefined,
+  locale: 'ar' | 'en',
+): string {
+  if (!venue) return '';
+  const name = localizedVenueName(venue.name, locale);
+  const city = localizedVenueCity(venue, locale);
+  if (name && city) return `${name} — ${city}`;
+  return name || city;
+}
+
+export async function downloadAuthorizedFile(
+  path: string,
+  filename: string,
+  explicitSlug?: string,
+  realmOverride?: PortalRealm
+): Promise<void> {
   const origin = getApiOrigin();
   const headers: Record<string, string> = {};
-  const slug = getTenantSlug();
+  const session = getActiveSession(explicitSlug, realmOverride);
+  const realm = realmOverride ?? session?.realm ?? resolveRouteRealm();
+  const slug = realm === 'PLATFORM' ? '' : explicitSlug ?? session?.tenantSlug ?? getTenantSlug() ?? '';
   if (slug) headers['X-Tenant-Slug'] = slug;
-  const token = getAccessToken();
-  if (token) headers['Authorization'] = `Bearer ${token}`;
+  if (realm) headers['X-Portal-Realm'] = realm;
+  if (session?.token) headers['Authorization'] = `Bearer ${session.token}`;
 
   let cleanPath = path.startsWith('/') ? path : `/${path}`;
   if (!cleanPath.startsWith('/api/') && !cleanPath.startsWith('/uploads/') && !cleanPath.startsWith('/media/')) {

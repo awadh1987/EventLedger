@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     JWT_EXPIRE_MINUTES: int = 10080
     DEBUG: bool = True
     UPLOAD_DIR: str = "uploads"
+    MEDIA_DIR: str = "/opt/eventledger/media"
     S3_ENDPOINT: str = "http://localhost:9000"
     S3_ACCESS_KEY: str = "minio_admin"
     S3_SECRET_KEY: str = "minio_secret_password"

@@ -21,9 +21,11 @@ dist/
 .DS_Store
 Thumbs.db
 .env.production
-media/
-uploads/
+# Uploaded media (never commit runtime uploads; keep apps/web/src/**/media tracked)
+/uploads/
 apps/api/uploads/
+/media/
+apps/api/media/
 
 # Exclude release APK and EXE binaries from Git tracking
 apps/web/public/releases/*.apk
@@ -31,3 +33,12 @@ apps/web/public/releases/*.exe
 apps/web/tsconfig.tsbuildinfo
 *.aab
 eventledger-release.keystore
+
+# Global binary & native build artifact exclusions (Code-Only Git)
+**/*.apk
+**/*.aab
+**/*.exe
+**/*.msi
+apps/mobile/android/app/build/
+apps/mobile/android/.gradle/
+apps/desktop/src-tauri/target/

@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+import re
+from typing import Literal, Optional
 import uuid as _uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -18,6 +19,8 @@ from app.core.security import (
     check_endpoint_rate_limit,
     clear_auth_failures,
     create_access_token,
+    derive_portal_realm,
+    extract_client_ip,
     get_current_auth,
     hash_password,
     issue_otp_code_async,
@@ -66,6 +69,46 @@ class Toggle2faBody(BaseModel):
 class ChangePasswordBody(BaseModel):
     current_password: str
     new_password: str = Field(..., min_length=8)
+
+
+_SCREENSHOT_NAME_RE = re.compile(r"^(?:/)?Screenshot(?:\s+|%20|_)\d{4}-\d{2}", re.I)
+
+
+def sanitize_avatar_url(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    val = raw.strip()
+    if not val:
+        return ""
+    lower = val.lower()
+    base = lower.split("?", 1)[0].split("#", 1)[0]
+    if (
+        _SCREENSHOT_NAME_RE.match(val)
+        or lower.startswith("javascript:")
+        or lower.startswith("data:")
+        or base.endswith(".svg")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid or unsafe avatar URL")
+    if not (val.startswith("/media/") or val.startswith("/uploads/") or val.startswith("https://")):
+        raise HTTPException(status_code=400, detail="Avatar URL must start with /media/, /uploads/, or https://")
+    return val
+
+
+class UpdateMyProfileBody(BaseModel):
+    full_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    preferred_lang: Optional[Literal["ar", "en"]] = None
+    avatar_url: Optional[str] = Field(default=None, max_length=512)
+    is_2fa_enabled: Optional[bool] = None
+
+    @field_validator("full_name")
+    @classmethod
+    def _clean_me_full_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        s = v.strip()
+        if len(s) < 2 or len(s) > 120:
+            raise ValueError("الاسم الكامل يجب أن يكون بين 2 و 120 حرفاً | Full name must be 2–120 characters")
+        return s
 
 
 class ClientRegisterBody(BaseModel):
@@ -123,9 +166,11 @@ def _serialize_user(
         "tenant_id": str(user.tenant_id) if user.tenant_id else None,
         "tenant_slug": tenant_slug,
         "full_name": user.full_name,
+        "avatar_url": getattr(user, "avatar_url", None),
         "email": user.email,
         "phone": user.phone,
         "user_type": user.user_type.value,
+        "realm": derive_portal_realm(user.user_type),
         "staff_role": staff_role.value if staff_role else None,
         "custom_role_title": custom_role_title,
         "permissions": permissions,
@@ -146,12 +191,40 @@ async def _get_user_tenant_slug(db: AsyncSession, user: User, request: Request) 
 
 
 async def _resolve_target_tenant(db: AsyncSession, request: Request, body_slug: Optional[str]) -> Optional[Tenant]:
-    req_tenant = getattr(request.state, "tenant", None)
-    if req_tenant:
-        return req_tenant
     if body_slug and body_slug.strip():
         return await resolve_active_tenant_by_slug(db, body_slug)
-    return None
+    return getattr(request.state, "tenant", None)
+
+
+def _build_ident_filter(identifier: str):
+    clean = identifier.strip()
+    phone_candidates = {clean}
+    norm_e164, norm_digits = normalize_e164_phone(clean)
+    if norm_e164 and norm_digits:
+        phone_candidates.add(norm_e164)
+        phone_candidates.add(norm_digits)
+        if norm_digits.startswith("967") and len(norm_digits) == 12:
+            phone_candidates.add(f"0{norm_digits[3:]}")
+            phone_candidates.add(norm_digits[3:])
+            phone_candidates.add(f"00{norm_digits}")
+    return or_(User.phone.in_(list(phone_candidates)), User.email == clean.lower())
+
+
+async def _find_root_tenant_users(db: AsyncSession, identifier: str) -> list[tuple[User, Tenant]]:
+    ident_filter = _build_ident_filter(identifier)
+    rows = (
+        await db.execute(
+            select(User, Tenant)
+            .join(Tenant, User.tenant_id == Tenant.id)
+            .where(
+                ident_filter,
+                User.is_active == True,  # noqa: E712
+                Tenant.is_active == True,  # noqa: E712
+            )
+            .order_by(User.last_login_at.desc().nullslast(), User.created_at.desc())
+        )
+    ).all()
+    return list(rows)
 
 
 async def _list_user_workspaces(db: AsyncSession, identifier: str) -> list[dict]:
@@ -186,17 +259,7 @@ async def _find_user(
     password: Optional[str] = None,
     allow_cross_tenant_client_provision: bool = False,
 ) -> Optional[User]:
-    clean = identifier.strip()
-    phone_candidates = {clean}
-    norm_e164, norm_digits = normalize_e164_phone(clean)
-    if norm_e164 and norm_digits:
-        phone_candidates.add(norm_e164)
-        phone_candidates.add(norm_digits)
-        if norm_digits.startswith("967") and len(norm_digits) == 12:
-            phone_candidates.add(f"0{norm_digits[3:]}")
-            phone_candidates.add(norm_digits[3:])
-            phone_candidates.add(f"00{norm_digits}")
-    ident_filter = or_(User.phone.in_(list(phone_candidates)), User.email == clean.lower())
+    ident_filter = _build_ident_filter(identifier)
 
     if tenant:
         local_user = (
@@ -221,55 +284,9 @@ async def _find_user(
                 )
             )
         ).scalars().first()
-        if sa_user:
-            return sa_user
+        return sa_user
 
-        if allow_cross_tenant_client_provision and password:
-            candidates = (
-                await db.execute(
-                    select(User)
-                    .where(
-                        User.user_type.in_([UserType.CLIENT_PRIMARY, UserType.CLIENT_DELEGATE]),
-                        ident_filter,
-                        User.is_active == True,  # noqa: E712
-                    )
-                    .order_by(User.last_login_at.desc().nullslast(), User.created_at.desc())
-                )
-            ).scalars().all()
-            for cand in candidates:
-                if verify_password(password, cand.password_hash):
-                    src_cp = (
-                        await db.execute(select(ClientProfile).where(ClientProfile.user_id == cand.id))
-                    ).scalar_one_or_none()
-                    provisioned = User(
-                        tenant_id=tenant.id,
-                        user_type=UserType.CLIENT_PRIMARY,
-                        email=cand.email,
-                        phone=cand.phone,
-                        password_hash=cand.password_hash,
-                        full_name=cand.full_name,
-                        preferred_lang=cand.preferred_lang,
-                        is_2fa_enabled=cand.is_2fa_enabled,
-                        phone_verified=cand.phone_verified,
-                    )
-                    db.add(provisioned)
-                    await db.flush()
-                    db.add(
-                        ClientProfile(
-                            user_id=provisioned.id,
-                            client_category=src_cp.client_category if src_cp else ClientCategory.INDIVIDUAL_B2C,
-                            national_id_or_cr=src_cp.national_id_or_cr if src_cp else None,
-                            tax_id=src_cp.tax_id if src_cp else None,
-                            company_name=src_cp.company_name if src_cp else None,
-                            billing_address=src_cp.billing_address if src_cp else None,
-                            refund_bank_details=src_cp.refund_bank_details if src_cp else None,
-                        )
-                    )
-                    await db.flush()
-                    return provisioned
-        return None
-
-    # Platform root login (no tenant resolved): check SUPER_ADMIN first, then any active user matching identifier
+    # Platform root lookup (no tenant resolved): check SUPER_ADMIN first
     sa_user = (
         await db.execute(
             select(User).where(
@@ -283,20 +300,15 @@ async def _find_user(
     if sa_user:
         return sa_user
 
-    candidates = (
-        await db.execute(
-            select(User)
-            .where(ident_filter, User.is_active == True)  # noqa: E712
-            .order_by(User.last_login_at.desc().nullslast(), User.created_at.desc())
-        )
-    ).scalars().all()
-    if not candidates:
+    pairs = await _find_root_tenant_users(db, identifier)
+    if not pairs:
         return None
-    if password:
-        for cand in candidates:
-            if verify_password(password, cand.password_hash):
-                return cand
-    return candidates[0]
+    if len(pairs) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail="Multiple workspaces match this identifier; please specify tenant_slug",
+        )
+    return pairs[0][0]
 
 
 async def _staff_meta(db: AsyncSession, user: User) -> tuple[Optional[object], Optional[str], Optional[dict]]:
@@ -308,7 +320,7 @@ async def _staff_meta(db: AsyncSession, user: User) -> tuple[Optional[object], O
 
 
 def _auth_rate_key(request: Request, identifier: str) -> str:
-    host = request.client.host if request.client and request.client.host else "local"
+    host = extract_client_ip(request)
     return f"{host}:{identifier.strip().lower()}"
 
 
@@ -337,7 +349,7 @@ async def _verify_user_otp(
     scopes: list[str] = [otp_scope]
     if tenant_scope and tenant_scope not in scopes:
         scopes.append(tenant_scope)
-    if "global" not in scopes:
+    if (user is None or user.user_type == UserType.SUPER_ADMIN) and "global" not in scopes:
         scopes.append("global")
 
     seen: set[tuple[str, str]] = set()
@@ -357,13 +369,54 @@ async def password_login(body: LoginBody, request: Request, db: AsyncSession = D
     rate_key = _auth_rate_key(request, body.identifier)
     check_auth_rate_limit(rate_key)
     tenant = await _resolve_target_tenant(db, request, body.tenant_slug)
-    user = await _find_user(
-        db,
-        body.identifier,
-        tenant,
-        password=body.password,
-        allow_cross_tenant_client_provision=True,
-    )
+    if body.tenant_slug and body.tenant_slug.strip() and not tenant:
+        record_auth_failure(rate_key)
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    user: Optional[User] = None
+    matched_tenant: Optional[Tenant] = tenant
+    if tenant is not None:
+        user = await _find_user(db, body.identifier, tenant, password=body.password)
+    else:
+        ident_filter = _build_ident_filter(body.identifier)
+        sa_user = (
+            await db.execute(
+                select(User).where(
+                    User.tenant_id.is_(None),
+                    User.user_type == UserType.SUPER_ADMIN,
+                    ident_filter,
+                    User.is_active == True,  # noqa: E712
+                )
+            )
+        ).scalars().first()
+        if sa_user:
+            user = sa_user
+            matched_tenant = None
+        else:
+            pairs = await _find_root_tenant_users(db, body.identifier)
+            verified_pairs = [(u, t) for u, t in pairs if verify_password(body.password, u.password_hash)]
+            if not verified_pairs:
+                record_auth_failure(rate_key)
+                raise HTTPException(status_code=401, detail="Invalid credentials")
+            if len(verified_pairs) > 1:
+                clear_auth_failures(rate_key)
+                return {
+                    "status": "WORKSPACE_SELECTION_REQUIRED",
+                    "access_token": None,
+                    "token_type": "bearer",
+                    "user": None,
+                    "workspaces": [
+                        {
+                            "tenant_id": str(t.id),
+                            "tenant_slug": t.slug,
+                            "tenant_name": t.name,
+                            "user_type": u.user_type.value,
+                        }
+                        for u, t in verified_pairs
+                    ],
+                }
+            user, matched_tenant = verified_pairs[0]
+
     if not user or not verify_password(body.password, user.password_hash):
         record_auth_failure(rate_key)
         raise HTTPException(status_code=401, detail="Invalid credentials")
@@ -374,15 +427,16 @@ async def password_login(body: LoginBody, request: Request, db: AsyncSession = D
         None
         if is_super
         else (
-            tenant
-            or (
+            matched_tenant
+            if (matched_tenant and matched_tenant.id == user.tenant_id)
+            else (
                 (await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))).scalar_one_or_none()
                 if user.tenant_id
                 else None
             )
         )
     )
-    otp_scope = "global" if is_super else (str(eff_tenant.id) if eff_tenant else "global")
+    otp_scope = "global" if is_super else (str(eff_tenant.id) if eff_tenant else str(user.tenant_id or "global"))
     if user.is_2fa_enabled:
         otp_code, challenge_id = await issue_otp_code_async(str(user.id), tenant_scope=otp_scope)
         otp_dispatch = await CommsService.send_auth_otp_message(
@@ -454,14 +508,15 @@ async def request_otp(body: OtpRequestBody, request: Request, db: AsyncSession =
         if is_super
         else (
             tenant
-            or (
+            if (tenant and tenant.id == user.tenant_id)
+            else (
                 (await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))).scalar_one_or_none()
                 if user.tenant_id
                 else None
             )
         )
     )
-    otp_scope = "global" if is_super else (str(eff_tenant.id) if eff_tenant else "global")
+    otp_scope = "global" if is_super else (str(eff_tenant.id) if eff_tenant else str(user.tenant_id or "global"))
     cd_key = f"{otp_scope}:{user.id}:{purpose_key}"
     cd_until = _OTP_RESEND_COOLDOWNS.get(cd_key)
     if cd_until and now < cd_until:
@@ -516,20 +571,21 @@ async def otp_login(body: OtpLoginBody, request: Request, db: AsyncSession = Dep
         if is_super
         else (
             tenant
-            or (
+            if (tenant and tenant.id == user.tenant_id)
+            else (
                 (await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))).scalar_one_or_none()
                 if user.tenant_id
                 else None
             )
         )
     )
-    otp_scope = "global" if is_super else (str(eff_tenant.id) if eff_tenant else "global")
+    otp_scope = "global" if is_super else (str(eff_tenant.id) if eff_tenant else str(user.tenant_id or "global"))
     if not await _verify_user_otp(
         user,
         body.identifier,
         body.otp_code,
         otp_scope=otp_scope,
-        tenant_scope=str(tenant.id) if tenant else None,
+        tenant_scope=str(user.tenant_id) if (not is_super and user.tenant_id) else None,
     ):
         record_auth_failure(rate_key)
         raise HTTPException(status_code=401, detail="Invalid or expired OTP code")
@@ -556,8 +612,6 @@ async def otp_login(body: OtpLoginBody, request: Request, db: AsyncSession = Dep
 @auth_router.post("/register-client")
 async def register_client(body: ClientRegisterBody, request: Request, db: AsyncSession = Depends(get_db)):
     tenant = await _resolve_target_tenant(db, request, body.tenant_slug)
-    if not tenant:
-        tenant = await resolve_active_tenant_by_slug(db, "tenant")
     if not tenant:
         raise HTTPException(status_code=400, detail="Tenant context required")
 
@@ -612,13 +666,17 @@ async def reset_password(body: ResetPasswordBody, request: Request, db: AsyncSes
     tenant = await _resolve_target_tenant(db, request, body.tenant_slug)
     user = await _find_user(db, body.identifier, tenant)
     is_super = bool(user and user.user_type == UserType.SUPER_ADMIN)
-    otp_scope = "global" if is_super else (str(tenant.id) if tenant else (str(user.tenant_id) if user and user.tenant_id else "global"))
+    otp_scope = (
+        "global"
+        if (is_super or user is None)
+        else (str(user.tenant_id) if user.tenant_id else (str(tenant.id) if tenant else "global"))
+    )
     if not await _verify_user_otp(
         user,
         body.identifier,
         body.otp_code,
         otp_scope=otp_scope,
-        tenant_scope=str(tenant.id) if tenant else None,
+        tenant_scope=str(user.tenant_id) if (user and not is_super and user.tenant_id) else None,
     ):
         record_auth_failure(rate_key)
         raise HTTPException(status_code=401, detail="Invalid or expired OTP code")
@@ -627,7 +685,7 @@ async def reset_password(body: ResetPasswordBody, request: Request, db: AsyncSes
         raise HTTPException(status_code=404, detail="User not found")
     user.password_hash = hash_password(body.new_password)
     user.phone_verified = True
-    eff_tenant_id = None if is_super else (tenant.id if tenant else user.tenant_id)
+    eff_tenant_id = None if is_super else user.tenant_id
     await CommsService.notify_and_whatsapp(
         db,
         eff_tenant_id,
@@ -730,3 +788,57 @@ async def get_me(
         auth.custom_role_title,
         auth.permissions,
     )
+
+
+@auth_router.patch("/me")
+async def update_me(
+    body: UpdateMyProfileBody,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    user = auth.user
+    changed_fields: dict[str, object] = {}
+    if body.full_name is not None:
+        user.full_name = body.full_name
+        changed_fields["full_name"] = body.full_name
+    if body.preferred_lang is not None:
+        user.preferred_lang = body.preferred_lang
+        changed_fields["preferred_lang"] = body.preferred_lang
+    if body.avatar_url is not None:
+        cleaned_avatar = sanitize_avatar_url(body.avatar_url)
+        user.avatar_url = cleaned_avatar or None
+        changed_fields["avatar_url"] = user.avatar_url
+    if body.is_2fa_enabled is not None:
+        if body.is_2fa_enabled:
+            norm_phone, _ = normalize_e164_phone(user.phone)
+            if not norm_phone:
+                raise HTTPException(
+                    status_code=400,
+                    detail="A valid WhatsApp phone number is required before enabling 2FA",
+                )
+            user.phone = norm_phone
+        user.is_2fa_enabled = bool(body.is_2fa_enabled)
+        changed_fields["is_2fa_enabled"] = user.is_2fa_enabled
+
+    if auth.tenant_id and changed_fields:
+        db.add(
+            AuditLog(
+                tenant_id=auth.tenant_id,
+                actor_id=user.id,
+                action="USER_PROFILE_UPDATED",
+                new_value=changed_fields,
+            )
+        )
+    await db.commit()
+    t_slug = await _get_user_tenant_slug(db, user, request)
+    return {
+        "status": "UPDATED",
+        "user": _serialize_user(
+            user,
+            auth.staff_role,
+            t_slug,
+            auth.custom_role_title,
+            auth.permissions,
+        ),
+    }

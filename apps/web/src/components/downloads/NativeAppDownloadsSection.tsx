@@ -41,7 +41,7 @@ export function NativeAppDownloadsSection({
   tenantName,
 }: {
   locale?: 'ar' | 'en';
-  mode?: 'PLATFORM' | 'TENANT_ERP' | 'TENANT_CLIENT';
+  mode?: 'PLATFORM' | 'TENANT_ERP' | 'TENANT_CLIENT' | 'TENANT_LANDING';
   tenantSlug?: string | null;
   tenantName?: string | null;
 }) {
@@ -159,7 +159,9 @@ export function NativeAppDownloadsSection({
       aria-label={
         mode === 'TENANT_ERP'
           ? tr('تطبيقات سطح المكتب والجوال للمنشأة', 'Workspace Desktop & Mobile Apps')
-          : tr('حزم التطبيقات الأصلية لمنصة إيفنت ليدجر', 'EventLedger Native App Releases')
+          : mode === 'TENANT_LANDING'
+            ? tr('تطبيقات القاعة للأندرويد والويندوز', 'Venue Android & Windows Apps')
+            : tr('حزم التطبيقات الأصلية لمنصة إيفنت ليدجر', 'EventLedger Native App Releases')
       }
       className="space-y-4"
     >
@@ -168,13 +170,17 @@ export function NativeAppDownloadsSection({
           <SpotlightHeading as="h2" className="text-start text-xl sm:text-2xl">
             {mode === 'TENANT_ERP'
               ? tr('تطبيقات سطح المكتب والجوال لمساحة العمل', 'Desktop ERP (.exe) & Field Ops Mobile (.apk)')
-              : tr('تطبيقات ويندوز (.exe) وأندرويد (.apk) الرسمية', 'Official Windows (.exe) & Android (.apk) Releases')}
+              : mode === 'TENANT_LANDING'
+                ? tenantName
+                  ? tr(`تطبيقات ${tenantName} لويندوز (.exe) وأندرويد (.apk)`, `${tenantName} Windows (.exe) & Android (.apk) Apps`)
+                  : tr('تطبيقات القاعة لويندوز (.exe) وأندرويد (.apk)', 'Venue Windows (.exe) & Android (.apk) Apps')
+                : tr('تطبيقات ويندوز (.exe) وأندرويد (.apk) الرسمية', 'Official Windows (.exe) & Android (.apk) Releases')}
           </SpotlightHeading>
           <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-            {mode === 'TENANT_ERP' && cleanSlug
+            {(mode === 'TENANT_ERP' || mode === 'TENANT_LANDING') && cleanSlug
               ? tr(
                   `مربوطة بمساحة عمل المنشأة (/t/${cleanSlug}) مع فحص التكامل SHA-256 ودعم التشغيل أوفلاين.`,
-                  `Pre-configured for tenant workspace (/t/${cleanSlug}) with SHA-256 verification and offline queue support.`
+                  `Pre-configured for venue workspace (/t/${cleanSlug}) with SHA-256 verification and offline queue support.`
                 )
               : tr(
                   `الإصدار الرسمي v${version} متاح للتنزيل المباشر مع التحقق الرقمي SHA-256.`,

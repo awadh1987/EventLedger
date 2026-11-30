@@ -12,14 +12,18 @@ import {
   Clock,
   Copy,
   Edit3,
+  Eye,
+  EyeOff,
   FileDown,
   FileSignature,
+  Globe,
   KeyRound,
   LayoutTemplate,
   Loader2,
   Lock,
   MessageSquare,
   QrCode,
+  RefreshCw,
   Send,
   Shield,
   ShieldCheck,
@@ -44,9 +48,12 @@ import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownloadsSection';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, createIdempotencyKey, downloadAuthorizedFile, getAccessToken, isNativeBuild, tenantPath } from '@/lib/api';
+import { formatEventStatusLabel, formatHoldCountdown, parseUtcTimestamp, sanitizeHoldTermsCopy } from '@/lib/hold-policy';
+import { validateAvatarFile } from '@/lib/media';
 import { buildSanitizedWhatsAppUrl, sanitizePhoneInput } from '@/lib/validation';
+import { UserAvatar } from '@/components/profile/UserAvatar';
 import { useAuthSession } from '@/components/providers/auth-provider';
-import type { PortalEvent } from '@/lib/types';
+import type { PortalEvent, PublicAgendaDisplayMode, PublicAgendaEffectiveState } from '@/lib/types';
 import { GatePassQrModal, type GatePassPreviewData } from '@/components/security/GatePassQrModal';
 
 type PortalTab =
@@ -172,7 +179,7 @@ export default function ClientPortalDashboard() {
   const isRtl = locale === 'ar';
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
 
-  const { tenantSlug } = useAuthSession();
+  const { tenantSlug, user, updateUserSnapshot } = useAuthSession();
   const [mounted, setMounted] = useState(false);
   const [hasToken, setHasToken] = useState(false);
   const [pendingBooking, setPendingBooking] = useState<{
@@ -234,6 +241,7 @@ export default function ClientPortalDashboard() {
   const [guestDietary, setGuestDietary] = useState('');
 
   // Profile & Refund Vault
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -251,10 +259,19 @@ export default function ClientPortalDashboard() {
   const [payModalRef, setPayModalRef] = useState('');
   const [payModalFile, setPayModalFile] = useState<File | null>(null);
 
-  // Change Password
+  // Change Password + OTP Recovery
+  const [pwResetMode, setPwResetMode] = useState<'CURRENT' | 'OTP'>('CURRENT');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [pwOtpSent, setPwOtpSent] = useState(false);
+  const [pwOtpCode, setPwOtpCode] = useState('');
+  const [pwOtpNew, setPwOtpNew] = useState('');
+  const [pwOtpConfirm, setPwOtpConfirm] = useState('');
+  const [pwOtpChannel, setPwOtpChannel] = useState('WHATSAPP');
+  const [pwOtpDest, setPwOtpDest] = useState('');
+  const [pwDevOtp, setPwDevOtp] = useState<string | null>(null);
+  const [pwResendCooldown, setPwResendCooldown] = useState(0);
 
   // Delegate form
   const [delName, setDelName] = useState('');
@@ -285,15 +302,21 @@ export default function ClientPortalDashboard() {
     remarks: '',
   });
   const [resubmitGovId, setResubmitGovId] = useState<string | null>(null);
+  const [agendaOptInDraft, setAgendaOptInDraft] = useState(false);
+  const [agendaModeDraft, setAgendaModeDraft] = useState<PublicAgendaDisplayMode>('EVENT_AND_HALL');
 
   const activeEvent = events.find((e) => e.id === selectedEventId) || events[0] || null;
+
+  useEffect(() => {
+    setAgendaOptInDraft(Boolean(activeEvent?.show_on_public_agenda));
+    setAgendaModeDraft(activeEvent?.public_agenda_display_mode || 'EVENT_AND_HALL');
+  }, [activeEvent?.id, activeEvent?.show_on_public_agenda, activeEvent?.public_agenda_display_mode]);
 
   useEffect(() => {
     setMounted(true);
     if (typeof window !== 'undefined') {
       setHasToken(Boolean(getAccessToken()));
-      const savedAvatar = localStorage.getItem('el_client_avatar');
-      if (savedAvatar) setAvatarPreview(savedAvatar);
+      localStorage.removeItem('el_client_avatar');
       try {
         const raw = localStorage.getItem('el_pending_booking');
         if (raw) setPendingBooking(JSON.parse(raw));
@@ -302,6 +325,18 @@ export default function ClientPortalDashboard() {
       }
     }
   }, []);
+
+  useEffect(() => {
+    if (pwResendCooldown <= 0) return;
+    const t = window.setTimeout(() => setPwResendCooldown((p) => Math.max(0, p - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [pwResendCooldown]);
+
+  useEffect(() => {
+    if (user) {
+      setAvatarUrl(user.avatar_url ?? null);
+    }
+  }, [user]);
 
   const loadEventScopedData = useCallback(async (eventId: string) => {
     const [ctrRes, gstRes, delRes, msgRes, logRes] = await Promise.allSettled([
@@ -331,6 +366,7 @@ export default function ClientPortalDashboard() {
         apiFetch<{
           user?: {
             full_name?: string;
+            avatar_url?: string | null;
             email?: string | null;
             phone?: string;
             is_2fa_enabled?: boolean;
@@ -358,6 +394,7 @@ export default function ClientPortalDashboard() {
       setGovRequests(govs);
       if (me.user) {
         setFullName(me.user.full_name || '');
+        setAvatarUrl(me.user.avatar_url || null);
         setEmail(me.user.email || '');
         setPhone(me.user.phone || '');
         setIs2faEnabled(Boolean(me.user.is_2fa_enabled));
@@ -413,6 +450,53 @@ export default function ClientPortalDashboard() {
         await loadAll();
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'Failed to submit event title change');
+      }
+    });
+  };
+
+  const saveClientPublicAgenda = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeEvent) return;
+    return runLocked(`agenda:${activeEvent.id}`, async () => {
+      setErrorMsg(null);
+      try {
+        const res = await apiFetch<{
+          show_on_public_agenda: boolean;
+          public_agenda_display_mode: PublicAgendaDisplayMode;
+          public_agenda_status: 'NONE' | 'PENDING' | 'APPROVED' | 'HIDDEN';
+          public_agenda_effective_state: PublicAgendaEffectiveState;
+        }>(`/api/v1/portal/events/${activeEvent.id}/public-agenda`, {
+          method: 'PATCH',
+          body: {
+            show_on_public_agenda: agendaOptInDraft,
+            public_agenda_display_mode: agendaModeDraft,
+          },
+        });
+        setEvents((prev) =>
+          prev.map((ev) =>
+            ev.id === activeEvent.id
+              ? {
+                ...ev,
+                show_on_public_agenda: res.show_on_public_agenda,
+                public_agenda_display_mode: res.public_agenda_display_mode,
+                public_agenda_status: res.public_agenda_status,
+                public_agenda_effective_state: res.public_agenda_effective_state,
+              }
+              : ev
+          )
+        );
+        setStatusMsg(
+          tr(
+            'تم حفظ تفضيل الظهور في الأجندة العامة بنجاح.',
+            'Public Agenda visibility preference saved.'
+          )
+        );
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : tr('تعذر تحديث تفضيل الأجندة العامة.', 'Failed to update Public Agenda visibility.')
+        );
       }
     });
   };
@@ -485,16 +569,52 @@ export default function ClientPortalDashboard() {
     setTimeout(() => setCopiedKey(null), 2000);
   };
 
-  const handleAvatarChange = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setAvatarPreview(reader.result);
-        localStorage.setItem('el_client_avatar', reader.result);
+  const handleAvatarChange = async (file: File) => {
+    setErrorMsg(null);
+    const check = validateAvatarFile(file, locale);
+    if (!check.valid) {
+      setErrorMsg(check.error || tr('ملف الصورة غير صالح.', 'Invalid image file.'));
+      return;
+    }
+    const objUrl = URL.createObjectURL(file);
+    setAvatarPreview(objUrl);
+    await runLocked('portal-avatar-upload', async () => {
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('persist', 'true');
+        const res = await apiFetch<{ url: string }>('/api/v1/auth/me/avatar', {
+          method: 'POST',
+          formData: fd,
+        });
+        setAvatarUrl(res.url);
+        updateUserSnapshot({ avatar_url: res.url });
+        setStatusMsg(tr('تم رفع وحفظ الصورة الشخصية بنجاح.', 'Profile photo uploaded and saved.'));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('فشل رفع الصورة الشخصية.', 'Failed to upload profile photo.'));
+      } finally {
+        URL.revokeObjectURL(objUrl);
+        setAvatarPreview(null);
       }
-    };
-    reader.readAsDataURL(file);
+    });
   };
+
+  const handleRemovePortalAvatar = () =>
+    runLocked('portal-avatar-remove', async () => {
+      setErrorMsg(null);
+      try {
+        await apiFetch('/api/v1/auth/me', {
+          method: 'PATCH',
+          body: { avatar_url: '' },
+        });
+        setAvatarUrl(null);
+        setAvatarPreview(null);
+        updateUserSnapshot({ avatar_url: null });
+        setStatusMsg(tr('تمت إزالة الصورة الشخصية.', 'Profile photo removed.'));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('تعذر إزالة الصورة.', 'Failed to remove photo.'));
+      }
+    });
 
   const signContract = (e: React.FormEvent) => {
     e.preventDefault();
@@ -574,6 +694,7 @@ export default function ClientPortalDashboard() {
           method: 'PATCH',
           body: {
             full_name: fullName.trim() || null,
+            avatar_url: avatarUrl,
             is_2fa_enabled: is2faEnabled,
             client_category: clientCategory,
             national_id_or_cr: nationalId,
@@ -581,6 +702,11 @@ export default function ClientPortalDashboard() {
             company_name: companyName || null,
             refund_bank_details: { method: refundMethod, account_number: refundAccount },
           },
+        });
+        updateUserSnapshot({
+          full_name: fullName.trim() || user?.full_name,
+          avatar_url: avatarUrl,
+          is_2fa_enabled: is2faEnabled,
         });
         setStatusMsg(tr('تم حفظ بيانات الحساب وحساب الاسترداد', 'Profile & refund vault saved'));
         await loadAll();
@@ -609,6 +735,79 @@ export default function ClientPortalDashboard() {
         setStatusMsg(tr('تم تغيير كلمة المرور بنجاح', 'Password updated successfully'));
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : tr('فشل تغيير كلمة المرور', 'Password update failed'));
+      }
+    });
+  };
+
+  const handleRequestPortalPwOtp = () => {
+    const ident = (phone || email || user?.phone || user?.email || '').trim();
+    if (!ident) {
+      setErrorMsg(tr('لا يوجد رقم جوال أو بريد لإرسال رمز التحقق.', 'No phone or email associated with your account.'));
+      return;
+    }
+    return runLocked('portal-pw-otp-req', async () => {
+      setErrorMsg(null);
+      try {
+        const res = await apiFetch<{
+          otp_channel?: string;
+          masked_destination?: string;
+          masked_phone?: string;
+          resend_cooldown_seconds?: number;
+          dev_otp?: string;
+        }>('/api/v1/auth/otp-request', {
+          method: 'POST',
+          body: {
+            identifier: ident,
+            purpose: 'PASSWORD_RESET',
+            ...(tenantSlug ? { tenant_slug: tenantSlug } : {}),
+          },
+          skipAuth: true,
+          idempotencyKey: createIdempotencyKey('portalpw'),
+        });
+        setPwOtpSent(true);
+        setPwOtpChannel((res.otp_channel || 'WHATSAPP').toUpperCase());
+        setPwOtpDest(res.masked_destination || res.masked_phone || ident);
+        setPwResendCooldown(Math.max(15, res.resend_cooldown_seconds || 30));
+        setPwDevOtp(res.dev_otp || null);
+        setStatusMsg(tr(`تم إرسال رمز التحقق عبر ${res.otp_channel || 'WHATSAPP'}.`, `Verification OTP sent via ${res.otp_channel || 'WHATSAPP'}.`));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('تعذر إرسال رمز التحقق.', 'OTP request failed.'));
+      }
+    });
+  };
+
+  const handleConfirmPortalPwOtp = (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    if (pwOtpNew.length < 8) {
+      setErrorMsg(tr('كلمة المرور الجديدة يجب أن تكون 8 أحرف على الأقل.', 'New password must be at least 8 characters.'));
+      return;
+    }
+    if (pwOtpNew !== pwOtpConfirm) {
+      setErrorMsg(tr('كلمتا المرور غير متطابقتين', 'New passwords do not match'));
+      return;
+    }
+    const ident = (phone || email || user?.phone || user?.email || '').trim();
+    return runLocked('portal-pw-otp-rst', async () => {
+      try {
+        await apiFetch('/api/v1/auth/reset-password', {
+          method: 'POST',
+          body: {
+            identifier: ident,
+            otp_code: pwOtpCode.trim(),
+            new_password: pwOtpNew,
+            ...(tenantSlug ? { tenant_slug: tenantSlug } : {}),
+          },
+          skipAuth: true,
+        });
+        setPwOtpSent(false);
+        setPwOtpCode('');
+        setPwOtpNew('');
+        setPwOtpConfirm('');
+        setPwDevOtp(null);
+        setStatusMsg(tr('تمت إعادة تعيين كلمة المرور بنجاح', 'Password reset via OTP completed'));
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : tr('رمز التحقق غير صحيح أو منتهي الصلاحية.', 'Invalid or expired OTP code.'));
       }
     });
   };
@@ -922,11 +1121,10 @@ export default function ClientPortalDashboard() {
               const isReturned = firstMs?.status === 'RETURNED_FOR_AMENDMENT';
               return (
                 <SpotlightCard
-                  className={`flex flex-wrap items-center justify-between gap-3 ${
-                    isUnderReview
-                      ? 'border-sky-500/40 bg-sky-500/10'
-                      : 'border-amber-500/40 bg-amber-500/10'
-                  }`}
+                  className={`flex flex-wrap items-center justify-between gap-3 ${isUnderReview
+                    ? 'border-sky-500/40 bg-sky-500/10'
+                    : 'border-amber-500/40 bg-amber-500/10'
+                    }`}
                 >
                   <div className="space-y-1">
                     <div className="text-xs font-bold">
@@ -934,14 +1132,22 @@ export default function ClientPortalDashboard() {
                         ? tr('إثبات الدفع قيد المراجعة المالية (UNDER_REVIEW)', 'Deposit Proof Submitted — Under Finance Review')
                         : isReturned
                           ? tr('إيصال الدفعة مرتجع للتعديل — يرجى إعادة الرفع قبل انتهاء المهلة', 'Deposit Receipt Returned for Amendment — Re-upload Required')
-                          : tr('حجز مؤقت لمدة 12 ساعة (بانتظار إثبات دفع العربون)', '12-Hour Provisional Hold (Awaiting Deposit Proof)')}
+                          : tr(
+                            `${formatEventStatusLabel('HOLD_48H', locale)} — بانتظار إثبات دفع العربون`,
+                            `${formatEventStatusLabel('HOLD_48H', locale)} — Awaiting Deposit Proof`
+                          )}
                     </div>
                     <div className="text-xs text-slate-600 dark:text-slate-300">
                       {activeEvent.hold_expires_at
-                        ? tr(
-                            `ينتهي الحجز المؤقت في: ${new Date(activeEvent.hold_expires_at + 'Z').toLocaleString('ar-YE-u-nu-latn')}`,
-                            `Provisional hold expires: ${new Date(activeEvent.hold_expires_at + 'Z').toLocaleString('en-US')}`
-                          )
+                        ? (() => {
+                          const countdown = formatHoldCountdown(activeEvent.hold_expires_at, locale);
+                          const dt = parseUtcTimestamp(activeEvent.hold_expires_at);
+                          const formatted = dt ? dt.toLocaleString(isRtl ? 'ar-YE-u-nu-latn' : 'en-US') : activeEvent.hold_expires_at;
+                          return tr(
+                            `ينتهي الحجز المؤقت في: ${formatted} (${countdown.text})`,
+                            `Provisional hold expires: ${formatted} (${countdown.text})`
+                          );
+                        })()
                         : tr('يرجى سداد الدفعة الأولى لتثبيت الفعالية نهائياً.', 'Upload confirmation deposit proof to confirm your booking.')}
                       {isReturned && firstMs?.reviewer_remarks ? ` — ${firstMs.reviewer_remarks}` : ''}
                     </div>
@@ -1090,6 +1296,124 @@ export default function ClientPortalDashboard() {
                   </button>
                 </form>
               )}
+              {activeEvent && (() => {
+                const agendaState = activeEvent.public_agenda_effective_state || 'OPTED_OUT';
+                const stateBadge =
+                  agendaState === 'VISIBLE'
+                    ? { cls: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300', label: tr('ظاهرة في الأجندة العامة', 'Visible on Public Agenda') }
+                    : agendaState === 'AWAITING_ADMIN_APPROVAL'
+                      ? { cls: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300', label: tr('بانتظار اعتماد إدارة القاعة', 'Awaiting Admin Approval') }
+                      : agendaState === 'AWAITING_BOOKING_CONFIRMATION'
+                        ? { cls: 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300', label: tr('تُعرض بعد تأكيد الحجز', 'Shown After Booking Confirmation') }
+                        : agendaState === 'HIDDEN_BY_ADMIN'
+                          ? { cls: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300', label: tr('مخفية بقرار إدارة القاعة', 'Hidden by Venue Admin') }
+                          : agendaState === 'AGENDA_DISABLED_BY_VENUE'
+                            ? { cls: 'border-slate-400/40 bg-slate-500/10 text-slate-600 dark:text-slate-300', label: tr('الأجندة العامة متوقفة من المنشأة', 'Agenda Disabled by Venue') }
+                            : { cls: 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300', label: tr('خاصة — غير منشورة', 'Private — Not Published') };
+                const canEditAgenda =
+                  activeEvent.my_role === 'PRIMARY' &&
+                  activeEvent.status !== 'CANCELLED' &&
+                  activeEvent.status !== 'CLOSED';
+                return (
+                  <form
+                    onSubmit={saveClientPublicAgenda}
+                    className="space-y-3 rounded-xl border border-slate-200/90 bg-slate-50/70 p-3.5 text-xs transition-colors motion-reduce:transition-none hover:border-[var(--brand-primary,#D4AF37)]/45 dark:border-slate-800 dark:bg-slate-900/50"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
+                        <Globe className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
+                        <span>
+                          {tr('الظهور في الأجندة العامة (', 'Public Agenda Visibility (')}
+                          <span dir="ltr" className="font-mono">{activeEvent.event_code}</span>
+                          {')'}
+                        </span>
+                      </div>
+                      <span className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${stateBadge.cls}`}>
+                        {stateBadge.label}
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                      {tr(
+                        'لا يتم نشر أي رقم جوال أو بريد إلكتروني أو عدد ضيوف أو مبالغ مالية؛ يظهر الموعد والقاعة والمحتوى المصرح به فقط.',
+                        'No phone numbers, emails, guest counts, or financial figures are ever published; only date/time, venue/hall, and your chosen label appear.'
+                      )}
+                    </p>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <label className="inline-flex cursor-pointer items-center gap-2 font-semibold text-slate-800 dark:text-slate-200">
+                        <input
+                          type="checkbox"
+                          disabled={!canEditAgenda || busy}
+                          checked={agendaOptInDraft}
+                          onChange={(e) => setAgendaOptInDraft(e.target.checked)}
+                          className="h-4 w-4 accent-[var(--brand-primary,#D4AF37)]"
+                        />
+                        {agendaOptInDraft ? (
+                          <Eye className="h-3.5 w-3.5 text-[var(--brand-primary,#D4AF37)]" />
+                        ) : (
+                          <EyeOff className="h-3.5 w-3.5 text-slate-400" />
+                        )}
+                        <span>
+                          {tr(
+                            'الموافقة على عرض هذه الفعالية في الأجندة العامة',
+                            'Opt in to list this event on the Public Agenda'
+                          )}
+                        </span>
+                      </label>
+
+                      {agendaOptInDraft && (
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            disabled={!canEditAgenda || busy}
+                            onClick={() => setAgendaModeDraft('EVENT_AND_HALL')}
+                            className={`rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors motion-reduce:transition-none ${agendaModeDraft === 'EVENT_AND_HALL'
+                              ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                              : 'border-slate-300 bg-white text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                              }`}
+                          >
+                            {tr('اسم المناسبة والقاعة', 'Event Title & Hall')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!canEditAgenda || busy}
+                            onClick={() => setAgendaModeDraft('CATEGORY_ONLY')}
+                            className={`rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors motion-reduce:transition-none ${agendaModeDraft === 'CATEGORY_ONLY'
+                              ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                              : 'border-slate-300 bg-white text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                              }`}
+                          >
+                            {tr('الفئة والقاعة فقط', 'Category & Hall Only')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {canEditAgenda && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <span className="text-[11px] text-slate-500">
+                          {activeEvent.tenant_public_agenda_requires_approval !== false
+                            ? tr('يخضع النشر لموافقة إدارة المنشأة.', 'Publishing requires venue admin approval.')
+                            : tr('يتم النشر تلقائياً بمجرد تأكيد الحجز.', 'Published automatically once booking is confirmed.')}
+                        </span>
+                        <button
+                          type="submit"
+                          disabled={isBusy(`agenda:${activeEvent.id}`)}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3.5 text-xs font-bold text-slate-950 disabled:opacity-50"
+                        >
+                          {isBusy(`agenda:${activeEvent.id}`) ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                          ) : (
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                          )}
+                          <span>{tr('حفظ تفضيل الأجندة', 'Save Agenda Preference')}</span>
+                        </button>
+                      </div>
+                    )}
+                  </form>
+                );
+              })()}
               <ResponsiveDataList
                 data={events}
                 locale={locale}
@@ -1340,26 +1664,45 @@ export default function ClientPortalDashboard() {
 
               <form onSubmit={saveProfile} className="space-y-4">
                 <div className="flex flex-wrap items-center gap-4">
-                  <div className="flex h-16 w-16 items-center justify-center overflow-hidden rounded-full border border-slate-300 bg-slate-100 dark:border-slate-700 dark:bg-slate-800">
-                    {avatarPreview ? (
-                      // eslint-disable-next-line @next/next/no-img-element
-                      <img src={avatarPreview} alt="Avatar" className="h-full w-full object-cover" />
-                    ) : (
-                      <span className="text-lg font-bold">{fullName.charAt(0).toUpperCase() || 'C'}</span>
-                    )}
+                  <UserAvatar
+                    user={user}
+                    previewUrl={avatarPreview || avatarUrl}
+                    fullName={fullName}
+                    size="lg"
+                  />
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700">
+                        <Camera className="h-3.5 w-3.5 text-[var(--brand-primary,#D4AF37)]" />
+                        <span>{isBusy('portal-avatar-upload') ? tr('جارٍ الرفع...', 'Uploading...') : tr('رفع وحفظ الصورة الشخصية', 'Upload & Save Photo')}</span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,image/gif"
+                          className="hidden"
+                          disabled={busy}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) void handleAvatarChange(f);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      {(avatarUrl || user?.avatar_url) && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleRemovePortalAvatar}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 px-2.5 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-500/10 dark:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>{tr('إزالة', 'Remove')}</span>
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {tr('JPG أو PNG أو WebP أو GIF بحد أقصى 5 ميجابايت', 'JPG, PNG, WebP or GIF up to 5 MB')}
+                    </p>
                   </div>
-                  <label className="cursor-pointer rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700">
-                    {tr('تغيير الصورة الشخصية', 'Upload Profile Picture')}
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) handleAvatarChange(f);
-                      }}
-                    />
-                  </label>
                 </div>
 
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -1442,42 +1785,149 @@ export default function ClientPortalDashboard() {
             <SpotlightCard className="space-y-4">
               <SpotlightHeading as="h2" className="flex items-center gap-2 text-lg">
                 <KeyRound className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
-                <span>{tr('تغيير كلمة المرور', 'Change Password')}</span>
+                <span>{tr('تغيير وإعادة تعيين كلمة المرور', 'Password Self-Reset')}</span>
               </SpotlightHeading>
-              <form onSubmit={handleChangePassword} className="space-y-3">
-                <input
-                  type="password"
-                  required
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  placeholder={tr('كلمة المرور الحالية', 'Current Password')}
-                  className={inputCls}
-                />
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder={tr('كلمة المرور الجديدة (8+ أحرف)', 'New Password (8+ chars)')}
-                  className={inputCls}
-                />
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder={tr('تأكيد كلمة المرور الجديدة', 'Confirm New Password')}
-                  className={inputCls}
-                />
+
+              <div role="tablist" className="flex gap-1 border-b border-slate-200 dark:border-slate-800">
                 <button
-                  type="submit"
-                  className="min-h-[44px] w-full rounded-lg border border-[var(--brand-primary,#D4AF37)] text-xs font-bold text-[var(--brand-primary,#D4AF37)]"
+                  type="button"
+                  role="tab"
+                  aria-selected={pwResetMode === 'CURRENT'}
+                  onClick={() => setPwResetMode('CURRENT')}
+                  className={`-mb-px flex-1 border-b-2 px-2 py-2 text-[11px] transition ${
+                    pwResetMode === 'CURRENT'
+                      ? 'border-[var(--brand-primary,#D4AF37)] font-bold text-slate-900 dark:text-white'
+                      : 'border-transparent font-medium text-slate-500'
+                  }`}
                 >
-                  {tr('تحديث كلمة المرور', 'Update Password')}
+                  {tr('بكلمة المرور الحالية', 'Current Password')}
                 </button>
-              </form>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={pwResetMode === 'OTP'}
+                  onClick={() => setPwResetMode('OTP')}
+                  className={`-mb-px flex-1 border-b-2 px-2 py-2 text-[11px] transition ${
+                    pwResetMode === 'OTP'
+                      ? 'border-[var(--brand-primary,#D4AF37)] font-bold text-slate-900 dark:text-white'
+                      : 'border-transparent font-medium text-slate-500'
+                  }`}
+                >
+                  {tr('عبر رمز التحقق OTP', 'Via OTP Code')}
+                </button>
+              </div>
+
+              {pwResetMode === 'CURRENT' ? (
+                <form onSubmit={handleChangePassword} className="space-y-3">
+                  <input
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder={tr('كلمة المرور الحالية', 'Current Password')}
+                    className={inputCls}
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder={tr('كلمة المرور الجديدة (8+ أحرف)', 'New Password (8+ chars)')}
+                    className={inputCls}
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder={tr('تأكيد كلمة المرور الجديدة', 'Confirm New Password')}
+                    className={inputCls}
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="min-h-[44px] w-full rounded-lg border border-[var(--brand-primary,#D4AF37)] text-xs font-bold text-[var(--brand-primary,#D4AF37)] hover:bg-[var(--brand-primary,#D4AF37)] hover:text-slate-950 disabled:opacity-50"
+                  >
+                    {tr('تحديث كلمة المرور', 'Update Password')}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleConfirmPortalPwOtp} className="space-y-3 text-xs">
+                  {pwOtpSent && (
+                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-[11px]">
+                      <div className="font-bold text-emerald-700 dark:text-emerald-300">
+                        {pwOtpChannel} · <span dir="ltr" className="font-mono">{pwOtpDest}</span>
+                      </div>
+                      {pwDevOtp && (
+                        <div dir="ltr" className="mt-1 font-mono font-bold text-amber-600 dark:text-amber-300">
+                          Dev OTP: {pwDevOtp}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {!pwOtpSent ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleRequestPortalPwOtp}
+                      className="min-h-[44px] w-full rounded-lg bg-[var(--brand-primary,#D4AF37)] text-xs font-bold text-slate-950 disabled:opacity-50"
+                    >
+                      {tr('إرسال رمز التحقق لحسابي', 'Send Recovery OTP Code')}
+                    </button>
+                  ) : (
+                    <>
+                      <input
+                        dir="ltr"
+                        required
+                        maxLength={6}
+                        inputMode="numeric"
+                        value={pwOtpCode}
+                        onChange={(e) => setPwOtpCode(e.target.value)}
+                        placeholder={tr('رمز التحقق (6 أرقام)', 'OTP Code (6 digits)')}
+                        className={`${inputCls} text-center font-mono text-base tracking-widest`}
+                      />
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        value={pwOtpNew}
+                        onChange={(e) => setPwOtpNew(e.target.value)}
+                        placeholder={tr('كلمة المرور الجديدة (8+ أحرف)', 'New Password (8+ chars)')}
+                        className={inputCls}
+                      />
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        value={pwOtpConfirm}
+                        onChange={(e) => setPwOtpConfirm(e.target.value)}
+                        placeholder={tr('تأكيد كلمة المرور الجديدة', 'Confirm New Password')}
+                        className={inputCls}
+                      />
+                      <div className="flex gap-2">
+                        <button
+                          type="submit"
+                          disabled={busy}
+                          className="min-h-[42px] flex-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 font-bold text-slate-950 disabled:opacity-50"
+                        >
+                          {tr('تعيين كلمة المرور', 'Reset Password')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={pwResendCooldown > 0 || busy}
+                          onClick={handleRequestPortalPwOtp}
+                          className="inline-flex min-h-[42px] items-center gap-1 rounded-lg border border-slate-300 px-3 font-semibold disabled:opacity-50 dark:border-slate-700"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          <span>{pwResendCooldown > 0 ? `${pwResendCooldown}s` : tr('إعادة', 'Resend')}</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </form>
+              )}
             </SpotlightCard>
 
             <SpotlightCard className="space-y-4 lg:col-span-3">
@@ -1718,18 +2168,14 @@ export default function ClientPortalDashboard() {
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                        {tr('بنود العقد والمهلة (12 ساعة)', 'Contract & Hold Terms (12 Hours)')}
+                        {tr('بنود العقد وسياسة التثبيت', 'Contract & Hold Policy Terms')}
                       </span>
                       {!contract.client_signed_at && (
                         <button
                           type="button"
                           onClick={() => {
                             const raw = isRtl ? (contract.terms_ar || '') : (contract.terms_en || '');
-                            const normalized = raw
-                              .replace(/48 ساعة/g, '12 ساعة')
-                              .replace(/48-hour/gi, '12-hour')
-                              .replace(/48 hours/gi, '12 hours');
-                            setContractTermsDraft(normalized);
+                            setContractTermsDraft(sanitizeHoldTermsCopy(raw, locale));
                             setEditingContractTerms((prev) => !prev);
                           }}
                           className="rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -1780,10 +2226,7 @@ export default function ClientPortalDashboard() {
                       </div>
                     ) : (
                       <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-3 font-sans text-xs leading-relaxed dark:border-slate-800 dark:bg-slate-950">
-                        {(isRtl ? contract.terms_ar : contract.terms_en)
-                          .replace(/48 ساعة/g, '12 ساعة')
-                          .replace(/48-hour/gi, '12-hour')
-                          .replace(/48 hours/gi, '12 hours')}
+                        {sanitizeHoldTermsCopy(isRtl ? contract.terms_ar : contract.terms_en, locale)}
                       </pre>
                     )}
                   </div>
@@ -2058,11 +2501,10 @@ export default function ClientPortalDashboard() {
                       key={key}
                       type="button"
                       onClick={() => setPayModalMethod(key)}
-                      className={`rounded-full border px-3 py-1.5 font-semibold ${
-                        active
-                          ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)] text-slate-950'
-                          : 'border-slate-300 dark:border-slate-700'
-                      }`}
+                      className={`rounded-full border px-3 py-1.5 font-semibold ${active
+                        ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                        : 'border-slate-300 dark:border-slate-700'
+                        }`}
                     >
                       {isRtl ? a.label_ar : a.label_en}
                     </button>

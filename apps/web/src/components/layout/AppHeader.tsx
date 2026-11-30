@@ -4,12 +4,31 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams, usePathname, useRouter } from 'next/navigation';
 import { useTheme } from 'next-themes';
-import { Bell, Globe, LogIn, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Sun, X } from 'lucide-react';
+import {
+  Bell,
+  ChevronDown,
+  Globe,
+  KeyRound,
+  LogIn,
+  LogOut,
+  Menu,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Settings2,
+  Sun,
+  UserCheck,
+  X,
+} from 'lucide-react';
 import { useNavigationHistory } from '@/components/navigation/NavigationHistoryProvider';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { useTenantBranding } from '@/components/providers/theme-branding-provider';
+import { UserAvatar } from '@/components/profile/UserAvatar';
+import { UserProfileQuickModal } from '@/components/profile/UserProfileQuickModal';
 import { BackButton } from '@/components/ui/BackButton';
-import { apiFetch, getAccessToken, getExplicitTenantSlugFromLocation, localizedVenueName, tenantPath } from '@/lib/api';
+import { apiFetch, deriveUserRealm, getAccessToken, getExplicitTenantSlugFromLocation, localizedVenueName, resolveRouteRealm, tenantPath } from '@/lib/api';
+import { resolveMediaUrl } from '@/lib/media';
 
 interface NavTab {
   key: string;
@@ -30,12 +49,16 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const [quickQuery, setQuickQuery] = useState('');
   const [notifOpen, setNotifOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [quickProfileSection, setQuickProfileSection] = useState<'PROFILE' | 'PASSWORD' | null>(null);
   const [pendingAlerts, setPendingAlerts] = useState<
     { id: string; title: string; subtitle?: string; badge?: string; href: string; isRead?: boolean }[]
   >([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const notifTriggerRef = useRef<HTMLButtonElement>(null);
   const notifPanelRef = useRef<HTMLDivElement>(null);
+  const profileTriggerRef = useRef<HTMLButtonElement>(null);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
 
   const params = useParams<{ locale?: string }>();
   const locale: 'ar' | 'en' = propLocale || (params?.locale === 'en' ? 'en' : 'ar');
@@ -46,7 +69,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
   const pathname = usePathname() || `/${locale}`;
   const { resolvedTheme, setTheme } = useTheme();
   const branding = useTenantBranding();
-  const { user, tenantSlug, logout } = useAuthSession();
+  const { user, realm, tenantSlug, logout } = useAuthSession();
   const { currentSearch, sidebarCollapsed, toggleSidebarCollapsed, setMobileDrawerOpen } = useNavigationHistory();
 
   useEffect(() => {
@@ -58,80 +81,114 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setNotifOpen(false);
+        setProfileMenuOpen(false);
         setQuickJumpOpen((prev) => !prev);
       } else if (e.key === 'Escape') {
         setNotifOpen(false);
+        setProfileMenuOpen(false);
         setQuickJumpOpen(false);
       }
     };
     const onNavChange = () => {
       setNotifOpen(false);
+      setProfileMenuOpen(false);
       setQuickJumpOpen(false);
+    };
+    const onCloseTopLayer = (e: Event) => {
+      if (notifOpen || quickJumpOpen || profileMenuOpen) {
+        e.preventDefault();
+        setNotifOpen(false);
+        setProfileMenuOpen(false);
+        setQuickJumpOpen(false);
+      }
     };
     window.addEventListener('keydown', onKey);
     window.addEventListener('el:navchange', onNavChange);
+    window.addEventListener('el:close-top-layer', onCloseTopLayer);
     return () => {
       window.removeEventListener('hashchange', sync);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('el:navchange', onNavChange);
+      window.removeEventListener('el:close-top-layer', onCloseTopLayer);
     };
-  }, []);
+  }, [notifOpen, profileMenuOpen, quickJumpOpen]);
 
   useEffect(() => {
     setNotifOpen(false);
+    setProfileMenuOpen(false);
     setQuickJumpOpen(false);
   }, [pathname, currentSearch]);
 
   useEffect(() => {
-    if (!notifOpen) return;
+    if (!notifOpen && !profileMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
-      if (notifTriggerRef.current?.contains(target) || notifPanelRef.current?.contains(target)) {
+      if (
+        notifTriggerRef.current?.contains(target) ||
+        notifPanelRef.current?.contains(target) ||
+        profileTriggerRef.current?.contains(target) ||
+        profileMenuRef.current?.contains(target)
+      ) {
         return;
       }
       setNotifOpen(false);
+      setProfileMenuOpen(false);
     };
     document.addEventListener('pointerdown', onPointerDown);
     return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [notifOpen]);
+  }, [notifOpen, profileMenuOpen]);
 
   const explicitSlug = mounted ? getExplicitTenantSlugFromLocation(pathname) : pathname.match(/^\/(?:ar|en)\/t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() ?? null;
   const activeTenantSlug =
     explicitSlug || user?.tenant_slug || (user?.user_type !== 'SUPER_ADMIN' ? tenantSlug : '') || '';
+  const activeUserRealm = user ? deriveUserRealm(user) : realm ?? resolveRouteRealm(pathname);
 
   useEffect(() => {
-    if (!mounted || !user || !getAccessToken()) {
+    const token = user
+      ? getAccessToken(user.tenant_slug || activeTenantSlug || null, deriveUserRealm(user), pathname)
+      : null;
+    if (!mounted || !user || !token) {
+      setPendingAlerts([]);
+      setUnreadCount(0);
+      return;
+    }
+    if (explicitSlug && user.tenant_slug && explicitSlug !== user.tenant_slug.toLowerCase()) {
       setPendingAlerts([]);
       setUnreadCount(0);
       return;
     }
     let alive = true;
-    const resolvedSlug = activeTenantSlug || undefined;
+    const uRealm = deriveUserRealm(user);
+    const resolvedSlug = uRealm === 'PLATFORM' ? undefined : user.tenant_slug || activeTenantSlug || undefined;
     const baseHref =
-      user.user_type === 'SUPER_ADMIN' && !activeTenantSlug
+      user.user_type === 'SUPER_ADMIN'
         ? `/${locale}/admin?tab=GOVERNANCE`
-        : user.user_type === 'INTERNAL_STAFF' || (user.user_type === 'SUPER_ADMIN' && activeTenantSlug)
-          ? tenantPath(locale, activeTenantSlug, '/erp/dashboard?tab=GOVERNANCE')
-          : tenantPath(locale, activeTenantSlug, '/portal/dashboard');
+        : user.user_type === 'INTERNAL_STAFF' && resolvedSlug
+          ? tenantPath(locale, resolvedSlug, '/erp/dashboard?tab=GOVERNANCE')
+          : tenantPath(locale, resolvedSlug, '/portal/dashboard');
+    const canFetchApprovals = Boolean(resolvedSlug && uRealm === 'STAFF');
+    const canFetchGov = uRealm !== 'CLIENT' || user.user_type === 'CLIENT_PRIMARY';
     Promise.allSettled([
       apiFetch<{ unread_count: number; items: { id: string; title: string; content: string; channel: string; delivery_status: string; is_read: boolean }[] }>(
         '/api/v1/notifications?limit=8',
-        {},
+        { realmOverride: uRealm },
         resolvedSlug
       ),
-      activeTenantSlug
+      canFetchApprovals
         ? apiFetch<{ id: string; draft_type?: string; event_code?: string }[]>(
             '/api/v1/approvals?status=PENDING',
-            {},
-            activeTenantSlug
+            { realmOverride: uRealm },
+            resolvedSlug
           )
         : Promise.resolve([] as { id: string; draft_type?: string; event_code?: string }[]),
-      apiFetch<{ id: string; request_title?: string; status?: string }[]>(
-        '/api/v1/governance/change-requests?status=PENDING',
-        {},
-        resolvedSlug
-      ),
+      canFetchGov
+        ? apiFetch<{ id: string; request_title?: string; status?: string }[]>(
+            '/api/v1/governance/change-requests?status=PENDING',
+            { realmOverride: uRealm },
+            resolvedSlug
+          )
+        : Promise.resolve([] as { id: string; request_title?: string; status?: string }[]),
     ]).then(([notifRes, appsRes, govRes]) => {
       if (!alive) return;
       const items: { id: string; title: string; subtitle?: string; badge?: string; href: string; isRead?: boolean }[] = [];
@@ -145,8 +202,8 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
             subtitle: n.content,
             badge: `${n.channel} · ${n.delivery_status}`,
             href:
-              user.user_type === 'INTERNAL_STAFF' && activeTenantSlug
-                ? tenantPath(locale, activeTenantSlug, '/erp/dashboard?tab=INVOICING')
+              user.user_type === 'INTERNAL_STAFF' && resolvedSlug
+                ? tenantPath(locale, resolvedSlug, '/erp/dashboard?tab=INVOICING')
                 : baseHref,
             isRead: n.is_read,
           });
@@ -170,7 +227,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
     return () => {
       alive = false;
     };
-  }, [activeTenantSlug, locale, mounted, user]);
+  }, [activeTenantSlug, explicitSlug, locale, mounted, pathname, user]);
 
   const targetLocale = isRtl ? 'en' : 'ar';
   const switchedPath = `${pathname.replace(/^\/(ar|en)(?=\/|$)/, `/${targetLocale}`)}${currentSearch || ''}`;
@@ -223,23 +280,36 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
           { labelAr: 'دفتر الأستاذ والمحاسبة', labelEn: 'General Ledger & Trial Balance', href: tenantPath(locale, s, '/erp/finance/ledger') },
           { labelAr: 'أمر التشغيل الحي BEO', labelEn: 'Live Kitchen & Ops BEO', href: tenantPath(locale, s, '/erp/ops/beo') },
           { labelAr: 'المستخدمون والصلاحيات RBAC', labelEn: 'Users & RBAC', href: tenantPath(locale, s, '/erp/settings/users') },
+          { labelAr: 'التحكم بالحجوزات المؤقتة', labelEn: 'Hold Control Panel', href: tenantPath(locale, s, '/erp/settings/holds') },
+          { labelAr: 'الأجندة العامة والخصوصية', labelEn: 'Public Agenda & Privacy', href: tenantPath(locale, s, '/erp/settings/agenda') },
           { labelAr: 'الحسابات البنكية وطرق الدفع', labelEn: 'Bank Accounts & Wallets', href: tenantPath(locale, s, '/erp/settings/payments') },
           { labelAr: 'الواتساب والرسائل والبريد وسجل التسليم', labelEn: 'WhatsApp, SMS, Email & Comms Logs', href: tenantPath(locale, s, '/erp/settings/communications') },
-          { labelAr: 'استوديو الهوية البصرية والثيمات', labelEn: 'Multi-Theme Branding Studio', href: tenantPath(locale, s, '/erp/settings/branding') },
+          { labelAr: 'استوديو الهوية البصرية والثيمات والـ GPS', labelEn: 'Branding, Themes & GPS Studio', href: tenantPath(locale, s, '/erp/settings/branding') },
           { labelAr: 'إدارة صور وفيديوهات القاعات', labelEn: 'Media & Gallery Manager', href: tenantPath(locale, s, '/erp/settings/media') },
           { labelAr: 'القوائم المرجعية SystemLookups', labelEn: 'System Lookups', href: tenantPath(locale, s, '/erp/settings/lookups') },
+          { labelAr: 'ملفي الشخصي والأمان', labelEn: 'My Profile & Security', href: tenantPath(locale, s, '/erp/settings/profile') },
           { labelAr: 'البوابة الأمنية QR', labelEn: 'Security Gate QR', href: tenantPath(locale, s, '/gate') },
         );
       }
     }
     if (!isTenantCtx && user?.user_type === 'SUPER_ADMIN') {
-      list.push({ labelAr: 'إدارة المنصة Super Admin', labelEn: 'Platform Super Admin Console', href: `/${locale}/admin` });
+      list.push(
+        { labelAr: 'إدارة المنصة Super Admin', labelEn: 'Platform Super Admin Console', href: `/${locale}/admin` },
+        { labelAr: 'ملفي الشخصي والأمان (Super Admin)', labelEn: 'Platform Admin Profile & Security', href: `/${locale}/admin?tab=PROFILE` },
+      );
     }
     const q = quickQuery.trim().toLowerCase();
     return q
       ? list.filter((it) => it.labelAr.toLowerCase().includes(q) || it.labelEn.toLowerCase().includes(q) || it.href.toLowerCase().includes(q))
       : list;
   }, [isStaff, isTenantCtx, locale, quickQuery, slug, user?.tenant_slug, user?.user_type]);
+
+  const dedicatedProfileHref =
+    activeUserRealm === 'PLATFORM'
+      ? `/${locale}/admin?tab=PROFILE`
+      : activeUserRealm === 'STAFF'
+        ? tenantPath(locale, activeTenantSlug, '/erp/settings/profile')
+        : tenantPath(locale, activeTenantSlug, '/portal/dashboard?tab=PROFILE_VAULT');
 
   const isActive = (tab: NavTab): boolean => {
     if (tab.hash) return relPath === '/' && mounted && hash === tab.hash;
@@ -249,14 +319,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
 
   const tenantName = localizedVenueName(branding.venueName, locale) || branding.venueName;
   const rawLogoSrc = resolvedTheme === 'dark' ? branding.logoDarkUrl || branding.logoLightUrl : branding.logoLightUrl || branding.logoDarkUrl;
-  const mediaOrigin = (process.env.NEXT_PUBLIC_API_URL || 'https://events-ye.services')
-    .replace(/\/api\/v1\/?$/, '')
-    .replace(/\/+$/, '');
-  const logoSrc = rawLogoSrc
-    ? /^https?:\/\//i.test(rawLogoSrc)
-      ? rawLogoSrc
-      : `${mediaOrigin}${rawLogoSrc.startsWith('/') ? '' : '/'}${rawLogoSrc}`
-    : null;
+  const logoSrc = resolveMediaUrl(rawLogoSrc);
   const [logoFailed, setLogoFailed] = React.useState(false);
   React.useEffect(() => {
     setLogoFailed(false);
@@ -296,15 +359,15 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
       dir={isRtl ? 'rtl' : 'ltr'}
       className="sticky top-0 z-40 w-full max-w-full border-b border-slate-200/80 bg-white/90 backdrop-blur-md dark:border-slate-800 dark:bg-slate-950/90"
     >
-      <div className="mx-auto flex min-h-[64px] max-w-7xl flex-wrap items-center justify-between gap-2 px-3 py-2 sm:flex-nowrap sm:px-6">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div className="mx-auto flex min-h-[60px] max-w-7xl flex-nowrap items-center justify-between gap-1.5 px-2.5 py-2 sm:min-h-[64px] sm:gap-3 sm:px-6">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
           {hasSidebar && (
             <>
               <button
                 type="button"
                 onClick={() => setMobileDrawerOpen(true)}
                 aria-label={tr('فتح القائمة', 'Open navigation drawer')}
-                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-slate-100 text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 lg:hidden"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-slate-100 text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 sm:h-9 sm:w-9 lg:hidden"
               >
                 <Menu className="h-4 w-4" />
               </button>
@@ -321,13 +384,13 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
 
           {showBackButton && <BackButton locale={locale} compact />}
 
-          <Link href={brandHref} className="flex min-w-0 shrink items-center gap-2 font-bold">
+          <Link href={brandHref} className="flex min-w-0 shrink items-center gap-1.5 font-bold sm:gap-2">
             {!isTenantCtx ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
                 src="/brand/eventledger-logo.svg"
                 alt="EventLedger"
-                className="h-8 w-auto max-w-[150px] object-contain"
+                className="h-7 w-auto max-w-[116px] object-contain sm:h-8 sm:max-w-[150px]"
               />
             ) : mounted && logoSrc && !logoFailed ? (
               <>
@@ -336,16 +399,16 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
                   src={logoSrc}
                   alt={tenantName}
                   onError={() => setLogoFailed(true)}
-                  className="h-8 w-auto max-w-[96px] shrink-0 rounded-md object-contain"
+                  className="h-7 w-auto max-w-[64px] shrink-0 rounded-md object-contain sm:h-8 sm:max-w-[96px]"
                 />
-                <span className="whitespace-normal break-words text-start text-xs font-bold leading-snug text-slate-900 dark:text-white sm:text-sm md:text-base">{brandLabel}</span>
+                <span className="max-w-[110px] truncate text-start text-xs font-bold leading-snug text-slate-900 dark:text-white sm:max-w-[220px] sm:text-sm md:max-w-[300px] md:text-base">{brandLabel}</span>
               </>
             ) : (
               <>
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--brand-primary,#D4AF37)] text-xs font-extrabold text-slate-950">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--brand-primary,#D4AF37)] text-xs font-extrabold text-slate-950 sm:h-8 sm:w-8">
                   {mounted ? tenantName.trim().charAt(0).toUpperCase() || 'V' : 'EL'}
                 </span>
-                <span className="whitespace-normal break-words text-start text-xs font-bold leading-snug text-slate-900 dark:text-white sm:text-sm md:text-base">
+                <span className="max-w-[112px] truncate text-start text-xs font-bold leading-snug text-slate-900 dark:text-white sm:max-w-[220px] sm:text-sm md:max-w-[300px] md:text-base">
                   {mounted ? brandLabel : 'EventLedger'}
                 </span>
               </>
@@ -357,7 +420,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
           {renderTabs()}
         </nav>
 
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
           <button
             type="button"
             onClick={() => {
@@ -366,7 +429,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
             }}
             aria-label={tr('انتقال سريع', 'Quick jump navigation')}
             title={tr('انتقال سريع (Ctrl+K)', 'Quick jump (Ctrl+K)')}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100 px-2.5 text-xs font-medium text-slate-600 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300"
+            className={`${hasSidebar ? 'hidden sm:inline-flex' : 'inline-flex'} h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100 px-2 text-xs font-medium text-slate-600 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 sm:h-9 sm:px-2.5`}
           >
             <Search className="h-3.5 w-3.5" />
             <span className="hidden xl:inline">{tr('انتقال سريع', 'Quick Jump')}</span>
@@ -383,7 +446,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
                   setNotifOpen((prev) => !prev);
                 }}
                 aria-label={tr('الإشعارات والاعتمادات', 'Notifications & Approvals')}
-                className="relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-slate-100 text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+                className="relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-slate-100 text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 sm:h-9 sm:w-9"
               >
                 <Bell className="h-4 w-4" />
                 {unreadCount > 0 && (
@@ -399,7 +462,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
             type="button"
             onClick={() => setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')}
             aria-label="Toggle theme"
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-slate-100 text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-slate-100 text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 sm:h-9 sm:w-9"
           >
             {mounted ? (
               resolvedTheme === 'dark' ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-slate-700" />
@@ -410,7 +473,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
 
           <Link
             href={switchedPath}
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100 px-2.5 text-xs font-semibold text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-300 bg-slate-100 px-2 text-[11px] font-semibold text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 sm:h-9 sm:gap-1.5 sm:px-2.5 sm:text-xs"
           >
             <Globe className="h-3.5 w-3.5" />
             <span>{isRtl ? 'EN' : 'عربي'}</span>
@@ -426,23 +489,58 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
           )}
 
           {mounted && user ? (
-            <div className="flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-100 p-1 text-xs dark:border-slate-800 dark:bg-slate-900 sm:gap-1.5 sm:ps-2.5 sm:pe-1">
-              <span className="hidden max-w-[110px] truncate font-semibold text-slate-800 dark:text-slate-200 sm:inline">{user.full_name}</span>
-              <button
-                type="button"
-                onClick={() => logout(locale)}
-                aria-label={tr('تسجيل الخروج', 'Log out')}
-                title={tr('تسجيل الخروج', 'Log out')}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-sm font-bold text-rose-600 transition hover:bg-rose-500/15 dark:text-rose-400"
+            <button
+              ref={profileTriggerRef}
+              type="button"
+              aria-expanded={profileMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => {
+                setNotifOpen(false);
+                setQuickJumpOpen(false);
+                setProfileMenuOpen((prev) => !prev);
+              }}
+              aria-label={tr('قائمة الملف الشخصي والحساب', 'User profile menu')}
+              className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100 p-0.5 pe-1.5 text-xs transition hover:border-[var(--brand-primary,#D4AF37)] hover:bg-[var(--brand-primary,#D4AF37)]/[0.06] dark:border-slate-800 dark:bg-slate-900 sm:gap-2 sm:p-1 sm:pe-2"
+            >
+              <UserAvatar user={user} size="xs" />
+              <span
+                dir="ltr"
+                className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                  activeUserRealm === 'PLATFORM'
+                    ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                    : activeUserRealm === 'STAFF'
+                      ? 'bg-sky-500/20 text-sky-700 dark:text-sky-300'
+                      : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                }`}
               >
-                ⇥
-              </button>
-            </div>
+                {activeUserRealm === 'PLATFORM' ? (
+                  'ADMIN'
+                ) : activeUserRealm === 'STAFF' ? (
+                  <>
+                    {tr('موظف', 'STAFF')}
+                    {user.tenant_slug ? <span className="hidden md:inline"> · /{user.tenant_slug}</span> : null}
+                  </>
+                ) : (
+                  <>
+                    {tr('عميل', 'CLIENT')}
+                    {user.tenant_slug ? <span className="hidden md:inline"> · /{user.tenant_slug}</span> : null}
+                  </>
+                )}
+              </span>
+              <span className="hidden max-w-[100px] truncate font-semibold text-slate-800 dark:text-slate-200 md:inline">
+                {user.full_name}
+              </span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 shrink-0 text-slate-500 transition-transform duration-150 ${
+                  profileMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
           ) : (
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1 sm:gap-1.5">
               <Link
                 href={signInHref}
-                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 px-2.5 text-xs font-semibold text-slate-800 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 dark:text-white"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 px-2 text-xs font-semibold text-slate-800 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 dark:text-white sm:h-9 sm:px-2.5"
               >
                 <LogIn className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">{tr('تسجيل الدخول', 'Sign In')}</span>
@@ -463,6 +561,97 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
         {renderTabs('!py-3')}
       </nav>
     </header>
+
+    {/* Viewport-Clamped User Profile Menu Popover */}
+    {mounted && user && profileMenuOpen && (
+      <div
+        ref={profileMenuRef}
+        dir={isRtl ? 'rtl' : 'ltr'}
+        role="menu"
+        aria-label={tr('قائمة الحساب', 'Account menu')}
+        className="fixed inset-x-2 top-[4.25rem] z-[65] w-auto max-w-[calc(100vw-1rem)] rounded-xl border border-slate-200 bg-white p-3 text-start text-xs shadow-2xl dark:border-slate-800 dark:bg-slate-900 sm:inset-x-auto sm:end-6 sm:w-72"
+      >
+        <div className="flex items-center gap-3 border-b border-slate-200 pb-3 dark:border-slate-800">
+          <UserAvatar user={user} size="md" />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="truncate text-sm font-bold text-slate-900 dark:text-white">{user.full_name}</div>
+            <div dir="ltr" className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              {user.phone || user.email || '-'}
+            </div>
+            <div className="text-[10px] font-bold text-[var(--brand-primary,#D4AF37)]">
+              {activeUserRealm === 'PLATFORM'
+                ? tr('مدير المنصة', 'Platform Super Admin')
+                : activeUserRealm === 'STAFF'
+                  ? `${tr('موظف القاعة', 'Tenant Staff')}${user.staff_role ? ` · ${user.staff_role}` : ''}`
+                  : tr('عميل البوابة', 'Portal Client')}
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-2 space-y-1">
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setProfileMenuOpen(false);
+              setQuickProfileSection('PROFILE');
+            }}
+            className="flex min-h-[38px] w-full items-center gap-2 rounded-lg px-2.5 text-start font-semibold text-slate-700 hover:bg-[var(--brand-primary,#D4AF37)]/[0.08] hover:text-slate-950 dark:text-slate-200 dark:hover:text-white"
+          >
+            <UserCheck className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
+            <span>{tr('الملف الشخصي السريع والصورة', 'Quick Profile & Picture')}</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setProfileMenuOpen(false);
+              setQuickProfileSection('PASSWORD');
+            }}
+            className="flex min-h-[38px] w-full items-center gap-2 rounded-lg px-2.5 text-start font-semibold text-slate-700 hover:bg-[var(--brand-primary,#D4AF37)]/[0.08] hover:text-slate-950 dark:text-slate-200 dark:hover:text-white"
+          >
+            <KeyRound className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
+            <span>{tr('تغيير / استعادة كلمة المرور', 'Change / Reset Password')}</span>
+          </button>
+
+          <Link
+            href={dedicatedProfileHref}
+            role="menuitem"
+            onClick={() => setProfileMenuOpen(false)}
+            className="flex min-h-[38px] w-full items-center gap-2 rounded-lg px-2.5 text-start font-semibold text-slate-700 hover:bg-[var(--brand-primary,#D4AF37)]/[0.08] hover:text-slate-950 dark:text-slate-200 dark:hover:text-white"
+          >
+            <Settings2 className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
+            <span>{tr('إعدادات الحساب الكاملة', 'Dedicated Profile Settings')}</span>
+          </Link>
+        </div>
+
+        <div className="mt-2 border-t border-slate-200 pt-2 dark:border-slate-800">
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setProfileMenuOpen(false);
+              logout(locale);
+            }}
+            className="flex min-h-[38px] w-full items-center gap-2 rounded-lg px-2.5 text-start font-bold text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+          >
+            <LogOut className="h-4 w-4" />
+            <span>{tr('تسجيل الخروج', 'Sign Out')}</span>
+          </button>
+        </div>
+      </div>
+    )}
+
+    {mounted && user && (
+      <UserProfileQuickModal
+        open={Boolean(quickProfileSection)}
+        onClose={() => setQuickProfileSection(null)}
+        locale={locale}
+        initialSection={quickProfileSection || 'PROFILE'}
+        dedicatedProfileHref={dedicatedProfileHref}
+      />
+    )}
 
     {/* Viewport-Clamped Notifications Popover (rendered outside backdrop-blur header) */}
     {mounted && user && notifOpen && (
