@@ -248,7 +248,19 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
   };
 
   const tenantName = localizedVenueName(branding.venueName, locale) || branding.venueName;
-  const logoSrc = resolvedTheme === 'dark' ? branding.logoDarkUrl || branding.logoLightUrl : branding.logoLightUrl || branding.logoDarkUrl;
+  const rawLogoSrc = resolvedTheme === 'dark' ? branding.logoDarkUrl || branding.logoLightUrl : branding.logoLightUrl || branding.logoDarkUrl;
+  const mediaOrigin = (process.env.NEXT_PUBLIC_API_URL || 'https://events-ye.services')
+    .replace(/\/api\/v1\/?$/, '')
+    .replace(/\/+$/, '');
+  const logoSrc = rawLogoSrc
+    ? /^https?:\/\//i.test(rawLogoSrc)
+      ? rawLogoSrc
+      : `${mediaOrigin}${rawLogoSrc.startsWith('/') ? '' : '/'}${rawLogoSrc}`
+    : null;
+  const [logoFailed, setLogoFailed] = React.useState(false);
+  React.useEffect(() => {
+    setLogoFailed(false);
+  }, [logoSrc]);
 
   const brandHref = isTenantCtx ? tenantPath(locale, slug, '/venue') : base;
   const brandLabel = title
@@ -317,10 +329,15 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
                 alt="EventLedger"
                 className="h-8 w-auto max-w-[150px] object-contain"
               />
-            ) : mounted && logoSrc ? (
+            ) : mounted && logoSrc && !logoFailed ? (
               <>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={logoSrc} alt={tenantName} className="h-8 w-auto max-w-[96px] shrink-0 rounded-md object-contain" />
+                <img
+                  src={logoSrc}
+                  alt={tenantName}
+                  onError={() => setLogoFailed(true)}
+                  className="h-8 w-auto max-w-[96px] shrink-0 rounded-md object-contain"
+                />
                 <span className="whitespace-normal break-words text-start text-xs font-bold leading-snug text-slate-900 dark:text-white sm:text-sm md:text-base">{brandLabel}</span>
               </>
             ) : (
