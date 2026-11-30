@@ -28,3 +28,4 @@ apps/api/uploads/
 # Exclude release APK and EXE binaries from Git tracking
 apps/web/public/releases/*.apk
 apps/web/public/releases/*.exe
+apps/web/tsconfig.tsbuildinfo
