@@ -3,8 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, Download, Laptop, ShieldCheck, Smartphone } from 'lucide-react';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { apiFetch, getApiBaseUrl } import { isNativeBuild } from '@/lib/api';
-import React, { useEffect, useState } from 'react';
+import { apiFetch, getApiBaseUrl, isNativeBuild } from '@/lib/api';
 import { Check, Copy, Download, Laptop, ShieldCheck, Smartphone } from 'lucide-react';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, getApiBaseUrl } from '@/lib/api';
