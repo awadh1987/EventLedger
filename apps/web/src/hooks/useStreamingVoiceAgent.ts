@@ -50,7 +50,9 @@ interface SpeechRecognitionLike {
 function stripMarkdownForSpeech(text: string): string {
   return (text || '')
     .replace(/[*_`]+/g, '')
-    .replace(/^\s*(?:[#•\-]+|\d+[.)])\s*/gm, '')
+    .replace(/•/g, ' ')
+    .replace(/^\s*(?:[#-]+|\d+[.)])\s*/gm, '')
+    .replace(/(^|[\s،؛.!?])#+\s*/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -59,18 +61,23 @@ function splitSpeechClausesClient(text: string): string[] {
   const clean = stripMarkdownForSpeech(text);
   if (!clean) return [];
   const rawParts = clean
-    .split(/(?<=[.!؟\n])\s+/)
+    .split(/(?<=[،؛.:!؟\n])\s+/)
     .map((p) => p.trim())
     .filter(Boolean);
   const parts = rawParts.length > 0 ? rawParts : [clean];
   const out: string[] = [];
   for (const part of parts) {
-    if (part.length <= 200) {
-      out.push(part);
-    } else {
-      for (let i = 0; i < part.length; i += 200) {
-        out.push(part.slice(i, i + 200).trim());
-      }
+    let remaining = part;
+    while (remaining.length > 200) {
+      const slice = remaining.slice(0, 200);
+      const lastSpace = slice.lastIndexOf(' ');
+      const splitAt = lastSpace >= 40 ? lastSpace : 200;
+      const head = remaining.slice(0, splitAt).trim();
+      if (head) out.push(head);
+      remaining = remaining.slice(splitAt).trim();
+    }
+    if (remaining) {
+      out.push(remaining);
     }
   }
   return out.filter(Boolean);
@@ -249,6 +256,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
   const resolveClauseDoneRef = useRef<(() => void) | null>(null);
   const nativeTtsResolversRef = useRef<Map<string, (status: string) => void>>(new Map());
   const missingVoiceWarnedRef = useRef(false);
+  const fatalVoiceStopRef = useRef(false);
 
   const activeTurnIdsRef = useRef<{ conversationId: string | null; messageId: string | null }>({
     conversationId: null,
@@ -407,6 +415,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
 
   const stopPlaybackSilent = useCallback(() => {
     playbackEpochRef.current += 1;
+    fatalVoiceStopRef.current = false;
     queueRef.current = [];
     playingRef.current = false;
     deferredBargeInRef.current = null;
@@ -507,6 +516,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
         }
 
         if (speakResult.startsWith('MISSING_LANG')) {
+          fatalVoiceStopRef.current = true;
           setVoiceError(
             locale === 'ar'
               ? 'حزمة النطق العربي غير مثبتة على هذا الجهاز. فعّل Google Speech Services (العربية) من إعدادات الهاتف لسماع الردود.'
@@ -519,7 +529,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
         }
 
         return await new Promise<boolean>((resolve) => {
-          const timeoutMs = Math.max(6000, estMs * 3);
+          const timeoutMs = Math.max(10000, estMs * 3);
           let settled = false;
           const finish = (ok: boolean) => {
             if (settled) return;
@@ -533,6 +543,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
             if (status === 'done') {
               finish(true);
             } else if (status.startsWith('MISSING_LANG')) {
+              fatalVoiceStopRef.current = true;
               setVoiceError(
                 locale === 'ar'
                   ? 'حزمة النطق العربي غير مثبتة على هذا الجهاز. فعّل Google Speech Services (العربية) من إعدادات الهاتف.'
@@ -577,7 +588,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
             window.clearTimeout(tid);
             resolve(ok && epoch === playbackEpochRef.current);
           };
-          const tid = window.setTimeout(() => finish(true), Math.max(6000, estMs * 3));
+          const tid = window.setTimeout(() => finish(true), Math.max(10000, estMs * 3));
           try {
             const utt = new SpeechSynthesisUtterance(cleanText);
             utt.lang = chosenVoice?.lang || targetLang;
@@ -688,15 +699,20 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
   const pumpQueue = useCallback(async () => {
     if (playingRef.current) return;
     const epoch = playbackEpochRef.current;
+    fatalVoiceStopRef.current = false;
     playingRef.current = true;
     setIsSpeaking(true);
 
-    while (queueRef.current.length > 0 && epoch === playbackEpochRef.current) {
+    while (
+      queueRef.current.length > 0 &&
+      epoch === playbackEpochRef.current &&
+      !fatalVoiceStopRef.current
+    ) {
       const next = queueRef.current.shift();
       setQueuedCount(queueRef.current.length);
       if (!next) break;
-      const ok = await playSinglePacket(next, epoch);
-      if (!ok) break;
+      await playSinglePacket(next, epoch);
+      if (epoch !== playbackEpochRef.current || fatalVoiceStopRef.current) break;
     }
 
     if (epoch === playbackEpochRef.current) {
@@ -730,6 +746,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
   const prepareNewVoiceTurn = useCallback(
     (conversationId?: string | null) => {
       playbackEpochRef.current += 1;
+      fatalVoiceStopRef.current = false;
       queueRef.current = [];
       playingRef.current = false;
       clearTimersAndActiveNodes();

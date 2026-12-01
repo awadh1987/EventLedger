@@ -31,7 +31,7 @@ from app.models.users import ClientProfile, StaffProfile, StaffRole, User, UserT
 from app.models.venue import Hall
 from app.routers.public_onboarding import seed_tenant_defaults
 from app.services.agent_gemini_service import AgentGeminiService
-from app.services.agent_security_service import redact_agent_text
+from app.services.agent_security_service import redact_agent_text, split_into_speech_clauses
 
 settings.DEBUG = True
 
@@ -85,6 +85,10 @@ def test_gemini_config_defaults_and_model_selection():
     assert hasattr(compat_config.settings, "GEMINI_API_KEY")
     assert hasattr(compat_config.settings, "GEMINI_MODEL")
     assert hasattr(compat_config.settings, "GEMINI_TIMEOUT_SECONDS")
+    assert settings.GEMINI_MAX_OUTPUT_TOKENS == 4096
+    assert settings.GEMINI_TIMEOUT_SECONDS == 25.0
+    assert settings.GEMINI_ATTEMPT_TIMEOUT_SECONDS == 16.0
+    assert settings.GEMINI_HISTORY_LIMIT == 16
 
     orig_model = settings.GEMINI_MODEL
     orig_legacy = settings.AGENT_LLM_MODEL
@@ -167,6 +171,8 @@ async def test_gemini_http_headers_thought_stripping_and_404_model_fallback():
             assert "AIzaMockSecretKeyValue" not in str(req.url)
             assert "key=" not in str(req.url)
             assert req.headers.get("x-goog-api-key") == "AIzaMockSecretKeyValue123456789"
+            req_body = json.loads(req.content.decode("utf-8"))
+            assert req_body["generationConfig"]["maxOutputTokens"] == 4096
         assert "INTERNAL_THOUGHT_MUST_NOT_LEAK" not in res["screen_text"]
         assert "**القاعات المتاحة**" in res["screen_text"]
         assert "**" not in res["spoken_text"]
@@ -228,6 +234,66 @@ async def test_gemini_503_high_demand_cascade_failover():
         settings.GEMINI_API_KEY = orig_key
         settings.GEMINI_MODEL = orig_model
         settings.GEMINI_FALLBACK_MODELS = orig_fallbacks
+
+
+@pytest.mark.asyncio
+async def test_gemini_full_spoken_expansion_and_clause_wrapping():
+    detailed_screen = (
+        "**دليل التشغيل والفعاليات الشامل في قصر الأمراء:**\n"
+        "• **قاعات الأفراح والمؤتمرات:** يمكنك استعراض توفر القاعة الملكية وقاعات الرجال والنساء لفترات المقيل والزفة مع دعم دمج القاعتين ومتابعة الحجوزات المؤقتة بدقة.\n"
+        "• **المالية والضبط المحاسبي:** يدعم النظام الفواتير والقيود المزدوجة ومراجعة إثباتات الدفع عبر الكريمي وجيب وجوالي ون كاش مع حجز مبلغ التأمين ومتابعة المتبقي.\n"
+        "# **بوابة الأمن وملفات التشغيل:** تتيح بوابة القاعة التحقق المباشر عبر الكاميرا والنطق الصوتي الفوري واستيراد قوائم الضيوف."
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return _gemini_ok_response(
+            detailed_screen,
+            "إليك ملخص النظام.",
+        )
+
+    orig_key = settings.GEMINI_API_KEY
+    orig_model = settings.GEMINI_MODEL
+    try:
+        settings.GEMINI_API_KEY = "AQ.Ab8RN6MockSpokenExpansionKey12345"
+        settings.GEMINI_MODEL = "gemini-4-hydrogen"
+        res = await AgentGeminiService.generate_interactive_reply(
+            locale="ar",
+            portal_realm="STAFF",
+            identity_mode="TENANT_COWORKER",
+            venue_name="قصر الأمراء",
+            tenant_currency="YER",
+            role_label="المالك",
+            user_first_name="أحمد",
+            allowed_tools=[],
+            dialect_hint="YEMENI_SANAANI",
+            preferred_dialect="AUTO",
+            voice_tone="EXECUTIVE",
+            matched_terms=[],
+            history_messages=[],
+            clean_user_text="اشرح لي تفاصيل النظام كاملة",
+            transport=httpx.MockTransport(handler),
+        )
+        assert res is not None
+        spoken = res["spoken_text"]
+        assert len(spoken) >= 250
+        assert "قاعات الأفراح والمؤتمرات" in spoken
+        assert "المالية والضبط المحاسبي" in spoken
+        assert "بوابة الأمن وملفات التشغيل" in spoken
+        for token in ("*", "_", "#", "`", "•"):
+            assert token not in spoken
+
+        clauses = split_into_speech_clauses(spoken)
+        assert len(clauses) >= 3
+        assert all(1 <= len(c) <= 220 for c in clauses)
+        assert all(all(tok not in c for tok in ("*", "_", "#", "`", "•")) for c in clauses)
+        unpunctuated = " ".join(["كلمة"] * 80)
+        wrapped = split_into_speech_clauses(unpunctuated)
+        assert len(wrapped) >= 2
+        assert all(len(c) <= 220 for c in wrapped)
+        assert " ".join(wrapped) == unpunctuated
+    finally:
+        settings.GEMINI_API_KEY = orig_key
+        settings.GEMINI_MODEL = orig_model
 
 
 @pytest.mark.asyncio

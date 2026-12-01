@@ -38,7 +38,8 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_CLAUSE_SPLIT_RE = re.compile(r"(?<=[،؛.؟!?\n])\s+")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[،؛.:؟!?\n])\s+")
+_MAX_SPEECH_CLAUSE_CHARS = 220
 
 
 def redact_agent_text(text: str) -> str:
@@ -89,6 +90,33 @@ def sanitize_untrusted_input(raw_text: str, *, max_chars: int = 12000) -> dict[s
     }
 
 
+def _wrap_speech_segment(segment: str, max_chars: int = _MAX_SPEECH_CLAUSE_CHARS) -> list[str]:
+    """Split long unpunctuated speech segments at word boundaries without mid-word cuts."""
+    words = segment.split()
+    if not words:
+        return []
+    chunks: list[str] = []
+    current = ""
+    for word in words:
+        if len(word) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            for idx in range(0, len(word), max_chars):
+                chunks.append(word[idx : idx + max_chars])
+            continue
+        candidate = f"{current} {word}".strip() if current else word
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = word
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def split_into_speech_clauses(text: str) -> list[str]:
     """Split text at natural Arabic/English punctuation boundaries for gapless streaming TTS."""
     clean = " ".join((text or "").splitlines()).strip()
@@ -97,13 +125,17 @@ def split_into_speech_clauses(text: str) -> list[str]:
     raw_parts = [p.strip() for p in _CLAUSE_SPLIT_RE.split(text.strip()) if p.strip()]
     merged: list[str] = []
     for part in raw_parts:
-        line = " ".join(part.split())
-        if not line:
-            continue
-        if merged and len(line) < 12:
-            merged[-1] = f"{merged[-1]} {line}".strip()
-        else:
-            merged.append(line)
+        for line in _wrap_speech_segment(" ".join(part.split())):
+            if not line:
+                continue
+            if (
+                merged
+                and len(line) < 12
+                and len(merged[-1]) + 1 + len(line) <= _MAX_SPEECH_CLAUSE_CHARS
+            ):
+                merged[-1] = f"{merged[-1]} {line}".strip()
+            else:
+                merged.append(line)
     return merged
 
 

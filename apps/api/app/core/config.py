@@ -27,9 +27,11 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-4-hydrogen"
     GEMINI_FALLBACK_MODELS: str = "gemini-3.8-flash,gemini-3.5-flash-lite"
-    GEMINI_TIMEOUT_SECONDS: float = 12.0
+    GEMINI_TIMEOUT_SECONDS: float = 25.0
+    GEMINI_ATTEMPT_TIMEOUT_SECONDS: float = 16.0
     GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
-    GEMINI_MAX_OUTPUT_TOKENS: int = 1536
+    GEMINI_MAX_OUTPUT_TOKENS: int = 4096
+    GEMINI_HISTORY_LIMIT: int = 16
     GEMINI_TEMPERATURE: float = 0.45
     OPENAI_API_KEY: str = ""
     AGENT_MAX_ATTACHMENT_MB: int = 15

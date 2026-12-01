@@ -2688,14 +2688,14 @@ class AgentService:
                     if variant == 0
                     else f"{prefix}مرحباً مجدداً{name_suffix_ar}! أنا معك في {assistant_ar}؛ اختر أحد الإجراءات بالأسفل أو اكتب طلبك حول المنشآت والحوكمة."
                 )
-                spoken_ar = f"أهلاً بك{name_suffix_ar}، أنا {assistant_ar}. كيف يمكنني خدمتك اليوم؟"
+                spoken_ar = _clean_speech_text(screen_ar)
                 screen_en = (
                     f"{prefix}Hello{name_suffix_en}! I am your {assistant_en} for EventLedger platform governance. "
                     f"How can I help with tenant health, tier quotas, or backup readiness today?"
                     if variant == 0
                     else f"{prefix}Welcome back{name_suffix_en}! Pick a quick action below or ask me about platform health and backups."
                 )
-                spoken_en = f"Hello{name_suffix_en}, I am your {assistant_en}. How can I help you today?"
+                spoken_en = _clean_speech_text(screen_en)
             elif realm == "CLIENT":
                 screen_ar = (
                     f"{prefix}أهلاً وسهلاً بك{name_suffix_ar} في {venue_ar}! أنا {assistant_ar}. "
@@ -2703,14 +2703,14 @@ class AgentService:
                     if variant == 0
                     else f"{prefix}مرحباً بك من جديد{name_suffix_ar} في {venue_ar}! كيف أستطيع خدمتك الآن بخصوص فعاليتك أو قاعاتنا؟"
                 )
-                spoken_ar = f"أهلاً بك{name_suffix_ar} في {venue_ar}، أنا {assistant_ar}. كيف أساعدك اليوم في فعاليتك؟"
+                spoken_ar = _clean_speech_text(screen_ar)
                 screen_en = (
                     f"{prefix}Hello{name_suffix_en} and welcome to {venue_en}! I am your {assistant_en}. "
                     f"I can help you review your event milestones, find hall GPS directions, or upload a receipt or guest list."
                     if variant == 0
                     else f"{prefix}Welcome back{name_suffix_en} to {venue_en}! How can I assist with your event or halls right now?"
                 )
-                spoken_en = f"Welcome{name_suffix_en} to {venue_en}. I am your {assistant_en}; how can I assist today?"
+                spoken_en = _clean_speech_text(screen_en)
             else:
                 if "verify_gate_pass_clearance" in allowed_tool_names and "financial_pnl_and_deposit_summary" not in allowed_tool_names:
                     cap_ar = "فحص تصاريح QR بكاميرا البوابة المباشرة والنطق الصوتي الفوري، أو متابعة الإيجاز اليومي"
@@ -2727,30 +2727,30 @@ class AgentService:
                     if variant == 0
                     else f"{prefix}حياك الله{name_suffix_ar} في {venue_ar}! أنا جاهز في {assistant_ar} ({role_label}) — اختر إحدى البطاقات بالأسفل أو اكتب سؤالك مباشرة."
                 )
-                spoken_ar = f"أهلاً بك{name_suffix_ar} في {venue_ar}، أنا {assistant_ar}. أخبرني بما تحتاج البدء به."
+                spoken_ar = _clean_speech_text(screen_ar)
                 screen_en = (
                     f"{prefix}Hello{name_suffix_en}! Welcome to {venue_en}. I am your {assistant_en} ({role_label}).\n"
                     f"I can help you with {cap_en}. What would you like to check first?"
                     if variant == 0
                     else f"{prefix}Welcome back{name_suffix_en} to {venue_en}! Tap one of the quick suggestions below or tell me what you need."
                 )
-                spoken_en = f"Hello{name_suffix_en}, I am your {assistant_en} at {venue_en}. What would you like to check first?"
+                spoken_en = _clean_speech_text(screen_en)
             return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
 
         if intent == "SYSTEM_OVERVIEW":
             if variant == 1:
                 screen_ar = (
-                    f"{prefix}تذكير سريع بنظام EventLedger ودور {assistant_ar} معك في {venue_ar}:\n"
+                    f"{prefix}تذكير سريع بنظام EventLedger (إيفنت ليدجر) ودور {assistant_ar} معك في {venue_ar}:\n"
                     f"• يجمع النظام حجز القاعات (فترات المقيل والزفة وحماية الحجوزات المؤقتة)، المالية والمحاسبة بالقيود المزدوجة وإثباتات الدفع المحلية، وأوامر التشغيل BEO وبوابة الأمن QR.\n"
                     f"• كل عملية هنا معزولة بنطاق منشأتك وصلاحياتك ({role_label})، وأي تعديل مهم يتطلب موافقتك الواضحة أولاً."
                 )
-                spoken_ar = f"يجمع نظام إيفنت ليدجر إدارة القاعات والمالية وأوامر التشغيل وبوابة الأمن، مع الالتزام الكامل بصلاحياتك في {venue_ar}."
+                spoken_ar = _clean_speech_text(screen_ar)
                 screen_en = (
                     f"{prefix}Quick recap of EventLedger and how {assistant_en} works for you at {venue_en}:\n"
                     f"• Unifies hall scheduling (Maqil/Zaffa sessions & provisional holds), double-entry accounting with local payment proof review, and BEO operations plus live QR gate clearance.\n"
                     f"• Every answer and action is strictly scoped to your tenant and role ({role_label}), with explicit confirmation before mutating records."
                 )
-                spoken_en = f"EventLedger unifies hall bookings, double-entry finance, operations, and live QR gate verification, strictly scoped to your role."
+                spoken_en = _clean_speech_text(screen_en)
                 return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
 
             if realm == "CLIENT":
@@ -2760,18 +2760,14 @@ class AgentService:
                     f"• استعراض القاعات وموقع الخرائط GPS، وإرسال ملاحظاتك أو قوائم الضيوف لإدارة القاعة.\n"
                     f"وبصفتي **{assistant_ar}**، أساعدك كتابةً وصوتياً في استعراض بيانات فعاليتك ومرفقاتك بأمان وخصوصية تامة."
                 )
-                spoken_ar = (
-                    f"منصة إيفنت ليدجر تمنحك متابعة واضحة لفعاليتك في {venue_ar} من جدول الدفعات حتى موقع القاعات، وأنا {assistant_ar} لمساعدتك صوتياً وكتابياً."
-                )
+                spoken_ar = _clean_speech_text(screen_ar)
                 screen_en = (
                     f"{prefix}Happy to introduce the platform! **EventLedger** helps guests at {venue_en} manage every stage of their event clearly:\n"
                     f"• Track your booking status, payment milestones, and deposit receipt reviews.\n"
                     f"• View hall details and GPS directions, upload guest lists, and send requests to the venue team.\n"
                     f"As your **{assistant_en}**, I help you check schedules, read attachments, and stay informed via text or voice."
                 )
-                spoken_en = (
-                    f"EventLedger gives you clear tracking for your event, payments, and venue directions at {venue_en}. I am your {assistant_en} to help anytime."
-                )
+                spoken_en = _clean_speech_text(screen_en)
                 return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
 
             role_caps_ar: list[str] = []
@@ -2804,10 +2800,7 @@ class AgentService:
                 f"• **التشغيل وبوابة الأمن:** أوامر التشغيل (BEO)، وبوابة فحص QR بالكاميرا المباشرة مع النطق الصوتي والعمل دون اتصال.\n"
                 f"• **دوري معك ({role_label} في {venue_scope_ar}):** {caps_line_ar}، بالإضافة إلى قراءة الإيصالات والملفات (OCR/Excel) بشرط تأكيدك قبل أي تعديل."
             )
-            spoken_ar = (
-                f"أنا {assistant_ar} في منصة إيفنت ليدجر لإدارة القاعات والفعاليات، من الحجوزات والمالية حتى التشغيل وبوابة الأمن. "
-                f"ضمن صلاحياتك الحالية كـ {role_label} أستطيع مساعدتك في {caps_line_ar}."
-            )
+            spoken_ar = _clean_speech_text(screen_ar)
             screen_en = (
                 f"{prefix}Hello! I am the **{assistant_en}** in **EventLedger**, a complete operating system for event venues and hospitality halls.\n"
                 f"• **Halls & Bookings:** Manages schedules, afternoon Maqil & evening Zaffa sessions, adjacent hall pairing, and provisional hold expiration.\n"
@@ -2815,10 +2808,7 @@ class AgentService:
                 f"• **Operations & Security Gate:** Event BEO coordination plus live camera QR clearance with spoken entry verification and offline support.\n"
                 f"• **Your Scope ({role_label} at {venue_scope_en}):** {caps_line_en}, plus OCR receipt & spreadsheet extraction with manual confirmation before any change."
             )
-            spoken_en = (
-                f"I am the {assistant_en} on EventLedger, an end-to-end platform for venue bookings, double-entry accounting, BEO operations, and live QR security clearance. "
-                f"Within your {role_label} role, I can assist with {caps_line_en}."
-            )
+            spoken_en = _clean_speech_text(screen_en)
             return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
 
         if intent == "HOWTO_MEDIA":
@@ -2828,14 +2818,14 @@ class AgentService:
                 f"• الضغط على أيقونة **المرفق (📎)** لرفع ملف PDF أو Excel أو CSV أو Word لقائمة ضيوف أو أصناف مخزون أو ملاحظات BEO.\n"
                 f"• أو **لصق لقطة شاشة** مباشرة داخل حقل الكتابة (Ctrl+V)، مع مراجعتك وتأكيدك قبل حفظ أي بيانات."
             )
-            spoken_ar = "يمكنك استخدام زر الكاميرا لقراءة صورة الإيصال، أو زر المرفقات لرفع ملفات إكسل والبي دي إف، ولن يُعتمد أي تعديل إلا بعد تأكيدك."
+            spoken_ar = _clean_speech_text(screen_ar)
             screen_en = (
                 f"{prefix}You can process receipts and files right from the bottom composer bar:\n"
                 f"• Click **Camera (OCR)** to inspect a Kuraimi/Jaib/Jawali receipt image and extract its reference and amount.\n"
                 f"• Click **Attach** to upload PDF, Excel, CSV, Word, or JSON files for guest lists, inventory, or BEO notes.\n"
                 f"• You can also paste screenshots directly into the input box; everything stays preview-only until you confirm."
             )
-            spoken_en = "Use the camera or attachment buttons in the composer bar to scan receipts or import spreadsheets, and confirm before saving changes."
+            spoken_en = _clean_speech_text(screen_en)
             return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
 
         if intent == "GRATITUDE":
@@ -2844,13 +2834,13 @@ class AgentService:
                 if variant == 0
                 else f"{prefix}تحت أمرك دائماً{name_suffix_ar}! أخبرني متى ما احتجت أي فحص أو متابعة جديدة."
             )
-            spoken_ar = f"العفو{name_suffix_ar}، يسعدني خدمتك دائماً."
+            spoken_ar = _clean_speech_text(screen_ar)
             screen_en = (
                 f"{prefix}You're very welcome{name_suffix_en}! Let me know anytime if you'd like to check anything else."
                 if variant == 0
                 else f"{prefix}Glad to help{name_suffix_en}! Pick a suggestion below or ask another question anytime."
             )
-            spoken_en = f"You're welcome{name_suffix_en}. Let me know if you need anything else."
+            spoken_en = _clean_speech_text(screen_en)
             return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
 
         # GENERAL_ASSIST fallback without running heavy tools needlessly
@@ -2860,14 +2850,14 @@ class AgentService:
             if variant == 0
             else f"{prefix}لم أحدد طلباً تشغيلياً مباشراً من رسالتك الأخيرة، لكن يمكنك اختيار أحد الاقتراحات بالأسفل أو كتابة ما تبحث عنه بدقة وسأنفذه لك وفق صلاحياتك."
         )
-        spoken_ar = f"أنا {assistant_ar} جاهز لمساعدتك؛ يمكنك اختيار أحد الاقتراحات أو كتابة طلبك وسأتابع معك فوراً."
+        spoken_ar = _clean_speech_text(screen_ar)
         screen_en = (
             f"{prefix}I'm here as your **{assistant_en}** ({role_label}).\n"
             f"Ask naturally about what you'd like to review — halls, provisional holds, authorized financial summaries, live QR gate checks, or system capabilities — or pick a suggestion below."
             if variant == 0
             else f"{prefix}Could you clarify what you'd like to check next? You can also tap any of the suggested actions below."
         )
-        spoken_en = f"I am your {assistant_en}. Tell me what you would like to review, or tap a suggested action below."
+        spoken_en = _clean_speech_text(screen_en)
         return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
 
     @staticmethod
@@ -3084,13 +3074,14 @@ class AgentService:
             db.add(conv)
             await db.flush()
 
+        history_limit = max(4, int(getattr(settings, "GEMINI_HISTORY_LIMIT", 16) or 16))
         recent_msg_rows = list(
             (
                 await db.execute(
                     select(AgentMessage)
                     .where(AgentMessage.conversation_id == conv.id)
                     .order_by(AgentMessage.created_at.desc())
-                    .limit(8)
+                    .limit(history_limit)
                 )
             )
             .scalars()

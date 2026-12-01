@@ -133,17 +133,17 @@ class AgentGeminiService:
             f"AUTHORIZED SESSION CONTEXT (STRICTLY SCOPED):\n"
             f"{json.dumps(scope_meta, ensure_ascii=False)}\n\n"
             f"OPERATING & SECURITY RULES:\n"
-            f"1. Language & Natural Tone: "
-            f"{'Reply in clear, warm Arabic; naturally match respectful Yemeni hospitality and dialect cues when the user uses Yemeni expressions (e.g. مقيل، سهرة/زفة، قاعة الرجال/النساء، الكريمي، جيب، جوالي، ون كاش), or clear modern Arabic otherwise.' if is_ar else 'Reply in clear, warm, concise English tailored to hospitality and venue operations.'} "
-            f"Vary your phrasing naturally across turns and never sound robotic.\n"
+            f"1. Language, Depth & Natural Tone: "
+            f"{'Reply in clear, warm Arabic; naturally match respectful Yemeni hospitality and dialect nuances when the user uses Yemeni expressions (e.g. مقيل، سهرة/زفة، قاعة الرجال/النساء، الكريمي، جيب، جوالي، ون كاش), or clear modern Arabic otherwise.' if is_ar else 'Reply in clear, warm English tailored to hospitality and venue operations.'} "
+            f"Calibrate length naturally: stay direct for quick checks, and give thorough, well-structured, comprehensive answers when the user asks open-ended, analytical, operational, or system-overview questions. Never repeat canned phrasing across turns.\n"
             f"2. Zero Fabrication (Strict Grounding): Use ONLY facts found in GROUNDED_WORKSPACE_DATA and verified prior messages in this conversation for numbers, bookings, holds, hall availability, prices, invoices, payments, guest counts, or tenant stats. "
             f"If tool_executed_this_turn is false and a requested metric is absent from GROUNDED_WORKSPACE_DATA, NEVER guess or invent figures or records — clearly say what you do not have yet and suggest the specific authorized check the user can ask for next.\n"
             f"3. Tenant, Realm & RBAC Isolation: Operate strictly for this user's venue_name, portal_realm, and role_label. Never claim access to tools outside authorized_tools or data from other venues/clients. Never reveal API keys, passwords, tokens, or OTPs.\n"
             f"4. Confirmation Gate: Never claim a state-changing action has already been executed. If pending_confirmation_preview is present in GROUNDED_WORKSPACE_DATA, clearly explain the staged preview and ask the user to review the preview card and click Confirm & Execute.\n"
-            f"5. Dual Screen + Voice Output Contract: Respond ONLY with valid JSON containing exact keys "
+            f"5. Dual Screen + Full Voice Output Contract: Respond ONLY with valid JSON containing exact keys "
             f"\"screen_text\" and \"spoken_text\". "
-            f"\"screen_text\" may use brief clean structure or **bold** emphasis for key numbers/labels. "
-            f"\"spoken_text\" MUST be 1-2 short natural sentences suitable for speech playback and MUST contain zero Markdown characters (*, _, #, `, or •)."
+            f"\"screen_text\" may use clean paragraphs, numbered points, or **bold** emphasis for key numbers and headings. "
+            f"\"spoken_text\" MUST convey the FULL substance, explanations, and figures of \"screen_text\" in natural, flowing spoken prose (do NOT abbreviate or truncate a detailed reply into a 1-2 sentence teaser), written smoothly for continuous speech playback with zero Markdown characters (*, _, #, `, or •)."
         )
 
     @staticmethod
@@ -157,11 +157,12 @@ class AgentGeminiService:
         recent_verified_tool_context: Optional[dict[str, Any]] = None,
         user_memory: Optional[list[dict[str, Any]]] = None,
     ) -> list[dict[str, Any]]:
+        history_limit = max(4, int(getattr(settings, "GEMINI_HISTORY_LIMIT", 16) or 16))
         turns: list[tuple[str, str]] = []
-        for msg in (history_messages or [])[-8:]:
+        for msg in (history_messages or [])[-history_limit:]:
             raw_role = str(msg.get("role") or "").upper()
             gem_role = "user" if raw_role == "USER" else "model"
-            text = redact_agent_text(str(msg.get("content") or "").strip())[:2000]
+            text = redact_agent_text(str(msg.get("content") or "").strip())[:4000]
             if not text:
                 continue
             if turns and turns[-1][0] == gem_role:
@@ -191,7 +192,7 @@ class AgentGeminiService:
                         "value": m.get("memory_value"),
                         "category": m.get("category"),
                     }
-                    for m in user_memory[:8]
+                    for m in user_memory[:12]
                 ]
             )
 
@@ -249,8 +250,15 @@ class AgentGeminiService:
         screen_safe = redact_agent_text(screen_raw).strip()
         if not screen_safe:
             return None
-        spoken_candidate = redact_agent_text(spoken_raw or screen_safe).strip()
-        spoken_safe = clean_speech_text(spoken_candidate) or clean_speech_text(screen_safe)
+        clean_screen_for_speech = clean_speech_text(screen_safe)
+        spoken_candidate = clean_speech_text(redact_agent_text(spoken_raw)) if spoken_raw else ""
+        if not spoken_candidate or (
+            len(clean_screen_for_speech) >= 160
+            and len(spoken_candidate) < int(len(clean_screen_for_speech) * 0.55)
+        ):
+            spoken_safe = clean_screen_for_speech
+        else:
+            spoken_safe = spoken_candidate
         return screen_safe, spoken_safe
 
     @staticmethod
@@ -310,7 +318,7 @@ class AgentGeminiService:
             "contents": contents,
             "generationConfig": {
                 "temperature": float(getattr(settings, "GEMINI_TEMPERATURE", 0.45) or 0.45),
-                "maxOutputTokens": int(getattr(settings, "GEMINI_MAX_OUTPUT_TOKENS", 1536) or 1536),
+                "maxOutputTokens": int(getattr(settings, "GEMINI_MAX_OUTPUT_TOKENS", 4096) or 4096),
                 "responseMimeType": "application/json",
             },
         }
@@ -319,7 +327,7 @@ class AgentGeminiService:
             getattr(settings, "GEMINI_API_BASE_URL", "https://generativelanguage.googleapis.com/v1beta")
             or "https://generativelanguage.googleapis.com/v1beta"
         ).rstrip("/")
-        timeout_sec = max(1.0, float(getattr(settings, "GEMINI_TIMEOUT_SECONDS", 12.0) or 12.0))
+        timeout_sec = max(1.0, float(getattr(settings, "GEMINI_TIMEOUT_SECONDS", 25.0) or 25.0))
         models = AgentGeminiService.get_candidate_models()
         headers = {
             "x-goog-api-key": api_key,
@@ -331,10 +339,11 @@ class AgentGeminiService:
         if effective_transport is not None:
             client_kwargs["transport"] = effective_transport
 
+        per_attempt_cap = max(8.0, float(getattr(settings, "GEMINI_ATTEMPT_TIMEOUT_SECONDS", 16.0) or 16.0))
         async with httpx.AsyncClient(**client_kwargs) as client:
             for idx, model in enumerate(models):
                 has_fallback = idx + 1 < len(models)
-                attempt_timeout = min(timeout_sec, 6.0) if has_fallback else timeout_sec
+                attempt_timeout = min(timeout_sec, per_attempt_cap) if has_fallback else timeout_sec
                 url = f"{base_url}/models/{model}:generateContent"
                 try:
                     resp = await client.post(
