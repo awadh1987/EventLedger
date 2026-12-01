@@ -19,6 +19,8 @@ from app.services.agent_security_service import (
 logger = logging.getLogger(__name__)
 
 _DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+_DEFAULT_FALLBACK_MODELS = "gemini-3.8-flash,gemini-3.5-flash-lite"
+_RETRYABLE_STATUS_CODES = frozenset({404, 429, 500, 502, 503, 504})
 _VALID_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,80}$")
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
 
@@ -65,7 +67,7 @@ class AgentGeminiService:
             getattr(
                 settings,
                 "GEMINI_FALLBACK_MODELS",
-                "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-2.5-flash",
+                _DEFAULT_FALLBACK_MODELS,
             )
             or ""
         )
@@ -331,23 +333,42 @@ class AgentGeminiService:
 
         async with httpx.AsyncClient(**client_kwargs) as client:
             for idx, model in enumerate(models):
+                has_fallback = idx + 1 < len(models)
+                attempt_timeout = min(timeout_sec, 6.0) if has_fallback else timeout_sec
                 url = f"{base_url}/models/{model}:generateContent"
                 try:
-                    resp = await client.post(url, headers=headers, json=payload)
+                    resp = await client.post(
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=httpx.Timeout(attempt_timeout),
+                    )
                 except httpx.TimeoutException:
-                    logger.warning("Gemini request timed out after %.1fs for model=%s", timeout_sec, model)
+                    logger.warning(
+                        "Gemini request timed out after %.1fs for model=%s",
+                        attempt_timeout,
+                        model,
+                    )
+                    if has_fallback:
+                        continue
                     return None
                 except httpx.HTTPError as exc:
                     logger.warning("Gemini HTTP error for model=%s: %s", model, type(exc).__name__)
+                    if has_fallback:
+                        continue
                     return None
                 except Exception as exc:
                     logger.warning("Unexpected Gemini error for model=%s: %s", model, type(exc).__name__)
                     return None
 
-                if resp.status_code == 404 and idx + 1 < len(models):
-                    logger.warning("Gemini model=%s unavailable (404); falling back to next model", model)
-                    continue
                 if resp.status_code != 200:
+                    if resp.status_code in _RETRYABLE_STATUS_CODES and has_fallback:
+                        logger.warning(
+                            "Gemini model=%s returned status=%s; failing over to next model",
+                            model,
+                            resp.status_code,
+                        )
+                        continue
                     logger.warning("Gemini model=%s returned status=%s; using deterministic fallback", model, resp.status_code)
                     return None
 

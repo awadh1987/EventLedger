@@ -1,3 +1,6 @@
+import os
+from typing import Any
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,7 +26,7 @@ class Settings(BaseSettings):
     AGENT_LLM_MODEL: str = "gemini-4-hydrogen"
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-4-hydrogen"
-    GEMINI_FALLBACK_MODELS: str = "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-2.5-flash"
+    GEMINI_FALLBACK_MODELS: str = "gemini-3.8-flash,gemini-3.5-flash-lite"
     GEMINI_TIMEOUT_SECONDS: float = 12.0
     GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
     GEMINI_MAX_OUTPUT_TOKENS: int = 1536
@@ -44,6 +47,10 @@ class Settings(BaseSettings):
     SUPER_ADMIN_NAME: str = "Platform Super Admin"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.APP_ENV.lower() == "test" and "GEMINI_API_KEY" not in os.environ:
+            self.GEMINI_API_KEY = ""
 
 
 settings = Settings()

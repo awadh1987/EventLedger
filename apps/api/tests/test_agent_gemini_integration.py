@@ -31,6 +31,7 @@ from app.models.users import ClientProfile, StaffProfile, StaffRole, User, UserT
 from app.models.venue import Hall
 from app.routers.public_onboarding import seed_tenant_defaults
 from app.services.agent_gemini_service import AgentGeminiService
+from app.services.agent_security_service import redact_agent_text
 
 settings.DEBUG = True
 
@@ -87,15 +88,18 @@ def test_gemini_config_defaults_and_model_selection():
 
     orig_model = settings.GEMINI_MODEL
     orig_legacy = settings.AGENT_LLM_MODEL
+    orig_fallbacks = settings.GEMINI_FALLBACK_MODELS
     try:
         settings.GEMINI_MODEL = "gemini-4-hydrogen"
         settings.AGENT_LLM_MODEL = "gemini-4-hydrogen"
+        settings.GEMINI_FALLBACK_MODELS = "gemini-3.8-flash,gemini-3.5-flash-lite"
         assert AgentGeminiService.get_configured_model() == "gemini-4-hydrogen"
-        assert AgentGeminiService.get_candidate_models()[:3] == [
+        assert AgentGeminiService.get_candidate_models() == [
             "gemini-4-hydrogen",
             "gemini-3.8-flash",
             "gemini-3.5-flash-lite",
         ]
+        assert redact_agent_text("key is AQ.Ab8RN6MockRedactionCheck1234567890") == "key is [REDACTED]"
 
         settings.GEMINI_MODEL = "gemini-3.8-flash"
         assert AgentGeminiService.get_configured_model() == "gemini-3.8-flash"
@@ -107,6 +111,7 @@ def test_gemini_config_defaults_and_model_selection():
     finally:
         settings.GEMINI_MODEL = orig_model
         settings.AGENT_LLM_MODEL = orig_legacy
+        settings.GEMINI_FALLBACK_MODELS = orig_fallbacks
 
 
 @pytest.mark.asyncio
@@ -167,6 +172,58 @@ async def test_gemini_http_headers_thought_stripping_and_404_model_fallback():
         assert "**" not in res["spoken_text"]
         assert "#" not in res["spoken_text"]
         assert "•" not in res["spoken_text"]
+    finally:
+        settings.GEMINI_API_KEY = orig_key
+        settings.GEMINI_MODEL = orig_model
+        settings.GEMINI_FALLBACK_MODELS = orig_fallbacks
+
+
+@pytest.mark.asyncio
+async def test_gemini_503_high_demand_cascade_failover():
+    attempted_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/models/gemini-4-hydrogen:generateContent" in url:
+            attempted_models.append("gemini-4-hydrogen")
+            return httpx.Response(503, json={"error": {"message": "High demand"}})
+        if "/models/gemini-3.8-flash:generateContent" in url:
+            attempted_models.append("gemini-3.8-flash")
+            return httpx.Response(503, json={"error": {"message": "High demand"}})
+        attempted_models.append("gemini-3.5-flash-lite")
+        return _gemini_ok_response(
+            "أهلاً بك! القاعة الملكية جاهزة.",
+            "أهلاً بك، القاعة الملكية جاهزة.",
+        )
+
+    orig_key = settings.GEMINI_API_KEY
+    orig_model = settings.GEMINI_MODEL
+    orig_fallbacks = settings.GEMINI_FALLBACK_MODELS
+    try:
+        settings.GEMINI_API_KEY = "AQ.Ab8RN6MockCascadeFailoverKey123456"
+        settings.GEMINI_MODEL = "gemini-4-hydrogen"
+        settings.GEMINI_FALLBACK_MODELS = "gemini-3.8-flash,gemini-3.5-flash-lite"
+
+        res = await AgentGeminiService.generate_interactive_reply(
+            locale="ar",
+            portal_realm="STAFF",
+            identity_mode="TENANT_COWORKER",
+            venue_name="قصر الأمراء",
+            tenant_currency="YER",
+            role_label="المالك",
+            user_first_name="أحمد",
+            allowed_tools=[],
+            dialect_hint="YEMENI_SANAANI",
+            preferred_dialect="AUTO",
+            voice_tone="EXECUTIVE",
+            matched_terms=[],
+            history_messages=[],
+            clean_user_text="مرحبا",
+            transport=httpx.MockTransport(handler),
+        )
+        assert res is not None
+        assert res["model"] == "gemini-3.5-flash-lite"
+        assert attempted_models == ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
     finally:
         settings.GEMINI_API_KEY = orig_key
         settings.GEMINI_MODEL = orig_model
@@ -468,7 +525,8 @@ async def test_gemini_integration_grounding_isolation_confirmation_and_fallbacks
                 assert ev_before_confirm.status == EventStatus.HOLD_48H
                 assert ev_before_confirm.hold_expires_at == hold_ev.hold_expires_at
 
-            # 3. HTTP 500 and Timeout gracefully fall back to deterministic handler
+            # 3. HTTP 500 and Timeout cascade across fallback models then gracefully fall back
+            expected_attempts = len(AgentGeminiService.get_candidate_models())
             calls_before_fail = len(seen_payloads)
             mode["behavior"] = "error_500"
             r_err = await client.post(
@@ -479,7 +537,7 @@ async def test_gemini_integration_grounding_isolation_confirmation_and_fallbacks
             assert r_err.status_code == 200
             assert r_err.json()["llm_used"] is False
             assert r_err.json()["llm_model"] == "deterministic-fallback"
-            assert len(seen_payloads) == calls_before_fail + 1
+            assert len(seen_payloads) == calls_before_fail + expected_attempts
 
             mode["behavior"] = "timeout"
             r_to = await client.post(
@@ -489,7 +547,7 @@ async def test_gemini_integration_grounding_isolation_confirmation_and_fallbacks
             )
             assert r_to.status_code == 200
             assert r_to.json()["llm_used"] is False
-            assert len(seen_payloads) == calls_before_fail + 2
+            assert len(seen_payloads) == calls_before_fail + (2 * expected_attempts)
 
             # 4. Security Guards bypass Gemini completely when denied, injected, or verifying Gate QR
             mode["behavior"] = "ok"

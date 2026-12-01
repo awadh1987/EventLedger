@@ -7,7 +7,7 @@ from typing import Any
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 _BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE)
 _PBKDF2_RE = re.compile(r"pbkdf2_sha256\$[A-Za-z0-9]+\$[A-Za-z0-9]+")
-_API_KEY_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|EAAG[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{12,})\b")
+_API_KEY_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|AQ\.[A-Za-z0-9_-]{20,}|EAAG[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{12,})\b")
 _KV_SECRET_RE = re.compile(
     r"((?:password_hash|password|smtp_password|access_token|whatsapp_access_token|api_key|sms_api_key|email_api_key|jwt_secret|secret_key|secret)\s*[:=]\s*[\"']?)([^\s,;\"']{3,})([\"']?)",
     re.IGNORECASE,
