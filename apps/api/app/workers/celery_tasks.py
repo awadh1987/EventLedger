@@ -5,7 +5,7 @@ from celery import Celery
 from celery.schedules import crontab
 from sqlalchemy import select
 from app.core.config import settings
-from app.core.database import AsyncSessionLocal
+from app.core.database import AsyncSessionLocal, engine
 from app.models.accounting import Invoice, InvoiceStatus, JournalEntry, PaymentMilestone
 from app.models.base import utcnow
 from app.models.events import Event, EventStatus, HOLD_EVENT_STATUSES, is_hold_status
@@ -177,19 +177,30 @@ async def _process_all_lifecycle_reminders_async() -> dict:
     return summary
 
 
+def _run_worker_coro(coro):
+    """Execute an async Celery task and dispose pooled asyncpg connections before loop close."""
+    async def _runner():
+        try:
+            return await coro
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(_runner())
+
+
 @celery_app.task(name="eventledger.expire_unpaid_48h_hold")
 def expire_unpaid_48h_hold(event_id: str) -> str:
-    return asyncio.run(_expire_hold_async(event_id))
+    return _run_worker_coro(_expire_hold_async(event_id))
 
 
 @celery_app.task(name="eventledger.sweep_overdue_48h_holds")
 def sweep_overdue_48h_holds() -> dict:
-    return asyncio.run(sweep_overdue_48h_holds_async())
+    return _run_worker_coro(sweep_overdue_48h_holds_async())
 
 
 @celery_app.task(name="eventledger.send_lifecycle_reminders")
 def send_lifecycle_reminders() -> dict:
-    return asyncio.run(_process_all_lifecycle_reminders_async())
+    return _run_worker_coro(_process_all_lifecycle_reminders_async())
 
 
 async def purge_expired_backups_async() -> dict:
@@ -209,14 +220,14 @@ async def run_weekly_backups_async() -> dict:
 
 @celery_app.task(name="eventledger.purge_expired_backups")
 def purge_expired_backups_task() -> dict:
-    return asyncio.run(purge_expired_backups_async())
+    return _run_worker_coro(purge_expired_backups_async())
 
 
 @celery_app.task(name="eventledger.run_daily_backups")
 def run_daily_backups_task() -> dict:
-    return asyncio.run(run_daily_backups_async())
+    return _run_worker_coro(run_daily_backups_async())
 
 
 @celery_app.task(name="eventledger.run_weekly_backups")
 def run_weekly_backups_task() -> dict:
-    return asyncio.run(run_weekly_backups_async())
+    return _run_worker_coro(run_weekly_backups_async())
