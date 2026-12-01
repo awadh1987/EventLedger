@@ -13,12 +13,35 @@ from app.models.base import Base, TenantOwnedMixin, UUIDPkMixin, utcnow
 
 class EventStatus(str, enum.Enum):
     INQUIRY = "INQUIRY"
+    HOLD_12H = "HOLD_12H"
+    # Legacy enum value kept only so older rows/requests deserialize cleanly until normalized.
     HOLD_48H = "HOLD_48H"
     CONTRACT_PENDING = "CONTRACT_PENDING"
     CONFIRMED = "CONFIRMED"
     COMPLETED = "COMPLETED"
     CLOSED = "CLOSED"
     CANCELLED = "CANCELLED"
+
+
+HOLD_EVENT_STATUSES: tuple[EventStatus, ...] = (EventStatus.HOLD_12H, EventStatus.HOLD_48H)
+
+
+def is_hold_status(status: EventStatus | str | None) -> bool:
+    """Return True if an event status represents a provisional hold (HOLD_12H or legacy HOLD_48H)."""
+    if status is None:
+        return False
+    val = status.value if isinstance(status, enum.Enum) else str(status)
+    return val.strip().upper() in ("HOLD_12H", "HOLD_48H")
+
+
+def normalize_event_status_value(status: EventStatus | str | None) -> str:
+    """Normalize legacy HOLD_48H status values to active HOLD_12H for API responses."""
+    if status is None:
+        return ""
+    val = (status.value if isinstance(status, enum.Enum) else str(status)).strip().upper()
+    if val == "HOLD_48H":
+        return EventStatus.HOLD_12H.value
+    return val
 
 
 class DraftType(str, enum.Enum):

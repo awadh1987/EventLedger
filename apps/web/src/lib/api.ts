@@ -456,21 +456,50 @@ export function clearAuthStorage(
     const keysToDelete: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && (k.startsWith(SESSION_PREFIX) || k.startsWith('el_gate_offline_'))) {
+      if (
+        k &&
+        (k.startsWith(SESSION_PREFIX) ||
+          k.startsWith('el_gate_offline_') ||
+          k.startsWith('el_agent_offline_queue') ||
+          k.startsWith('el_agent_hidden_token'))
+      ) {
         keysToDelete.push(k);
       }
     }
     for (const k of keysToDelete) localStorage.removeItem(k);
+    try {
+      const sKeys: string[] = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        if (k && (k.startsWith('el_agent_hidden_session') || k.startsWith('el_gate_autolog_session'))) sKeys.push(k);
+      }
+      for (const k of sKeys) sessionStorage.removeItem(k);
+    } catch {
+      // ignore storage errors
+    }
   } else {
     const active = getActiveSession(opts?.targetSlug, opts?.realm);
     const targetRealm = opts?.realm ?? active?.realm ?? resolveRouteRealm();
     const targetSlug = opts?.targetSlug ?? active?.tenantSlug ?? getExplicitTenantSlugFromLocation() ?? getTenantSlug();
     if (targetRealm) {
       localStorage.removeItem(sessionStorageKey(targetSlug, targetRealm));
+      const scopeId = targetRealm === 'PLATFORM' ? 'platform' : (targetSlug || 'default').trim().toLowerCase();
+      localStorage.removeItem(`el_agent_offline_queue:${scopeId}:${targetRealm}`);
+      localStorage.removeItem(`el_agent_hidden_token:${scopeId}:${targetRealm}`);
+      try {
+        sessionStorage.removeItem(`el_agent_hidden_session:${scopeId}:${targetRealm}`);
+      } catch {
+        // ignore storage errors
+      }
     }
     if (targetRealm === 'STAFF' && targetSlug) {
       localStorage.removeItem(`el_gate_offline_manifest:${targetSlug}`);
       localStorage.removeItem(`el_gate_offline_queue:${targetSlug}`);
+      try {
+        sessionStorage.removeItem(`el_gate_autolog_session:${targetSlug}`);
+      } catch {
+        // ignore storage errors
+      }
     }
     localStorage.removeItem('el_gate_offline_manifest');
     localStorage.removeItem('el_gate_offline_queue');
@@ -562,6 +591,7 @@ export interface FetchOptions {
   originOverride?: string;
   realmOverride?: PortalRealm;
   skipAuth?: boolean;
+  silentProgress?: boolean;
   cache?: RequestCache;
   signal?: AbortSignal;
 }
@@ -634,7 +664,7 @@ export async function apiFetch<T = any>(
 
   const __elApiMethod = String(opts.method || (body ? 'POST' : 'GET')).toUpperCase();
   const __elApiStop =
-    typeof window !== 'undefined' && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(__elApiMethod)
+    typeof window !== 'undefined' && !opts.silentProgress && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(__elApiMethod)
       ? beginActionProgress({
           titleAr: 'جاري تنفيذ العملية...',
           titleEn: 'Running action...',
@@ -785,4 +815,122 @@ export async function downloadAuthorizedFile(
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+}
+
+export async function agentStreamEvents(
+  path: string,
+  body: unknown,
+  onEvent: (eventName: string, payload: Record<string, unknown>) => void,
+  opts?: {
+    signal?: AbortSignal;
+    slugOverride?: string;
+    realmOverride?: PortalRealm;
+  }
+): Promise<void> {
+  const origin = getApiOrigin().replace(/\/+$/, '');
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  const url = cleanPath.startsWith('/api/') ? `${origin}${cleanPath}` : `${origin}/api/v1${cleanPath}`;
+
+  const resolvedSlug = opts?.slugOverride ?? getTenantSlug();
+  const session = getActiveSession(resolvedSlug, opts?.realmOverride);
+  const realm = opts?.realmOverride ?? session?.realm ?? resolveRouteRealm();
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  };
+  if (realm) headers['X-Portal-Realm'] = realm;
+  if (realm !== 'PLATFORM') {
+    const slug = opts?.slugOverride ?? session?.tenantSlug ?? resolvedSlug ?? '';
+    if (slug) headers['X-Tenant-Slug'] = slug;
+  }
+  if (session?.token) {
+    headers['Authorization'] = `Bearer ${session.token}`;
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: opts?.signal,
+  });
+
+  if (!res.ok) {
+    if (res.status === 401 && session?.token && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('el:session-expired'));
+    }
+    let detail: unknown = res.statusText;
+    try {
+      const json = await res.json();
+      detail = json?.detail ?? json;
+    } catch {
+      // ignore json parse failure
+    }
+    throw new ApiError(res.status, detail);
+  }
+
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (!ct.includes('text/event-stream') || !res.body) {
+    const json = (await res.json()) as Record<string, unknown>;
+    if (json && typeof json === 'object') {
+      if (json.voice_meta) {
+        onEvent('voice_meta', json);
+      } else {
+        onEvent('meta', json);
+      }
+      if (Array.isArray(json.voice_clauses)) {
+        for (const pkt of json.voice_clauses) {
+          onEvent('audio_clause', (pkt || {}) as Record<string, unknown>);
+        }
+      } else if (Array.isArray(json.clauses)) {
+        json.clauses.forEach((c, idx) => onEvent('clause', { index: idx, text: c }));
+      }
+      if (json.screen_data) onEvent('screen_block', { data: json.screen_data });
+      if (json.pending_action) onEvent('action_proposal', { action: json.pending_action });
+      onEvent('done', { assistant_message: json.assistant_message });
+    }
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  const dispatchBlock = (rawBlock: string) => {
+    const lines = rawBlock.split('\n');
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const rawData = dataLines.join('\n');
+    try {
+      const parsed = JSON.parse(rawData) as Record<string, unknown>;
+      onEvent(eventName, parsed);
+    } catch {
+      onEvent(eventName, { text: rawData });
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+    let sepIdx = buffer.indexOf('\n\n');
+    while (sepIdx !== -1) {
+      const block = buffer.slice(0, sepIdx).trim();
+      buffer = buffer.slice(sepIdx + 2);
+      if (block) dispatchBlock(block);
+      sepIdx = buffer.indexOf('\n\n');
+    }
+  }
+  const trailing = buffer.trim();
+  if (trailing) {
+    dispatchBlock(trailing);
+  }
 }

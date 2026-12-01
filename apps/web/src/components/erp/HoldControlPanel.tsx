@@ -19,7 +19,7 @@ import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-eleme
 import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { apiFetch } from '@/lib/api';
-import { DEFAULT_HOLD_POLICY, formatHoldCountdown } from '@/lib/hold-policy';
+import { DEFAULT_HOLD_POLICY, formatHoldCountdown, isProvisionalHoldStatus } from '@/lib/hold-policy';
 import type { HoldPolicy } from '@/lib/types';
 
 export interface ActiveHoldEventRow {
@@ -84,7 +84,7 @@ export function HoldControlPanel({ locale, events, onRefresh }: Props) {
 
   const activeHallsHoldList = useMemo(() => {
     const src = events !== undefined ? events : loadedEvents;
-    return src.filter((ev) => ev.status === 'HOLD_48H');
+    return src.filter((ev) => isProvisionalHoldStatus(ev.status));
   }, [events, loadedEvents]);
 
   const handleSavePolicy = (e: React.FormEvent) => {

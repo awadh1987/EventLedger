@@ -17,6 +17,7 @@ from app.models.events import AuditLog, Event, EventStatus, GatePass
 from app.models.events_extensions import DamageInspection, EventContract, EventGuest, InspectionStatus, RsvpStatus
 from app.models.tenant import Tenant
 from app.models.users import StaffRole, User, UserType
+from app.routers.security_ops import compute_pass_validity_state
 from app.services.accounting_service import DoubleEntryService
 from app.services.comms_service import CommsService
 
@@ -248,9 +249,17 @@ async def list_event_guests(
             "dietary_notes": g.dietary_notes,
             "table_label": g.table_label,
             "rsvp_status": g.rsvp_status.value,
+            "pass_id": str(gp.id) if gp else None,
             "qr_token": gp.qr_token if gp else None,
             "pass_type": gp.pass_type if gp else None,
+            "clearance_status": gp.clearance_status if gp else None,
+            "valid_from": gp.valid_from.isoformat() if gp else None,
+            "valid_until": gp.valid_until.isoformat() if gp else None,
+            "entry_allowance": "SINGLE_ENTRY",
+            "validity_state": compute_pass_validity_state(gp) if gp else None,
             "is_checked_in": gp.is_checked_in if gp else False,
+            "checked_in_at": gp.checked_in_at.isoformat() if (gp and gp.checked_in_at) else None,
+            "pdf_url": f"/api/v1/exports/passes/{gp.id}/pdf" if gp else None,
         }
         for g, gp in rows
     ]
@@ -306,7 +315,18 @@ async def add_guest_with_qr_pass(
             create_in_app=False,
         )
     await db.commit()
-    return {"guest_id": str(guest.id), "qr_token": qr_token, "pass_type": gate_pass.pass_type}
+    return {
+        "guest_id": str(guest.id),
+        "pass_id": str(gate_pass.id),
+        "qr_token": qr_token,
+        "pass_type": gate_pass.pass_type,
+        "clearance_status": gate_pass.clearance_status,
+        "valid_from": gate_pass.valid_from.isoformat(),
+        "valid_until": gate_pass.valid_until.isoformat(),
+        "entry_allowance": "SINGLE_ENTRY",
+        "validity_state": compute_pass_validity_state(gate_pass),
+        "pdf_url": f"/api/v1/exports/passes/{gate_pass.id}/pdf",
+    }
 
 
 @router.patch("/erp/finance/milestones/{milestone_id}/verify")

@@ -11,10 +11,14 @@ from app.core.database import AsyncSessionLocal
 from app.core.tenant_middleware import TenantResolverMiddleware
 import app.models.events_extensions  # noqa: F401
 import app.models.governance  # noqa: F401
+import app.models.backups  # noqa: F401
+import app.models.agent  # noqa: F401
 from app.routers import (
     admin,
+    agent,
     approvals,
     auth,
+    backups,
     bookings,
     comms_settings,
     contracts_ai,
@@ -34,7 +38,18 @@ from app.routers import (
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     sweep_task = None
+    backup_task = None
     if settings.APP_ENV != "test":
+        try:
+            from app.services.hold_policy_service import HoldPolicyService
+
+            async with AsyncSessionLocal() as db:
+                changed = await HoldPolicyService.normalize_legacy_hold_records(db)
+                if changed:
+                    await db.commit()
+        except Exception:
+            pass
+
         async def _periodic_hold_sweep():
             from app.workers.celery_tasks import sweep_overdue_holds_async
 
@@ -45,16 +60,28 @@ async def _lifespan(_app: FastAPI):
                     pass
                 await asyncio.sleep(300)
 
+        async def _periodic_backup_maintenance():
+            from app.services.backup_service import BackupService
+
+            while True:
+                try:
+                    await BackupService.run_scheduled_backups_and_cleanup()
+                except Exception:
+                    pass
+                await asyncio.sleep(3600)
+
         sweep_task = asyncio.create_task(_periodic_hold_sweep())
+        backup_task = asyncio.create_task(_periodic_backup_maintenance())
     try:
         yield
     finally:
-        if sweep_task is not None:
-            sweep_task.cancel()
-            try:
-                await sweep_task
-            except asyncio.CancelledError:
-                pass
+        for task in (sweep_task, backup_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
 
 app = FastAPI(
@@ -71,7 +98,16 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "X-Artifact-SHA256", "X-Release-Version"],
+    expose_headers=[
+        "Content-Range",
+        "Accept-Ranges",
+        "Content-Length",
+        "Content-Disposition",
+        "X-Artifact-SHA256",
+        "X-Attachment-SHA256",
+        "X-Backup-SHA256",
+        "X-Release-Version",
+    ],
 )
 app.add_middleware(TenantResolverMiddleware)
 
@@ -80,6 +116,8 @@ os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
 app.include_router(public_onboarding.router)
 app.include_router(releases.router)
 app.include_router(admin.router)
+app.include_router(agent.router)
+app.include_router(backups.router)
 app.include_router(auth.auth_router)
 app.include_router(portal.portal_router)
 app.include_router(bookings.router)
@@ -109,6 +147,7 @@ _PROTECTED_CACHE_PREFIXES = (
     "/api/v1/comms",
     "/api/v1/users",
     "/api/v1/erp",
+    "/api/v1/agent",
 )
 
 

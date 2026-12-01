@@ -27,6 +27,18 @@ apps/api/uploads/
 /media/
 apps/api/media/
 
+# Runtime database & tenant backup archives (keep apps/web/src/**/backups tracked)
+/backups/
+apps/api/backups/
+*.pgdump
+*.sql.gz
+*.sqlite3.gz
+*.bak
+
+# Runtime AI agent storage (keep apps/web/src/**/agent tracked)
+/storage/
+apps/api/storage/
+
 # Exclude release APK and EXE binaries from Git tracking
 apps/web/public/releases/*.apk
 apps/web/public/releases/*.exe

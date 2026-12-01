@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,7 +20,7 @@ from app.core.validators import (
     validate_strict_phone,
 )
 from app.models.accounting import Invoice, PaymentMilestone
-from app.models.events import AuditLog, Event, EventStatus
+from app.models.events import AuditLog, Event, EventStatus, is_hold_status, normalize_event_status_value
 from app.models.events_extensions import DamageInspection, EventSecurityProfile
 from app.models.tenant import Tenant
 from app.models.users import ClientCategory, ClientProfile, DelegateRole, EventDelegate, StaffRole, User, UserType
@@ -326,7 +326,7 @@ async def list_portal_events(auth: AuthContext = Depends(get_current_auth), db: 
                 "hall_name_ar": combined_hall_ar,
                 "start_time": ev.start_time.isoformat(),
                 "end_time": ev.end_time.isoformat(),
-                "status": ev.status.value,
+                "status": normalize_event_status_value(ev.status),
                 "created_at": ev.created_at.isoformat(),
                 "hold_expires_at": (
                     (
@@ -334,7 +334,7 @@ async def list_portal_events(auth: AuthContext = Depends(get_current_auth), db: 
                         if getattr(ev, "hold_expires_at", None)
                         else HoldPolicyService.compute_hold_expires_at(tenant, ev.created_at).isoformat()
                     )
-                    if ev.status == EventStatus.HOLD_48H
+                    if is_hold_status(ev.status)
                     else None
                 ),
                 "guest_count": ev.guest_count,
@@ -423,6 +423,49 @@ async def update_client_event_public_agenda(
         "event_id": str(ev.id),
         **new_state,
     }
+
+
+@portal_router.get("/events/{event_id}/calendar.ics")
+async def export_portal_event_ics(
+    event_id: uuid.UUID,
+    locale: str = Query(default="ar", pattern="^(ar|en)$"),
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    ensure_client_realm(auth)
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    ev = await verify_event_access(db, auth, event_id)
+    if ev.status not in (EventStatus.CONFIRMED, EventStatus.CONTRACT_PENDING):
+        raise HTTPException(
+            status_code=409,
+            detail="Calendar (.ics) export is available for confirmed or contract-pending reservations",
+        )
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+    hall = (
+        (await db.execute(select(Hall).where(Hall.id == ev.hall_id, Hall.tenant_id == auth.tenant_id))).scalar_one_or_none()
+        if ev.hall_id
+        else None
+    )
+    is_rtl = locale == "ar"
+    hall_label = ((hall.name_ar if is_rtl else hall.name) if hall else "")
+    venue_label = tenant.name if tenant else ""
+    summary = f"{ev.title or ev.event_code} — {hall_label}" if hall_label else (ev.title or ev.event_code)
+    location = " · ".join(p for p in (venue_label, hall_label) if p)
+    desc = f"{'رمز الحجز:' if is_rtl else 'Booking Ref:'} {ev.event_code}"
+    ics_bytes = PublicAgendaService.build_ics_calendar_bytes(
+        uid=f"booking-{ev.id}",
+        summary=summary,
+        start_time=ev.start_time,
+        end_time=ev.end_time,
+        location=location,
+        description=desc,
+    )
+    return Response(
+        content=ics_bytes,
+        media_type="text/calendar; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{ev.event_code}.ics"'},
+    )
 
 
 @portal_router.get("/events/{event_id}/delegates")

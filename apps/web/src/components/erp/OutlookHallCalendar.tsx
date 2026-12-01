@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { tenantPath } from '@/lib/api';
-import { formatEventStatusLabel } from '@/lib/hold-policy';
+import { formatEventStatusLabel, isProvisionalHoldStatus } from '@/lib/hold-policy';
 import type {
   HallInfo,
   PublicAgendaDisplayMode,
@@ -69,6 +69,7 @@ interface Props {
 
 const STATUS_STYLE: Record<string, string> = {
   INQUIRY: 'border-violet-500/40 bg-violet-500/15 text-violet-700 dark:text-violet-300',
+  HOLD_12H: 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300',
   HOLD_48H: 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300',
   CONTRACT_PENDING: 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300',
   CONFIRMED: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
@@ -129,7 +130,13 @@ export function OutlookHallCalendar({
     return events.filter((ev) => {
       const hids = ev.hall_ids && ev.hall_ids.length > 0 ? ev.hall_ids : [ev.hall_id];
       if (hallFilter !== 'ALL' && !hids.includes(hallFilter)) return false;
-      if (statusFilter !== 'ALL' && ev.status !== statusFilter) return false;
+      if (statusFilter !== 'ALL') {
+        if (statusFilter === 'HOLD_12H') {
+          if (!isProvisionalHoldStatus(ev.status)) return false;
+        } else if (ev.status !== statusFilter) {
+          return false;
+        }
+      }
       return true;
     });
   }, [events, hallFilter, statusFilter]);
@@ -302,7 +309,7 @@ export function OutlookHallCalendar({
             className="min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold dark:border-slate-700 dark:bg-slate-900"
           >
             <option value="ALL">{tr('كل الحالات', 'All Statuses')}</option>
-            {['HOLD_48H', 'CONTRACT_PENDING', 'CONFIRMED', 'COMPLETED', 'CLOSED', 'CANCELLED'].map((st) => (
+            {['HOLD_12H', 'CONTRACT_PENDING', 'CONFIRMED', 'COMPLETED', 'CLOSED', 'CANCELLED'].map((st) => (
               <option key={st} value={st}>
                 {formatEventStatusLabel(st, locale)}
               </option>

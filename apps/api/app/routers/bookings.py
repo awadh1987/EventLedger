@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,9 +32,20 @@ from app.core.security import (
 )
 from app.models.accounting import DepositStatus, Invoice, InvoiceStatus, JournalEntry, PaymentMilestone
 from app.models.base import RecordLifecycle, utcnow
-from app.models.events import AuditLog, DraftStatus, DraftType, Event, EventDraft, EventStatus
+from app.models.events import (
+    AuditLog,
+    DraftStatus,
+    DraftType,
+    Event,
+    EventDraft,
+    EventStatus,
+    HOLD_EVENT_STATUSES,
+    PublicAgendaDisplayMode,
+    is_hold_status,
+    normalize_event_status_value,
+)
 from app.models.events_extensions import EventContract, EventSecurityProfile
-from app.models.tenant import Tenant, TenantBranding
+from app.models.tenant import SystemLookup, Tenant, TenantBranding
 from app.models.users import ClientCategory, ClientProfile, StaffRole, User, UserType
 from app.models.venue import CateringMenuItem, EventInventoryAllocation, Hall, InventoryItem, PricingRule
 from app.routers.portal import save_milestone_receipt
@@ -107,7 +119,7 @@ CALENDAR_SLOTS = {
 
 
 class PublicHoldBookingRequest(BaseModel):
-    payment_mode: Literal["HOLD_48H", "IMMEDIATE_DEPOSIT"] = "HOLD_48H"
+    payment_mode: Literal["HOLD_12H", "HOLD_48H", "HOLD", "IMMEDIATE_DEPOSIT"] = "HOLD_12H"
     transfer_reference: Optional[str] = Field(default=None, max_length=80)
     selected_payment_method: Optional[str] = Field(default=None, max_length=60)
     addons: list[HoldAddonItem] = Field(default_factory=list)
@@ -257,7 +269,7 @@ async def get_public_availability_and_calendar(
             select(Event)
             .where(
                 Event.tenant_id == tenant.id,
-                Event.status.in_([EventStatus.HOLD_48H, EventStatus.CONTRACT_PENDING, EventStatus.CONFIRMED]),
+                Event.status.in_([*HOLD_EVENT_STATUSES, EventStatus.CONTRACT_PENDING, EventStatus.CONFIRMED]),
             )
             .order_by(Event.start_time.asc())
         )
@@ -272,7 +284,7 @@ async def get_public_availability_and_calendar(
             "hall_id": str(e.hall_id),
             "hall_ids": [str(hid) for hid in ev_halls_map.get(e.id, [e.hall_id])],
             "event_type": e.event_type,
-            "status": e.status.value,
+            "status": normalize_event_status_value(e.status),
             "start_time": e.start_time.isoformat(),
             "end_time": e.end_time.isoformat(),
             "guest_count": e.guest_count,
@@ -755,7 +767,7 @@ async def _execute_booking_hold(
         event_type=body.event_type,
         start_time=naive_start,
         end_time=naive_end,
-        status=EventStatus.HOLD_48H,
+        status=EventStatus.HOLD_12H,
         guest_count=body.guest_count,
         hold_expires_at=hold_expires,
         client_ip=client_ip,
@@ -937,7 +949,7 @@ async def _execute_booking_hold(
             tenant_id=tenant.id,
             event_id=event.id,
             actor_id=client_user.id,
-            action="HOLD_48H_CREATED",
+            action="HOLD_CREATED",
             new_value={
                 "event_code": event_code,
                 "invoice_number": invoice_number,
@@ -993,7 +1005,7 @@ async def _execute_booking_hold(
         "event_code": event.event_code,
         "title": event.title,
         "client_id": str(client_user.id),
-        "status": "HOLD_48H",
+        "status": "HOLD_12H",
         "portal_auth_hint": "AUTHENTICATED" if issued_token else "OTP_LOGIN_REQUIRED",
         "access_token": issued_token,
         "user": (
@@ -1023,7 +1035,7 @@ async def _execute_booking_hold(
             "hall_id": str(event.hall_id),
             "hall_ids": [str(h.id) for h in requested_halls],
             "event_type": event.event_type,
-            "status": "HOLD_48H",
+            "status": "HOLD_12H",
             "start_time": naive_start.isoformat(),
             "end_time": naive_end.isoformat(),
             "guest_count": event.guest_count,
@@ -1185,6 +1197,10 @@ async def get_three_month_calendar(
                     {
                         "date": day.isoformat(),
                         "status": "UNAVAILABLE",
+                        "booking_state": "OUT_OF_WINDOW",
+                        "has_confirmed_booking": False,
+                        "booked_slots": [],
+                        "held_slots": [],
                         "dynamic_price": float(dynamic_price),
                         "multiplier": float(multiplier),
                         "occupied_events": [],
@@ -1195,25 +1211,33 @@ async def get_three_month_calendar(
 
             day_events = [ev for ev in relevant if ev.start_time < day_end and ev.end_time > day_start]
             occupied = []
-            busy_slots: set[str] = set()
+            firm_slots: set[str] = set()
+            hold_slots: set[str] = set()
             has_hold = False
             has_firm = False
             for ev in day_events:
-                is_hold = ev.status == EventStatus.HOLD_48H
+                is_hold = is_hold_status(ev.status)
                 has_hold = has_hold or is_hold
-                has_firm = has_firm or not is_hold
+                has_firm = has_firm or (not is_hold)
                 for name, rng in CALENDAR_SLOTS.items():
                     if _slot_busy(day, rng, ev.start_time - buf, ev.end_time + buf):
-                        busy_slots.add(name)
+                        if is_hold:
+                            hold_slots.add(name)
+                        else:
+                            firm_slots.add(name)
+                eff_start = max(ev.start_time, day_start)
+                eff_end = min(ev.end_time, day_end)
                 occupied.append(
                     {
-                        "hall_id": str(ev.hall_id),
+                        "hall_id": str(h.id),
                         "public_status": "TENTATIVE_HOLD" if is_hold else "BOOKED",
-                        "start_time": max(ev.start_time, day_start).isoformat(),
-                        "end_time": min(ev.end_time, day_end).isoformat(),
+                        "start_time": eff_start.isoformat(),
+                        "end_time": eff_end.isoformat(),
+                        "slot_window": f"{eff_start.strftime('%H:%M')}–{eff_end.strftime('%H:%M')}",
                     }
                 )
 
+            busy_slots = firm_slots | hold_slots
             if "FULL_DAY" not in busy_slots and not (
                 {"MORNING_09_15", "EVENING_17_23"} & busy_slots
             ):
@@ -1222,16 +1246,30 @@ async def get_three_month_calendar(
                 free = [s for s in ("MORNING_09_15", "EVENING_17_23") if s not in busy_slots]
 
             if not free:
-                status = "HOLD_48H" if has_hold and not has_firm else "UNAVAILABLE"
+                if has_firm:
+                    status = "BOOKED"
+                    booking_state = "BOOKED"
+                else:
+                    status = "HOLD_12H"
+                    booking_state = "HELD"
+            elif has_firm:
+                status = "PARTIALLY_BOOKED"
+                booking_state = "PARTIALLY_BOOKED"
             elif has_hold:
-                status = "HOLD_48H"
+                status = "HOLD_12H"
+                booking_state = "HELD"
             else:
                 status = "AVAILABLE"
+                booking_state = "AVAILABLE"
 
             entries.append(
                 {
                     "date": day.isoformat(),
                     "status": status,
+                    "booking_state": booking_state,
+                    "has_confirmed_booking": bool(has_firm),
+                    "booked_slots": sorted(firm_slots),
+                    "held_slots": sorted(hold_slots),
                     "dynamic_price": float(dynamic_price),
                     "multiplier": float(multiplier),
                     "occupied_events": occupied,
@@ -1390,7 +1428,10 @@ async def list_staff_events(
         raise HTTPException(status_code=400, detail="Tenant context required")
     query = select(Event).where(Event.tenant_id == auth.tenant_id)
     if status:
-        query = query.where(Event.status == status)
+        if is_hold_status(status):
+            query = query.where(Event.status.in_(HOLD_EVENT_STATUSES))
+        else:
+            query = query.where(Event.status == status)
     events = (await db.execute(query.order_by(Event.start_time.asc()))).scalars().all()
     halls = {h.id: h for h in (await db.execute(select(Hall).where(Hall.tenant_id == auth.tenant_id))).scalars().all()}
     clients = {u.id: u for u in (await db.execute(select(User).where(User.tenant_id == auth.tenant_id))).scalars().all()}
@@ -1441,14 +1482,14 @@ async def list_staff_events(
             "client_phone": clients[ev.primary_client_id].phone if ev.primary_client_id in clients else "",
             "start_time": ev.start_time.isoformat(),
             "end_time": ev.end_time.isoformat(),
-            "status": ev.status.value,
+            "status": normalize_event_status_value(ev.status),
             "hold_expires_at": (
                 (
                     ev.hold_expires_at.isoformat()
                     if getattr(ev, "hold_expires_at", None)
                     else HoldPolicyService.compute_hold_expires_at(tenant, ev.created_at).isoformat()
                 )
-                if ev.status == EventStatus.HOLD_48H
+                if is_hold_status(ev.status)
                 else None
             ),
             "guest_count": ev.guest_count,
@@ -1644,8 +1685,9 @@ async def update_event_status(
                 detail={"message": HALL_CONFLICT_MSG, "conflicts": avail["conflicts"]},
             )
 
-    old_status = ev.status.value
-    ev.status = body.status
+    old_status = normalize_event_status_value(ev.status)
+    target_status = EventStatus.HOLD_12H if is_hold_status(body.status) else body.status
+    ev.status = target_status
     db.add(
         AuditLog(
             tenant_id=auth.tenant_id,
@@ -1653,11 +1695,11 @@ async def update_event_status(
             actor_id=auth.user.id,
             action="EVENT_STATUS_UPDATED",
             old_value={"status": old_status},
-            new_value={"status": body.status.value},
+            new_value={"status": normalize_event_status_value(ev.status)},
         )
     )
     await db.commit()
-    return {"status": ev.status.value}
+    return {"status": normalize_event_status_value(ev.status)}
 
 
 class ExtendHoldBody(BaseModel):
@@ -1683,7 +1725,7 @@ async def release_provisional_hold(
     ).scalar_one_or_none()
     if not ev:
         raise HTTPException(status_code=404, detail="Event not found")
-    if ev.status != EventStatus.HOLD_48H:
+    if not is_hold_status(ev.status):
         raise HTTPException(status_code=409, detail="Only provisional holds can be manually released")
 
     inv = (
@@ -1753,7 +1795,7 @@ async def extend_provisional_hold(
     ).scalar_one_or_none()
     if not ev:
         raise HTTPException(status_code=404, detail="Event not found")
-    if ev.status != EventStatus.HOLD_48H:
+    if not is_hold_status(ev.status):
         raise HTTPException(status_code=409, detail="Only provisional holds can be extended")
 
     now = utcnow()
@@ -1887,4 +1929,74 @@ async def get_tenant_public_agenda(
         from_date=from_date,
         days=days,
         limit=limit,
+    )
+
+
+@router.get("/public/agenda/{event_id}/calendar.ics")
+async def export_public_agenda_ics(
+    event_id: uuid.UUID,
+    request: Request,
+    locale: str = Query(default="ar", pattern="^(ar|en)$"),
+    db: AsyncSession = Depends(get_db),
+):
+    check_endpoint_rate_limit(request, "public.agenda", max_requests=60, window_seconds=60)
+    ev = (await db.execute(select(Event).where(Event.id == event_id))).scalar_one_or_none()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Public agenda event not found")
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == ev.tenant_id))).scalar_one_or_none()
+    if not PublicAgendaService.is_publicly_visible(ev, tenant):
+        raise HTTPException(status_code=404, detail="Public agenda event not found or not approved for public listing")
+    assert tenant is not None
+
+    is_rtl = locale == "ar"
+    all_halls = (
+        await db.execute(
+            select(Hall).where(Hall.tenant_id == tenant.id, Hall.lifecycle == RecordLifecycle.ACTIVE)
+        )
+    ).scalars().all()
+    halls_by_id = {h.id: h for h in all_halls}
+    ev_halls_map = await AvailabilityService.load_event_hall_ids_map(db, tenant.id, [ev], all_halls)
+    booked_ids = ev_halls_map.get(ev.id, [ev.hall_id])
+    hall_label = " + ".join(
+        (halls_by_id[hid].name_ar if is_rtl else halls_by_id[hid].name)
+        for hid in booked_ids
+        if hid in halls_by_id
+    )
+    venue_label = tenant.name
+    lookup_rows = (
+        await db.execute(
+            select(SystemLookup).where(
+                SystemLookup.tenant_id == tenant.id,
+                SystemLookup.category == "EVENT_TYPE",
+                SystemLookup.lifecycle == RecordLifecycle.ACTIVE,
+            )
+        )
+    ).scalars().all()
+    lookup_map = {
+        (row.tenant_id, (row.code or "").strip().upper()): (row.label_ar, row.label_en) for row in lookup_rows
+    }
+    cat_ar, cat_en = PublicAgendaService.resolve_event_category_labels(ev.event_type, lookup_map, tenant.id)
+    cat_label = cat_ar if is_rtl else cat_en
+    mode = PublicAgendaService.normalize_display_mode(getattr(ev, "public_agenda_display_mode", None))
+    clean_title = (
+        PublicAgendaService.sanitize_public_title(ev.title)
+        if mode == PublicAgendaDisplayMode.EVENT_AND_HALL.value
+        else None
+    )
+    summary = f"{clean_title or cat_label} — {hall_label}" if hall_label else (clean_title or cat_label)
+    city = (tenant.city_ar if is_rtl else tenant.city_en) or ""
+    location = " · ".join(p for p in (venue_label, hall_label, city) if p)
+    desc = f"{cat_label} ({tenant.slug})"
+    ics_bytes = PublicAgendaService.build_ics_calendar_bytes(
+        uid=f"agenda-{ev.id}",
+        summary=summary,
+        start_time=ev.start_time,
+        end_time=ev.end_time,
+        location=location,
+        description=desc,
+    )
+    return Response(
+        content=ics_bytes,
+        media_type="text/calendar; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="agenda-{ev.id}.ics"'},
     )

@@ -1,0 +1,1284 @@
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  Camera,
+  Check,
+  CheckCircle2,
+  EyeOff,
+  FileDown,
+  Loader2,
+  MapPin,
+  MessageSquarePlus,
+  Mic,
+  MicOff,
+  Paperclip,
+  QrCode,
+  Send,
+  Settings,
+  ShieldAlert,
+  Sparkles,
+  Square,
+  Volume2,
+  VolumeX,
+  WifiOff,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { AgentArchiveTab } from '@/components/agent/AgentArchiveTab';
+import { AgentAttachmentCard } from '@/components/agent/AgentAttachmentCard';
+import { useAgentDock } from '@/components/agent/AgentDockProvider';
+import { AgentSettingsTab } from '@/components/agent/AgentSettingsTab';
+import { GateClearanceScannerPanel } from '@/components/agent/GateClearanceScannerPanel';
+import { agentStreamEvents, apiFetch, downloadAuthorizedFile } from '@/lib/api';
+import type {
+  AgentActionAuditItem,
+  AgentAttachmentItem,
+  AgentConversationDetailResponse,
+  AgentConversationItem,
+  AgentMessageItem,
+  AgentVoiceClausePacket,
+} from '@/lib/types';
+
+type DrawerTab = 'CHAT' | 'ARCHIVE' | 'SETTINGS';
+
+function formatScreenValue(val: unknown): string {
+  if (val === null || val === undefined) return '-';
+  if (typeof val === 'boolean') return val ? '✓' : '✗';
+  if (typeof val === 'number') return String(val);
+  if (typeof val === 'string') return val;
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
+function ScreenDataBlock({
+  data,
+  locale,
+}: {
+  data: Record<string, unknown>;
+  locale: 'ar' | 'en';
+}) {
+  const isRtl = locale === 'ar';
+  const tr = (ar: string, en: string) => (isRtl ? ar : en);
+
+  const scalarEntries = Object.entries(data).filter(
+    ([, v]) => v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
+  );
+  const arrayEntries = Object.entries(data).filter(([, v]) => Array.isArray(v) && v.length > 0);
+  const objectEntries = Object.entries(data).filter(
+    ([k, v]) => v && typeof v === 'object' && !Array.isArray(v) && k !== 'security_scan'
+  );
+
+  if (scalarEntries.length === 0 && arrayEntries.length === 0 && objectEntries.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="mt-2 space-y-2 rounded-xl border border-slate-200/80 bg-slate-50/90 p-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-950/70">
+      {scalarEntries.length > 0 && (
+        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+          {scalarEntries.slice(0, 9).map(([k, v]) => (
+            <div key={k} className="rounded-lg border border-slate-200/70 bg-white px-2 py-1 dark:border-slate-800 dark:bg-slate-900">
+              <div className="truncate text-[10px] text-slate-400">{k.replace(/_/g, ' ')}</div>
+              <div dir="ltr" className="truncate font-mono text-[11px] font-bold text-slate-900 dark:text-white">
+                {formatScreenValue(v)}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {objectEntries.map(([k, v]) => {
+        const obj = v as Record<string, unknown>;
+        return (
+          <div key={k} className="rounded-lg border border-slate-200/70 bg-white p-2 dark:border-slate-800 dark:bg-slate-900">
+            <div className="mb-1 text-[10px] font-bold uppercase text-slate-400">{k.replace(/_/g, ' ')}</div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {Object.entries(obj)
+                .slice(0, 6)
+                .map(([subK, subV]) => (
+                  <div key={subK} className="min-w-0">
+                    <span className="text-[10px] text-slate-400">{subK}: </span>
+                    <span dir="ltr" className="break-all font-mono text-[10px] font-semibold text-slate-800 dark:text-slate-200">
+                      {formatScreenValue(subV)}
+                    </span>
+                  </div>
+                ))}
+            </div>
+          </div>
+        );
+      })}
+
+      {arrayEntries.map(([k, arr]) => {
+        const rows = (arr as unknown[]).slice(0, 5);
+        return (
+          <div key={k} className="space-y-1">
+            <div className="text-[10px] font-bold uppercase tracking-wide text-[var(--brand-primary,#D4AF37)]">
+              {k.replace(/_/g, ' ')} ({(arr as unknown[]).length})
+            </div>
+            <div className="space-y-1">
+              {rows.map((row, i) => {
+                if (!row || typeof row !== 'object') {
+                  return (
+                    <div key={i} className="rounded border border-slate-200 bg-white px-2 py-1 dark:border-slate-800 dark:bg-slate-900">
+                      {String(row)}
+                    </div>
+                  );
+                }
+                const obj = row as Record<string, unknown>;
+                const mapsUrl = typeof obj.maps_url === 'string' ? obj.maps_url : null;
+                return (
+                  <div
+                    key={i}
+                    className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-900"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="truncate font-bold text-slate-800 dark:text-slate-100">
+                        {String(obj.name || obj.title || obj.event_code || obj.code || obj.slug || `#${i + 1}`)}
+                      </div>
+                      <div dir="ltr" className="flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-[10px] text-slate-500">
+                        {Object.entries(obj)
+                          .filter(([fk]) => !['id', 'maps_url', 'name', 'title'].includes(fk))
+                          .slice(0, 4)
+                          .map(([fk, fv]) => (
+                            <span key={fk}>
+                              {fk}:{formatScreenValue(fv)}
+                            </span>
+                          ))}
+                      </div>
+                    </div>
+                    {mapsUrl && (
+                      <a
+                        href={mapsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--brand-primary,#D4AF37)]/40 bg-[var(--brand-primary,#D4AF37)]/10 px-2 py-1 text-[10px] font-bold text-amber-700 hover:bg-[var(--brand-primary,#D4AF37)] hover:text-slate-950 dark:text-[#D4AF37]"
+                      >
+                        <MapPin className="h-3 w-3" />
+                        <span>{tr('الخريطة', 'Map')}</span>
+                      </a>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
+  const {
+    isAuthenticated,
+    sessionProfile,
+    drawerOpen,
+    setDrawerOpen,
+    hideLauncher,
+    updatePreferences,
+    activeConversationId,
+    setActiveConversationId,
+    isOnline,
+    offlineQueue,
+    enqueueOfflineCommand,
+    flushOfflineQueue,
+    voice,
+    effectiveRealm,
+    effectiveSlug,
+  } = useAgentDock();
+
+  const isRtl = locale === 'ar';
+  const tr = (ar: string, en: string) => (isRtl ? ar : en);
+
+  const [tab, setTab] = useState<DrawerTab>('CHAT');
+  const [messages, setMessages] = useState<AgentMessageItem[]>([]);
+  const [actions, setActions] = useState<AgentActionAuditItem[]>([]);
+  const [streamingDraft, setStreamingDraft] = useState('');
+  const [streamingScreenData, setStreamingScreenData] = useState<Record<string, unknown> | null>(null);
+  const [sending, setSending] = useState(false);
+  const [inputValue, setInputValue] = useState('');
+  const [activeAttachment, setActiveAttachment] = useState<AgentAttachmentItem | null>(null);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [hideDropdownOpen, setHideDropdownOpen] = useState(false);
+  const [gateScannerOpen, setGateScannerOpen] = useState(false);
+
+  const hasGateClearanceTool = Boolean(
+    sessionProfile?.allowed_tools?.some((t) => t.tool_name === 'verify_gate_pass_clearance')
+  );
+
+  useEffect(() => {
+    if (sessionProfile?.staff_role === 'SECURITY') {
+      setGateScannerOpen(true);
+    }
+  }, [sessionProfile?.staff_role]);
+
+  // Archive state
+  const [archivedFilter, setArchivedFilter] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [conversations, setConversations] = useState<AgentConversationItem[]>([]);
+  const [loadingConvs, setLoadingConvs] = useState(false);
+
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const scrollEndRef = useRef<HTMLDivElement>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  const voiceEnabled = Boolean(sessionProfile?.preferences?.voice_enabled ?? true);
+
+  const loadConversations = useCallback(async () => {
+    if (!isAuthenticated || !effectiveRealm) return;
+    setLoadingConvs(true);
+    try {
+      const qs = new URLSearchParams({
+        archived: String(archivedFilter),
+        limit: '50',
+      });
+      if (searchQuery.trim()) qs.set('q', searchQuery.trim());
+      const res = await apiFetch<{ items: AgentConversationItem[] }>(
+        `/api/v1/agent/conversations?${qs.toString()}`,
+        {
+          silentProgress: true,
+          realmOverride: effectiveRealm,
+          slugOverride: effectiveSlug || undefined,
+        },
+        effectiveSlug || undefined
+      );
+      setConversations(res?.items || []);
+    } catch {
+      // ignore archive fetch failure if offline
+    } finally {
+      setLoadingConvs(false);
+    }
+  }, [archivedFilter, effectiveRealm, effectiveSlug, isAuthenticated, searchQuery]);
+
+  const loadConversationDetail = useCallback(
+    async (convId: string) => {
+      if (!effectiveRealm) return;
+      try {
+        const detail = await apiFetch<AgentConversationDetailResponse>(
+          `/api/v1/agent/conversations/${convId}`,
+          {
+            silentProgress: true,
+            realmOverride: effectiveRealm,
+            slugOverride: effectiveSlug || undefined,
+          },
+          effectiveSlug || undefined
+        );
+        setActiveConversationId(detail.conversation.id);
+        setMessages(detail.messages || []);
+        setActions(detail.actions || []);
+        setStreamingDraft('');
+        setStreamingScreenData(null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : tr('تعذر فتح المحادثة.', 'Failed to open conversation.'));
+      }
+    },
+    [effectiveRealm, effectiveSlug, setActiveConversationId, tr]
+  );
+
+  useEffect(() => {
+    if (!drawerOpen || !isAuthenticated) return;
+    void loadConversations();
+  }, [drawerOpen, isAuthenticated, loadConversations]);
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setMessages([]);
+      setActions([]);
+      setActiveAttachment(null);
+      setStreamingDraft('');
+      setStreamingScreenData(null);
+      setError(null);
+      setTab('CHAT');
+    }
+  }, [isAuthenticated, effectiveRealm, effectiveSlug]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOfflineSynced = () => {
+      void loadConversations();
+      if (activeConversationId) {
+        void loadConversationDetail(activeConversationId);
+      }
+    };
+    window.addEventListener('el:agent-offline-synced', onOfflineSynced);
+    return () => window.removeEventListener('el:agent-offline-synced', onOfflineSynced);
+  }, [activeConversationId, loadConversationDetail, loadConversations]);
+
+  useEffect(() => {
+    if (drawerOpen && tab === 'CHAT') {
+      scrollEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
+  }, [actions.length, drawerOpen, messages.length, streamingDraft, tab]);
+
+  const startNewConversation = () => {
+    voice.stopPlaybackSilent();
+    setActiveConversationId(null);
+    setMessages([]);
+    setActions([]);
+    setStreamingDraft('');
+    setStreamingScreenData(null);
+    setActiveAttachment(null);
+    setError(null);
+    setTab('CHAT');
+  };
+
+  const executeAgentTurn = useCallback(
+    async (params: {
+      text?: string;
+      audioBase64?: string;
+      inputMode?: 'text' | 'voice' | 'ocr' | 'file';
+      requestedTool?: string;
+      toolArguments?: Record<string, unknown>;
+    }) => {
+      if (!effectiveRealm || sending) return;
+      const cleanText = (params.text || '').trim();
+      if (!cleanText && !params.audioBase64) return;
+
+      setError(null);
+      setTab('CHAT');
+
+      if (!isOnline) {
+        if (cleanText) {
+          enqueueOfflineCommand(cleanText, params.inputMode === 'voice' ? 'voice' : 'text');
+          setInputValue('');
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `offline_${Date.now()}`,
+              conversation_id: activeConversationId || 'offline',
+              role: 'user',
+              content: cleanText,
+              input_mode: params.inputMode === 'voice' ? 'voice' : 'text',
+              created_at: new Date().toISOString(),
+            },
+          ]);
+        } else {
+          setError(tr('لا يتوفر اتصال بالإنترنت لإرسال التسجيل الصوتي.', 'Offline: voice upload requires network connection.'));
+        }
+        return;
+      }
+
+      if (streamAbortRef.current) {
+        streamAbortRef.current.abort();
+      }
+      const ctrl = new AbortController();
+      streamAbortRef.current = ctrl;
+
+      const optimisticMsg: AgentMessageItem = {
+        id: `temp_user_${Date.now()}`,
+        conversation_id: activeConversationId || 'pending',
+        role: 'user',
+        content: cleanText || tr('[رسالة صوتية مسجلة]', '[Recorded Voice Input]'),
+        input_mode: params.inputMode || 'text',
+        created_at: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, optimisticMsg]);
+      if (cleanText && params.inputMode !== 'voice') setInputValue('');
+      setSending(true);
+      setStreamingDraft('');
+      setStreamingScreenData(null);
+
+      const useVoiceStream = Boolean(params.audioBase64) || params.inputMode === 'voice' || voiceEnabled;
+      if (useVoiceStream) {
+        voice.prepareNewVoiceTurn(activeConversationId);
+      } else {
+        voice.stopPlaybackSilent();
+      }
+
+      let resolvedConvId = activeConversationId;
+      let builtDraft = '';
+
+      try {
+        const endpoint = useVoiceStream ? '/api/v1/agent/voice/stream' : '/api/v1/agent/chat/stream';
+        const bodyPayload = useVoiceStream
+          ? {
+              transcript: cleanText || undefined,
+              audio_base64: params.audioBase64 || undefined,
+              conversation_id: activeConversationId || undefined,
+              locale,
+              requested_tool: params.requestedTool || undefined,
+              tool_arguments: params.toolArguments || undefined,
+              synthesize_audio: true,
+            }
+          : {
+              message: cleanText,
+              conversation_id: activeConversationId || undefined,
+              locale,
+              input_mode: params.inputMode || 'text',
+              requested_tool: params.requestedTool || undefined,
+              tool_arguments: params.toolArguments || undefined,
+            };
+
+        await agentStreamEvents(
+          endpoint,
+          bodyPayload,
+          (eventName, payload) => {
+            if (eventName === 'meta' || eventName === 'voice_meta') {
+              const convObj = payload.conversation as { id?: string } | undefined;
+              if (convObj?.id) {
+                resolvedConvId = convObj.id;
+                setActiveConversationId(convObj.id);
+              }
+            } else if (eventName === 'clause') {
+              const chunk = String(payload.text || '');
+              builtDraft = builtDraft ? `${builtDraft} ${chunk}` : chunk;
+              setStreamingDraft(builtDraft);
+            } else if (eventName === 'audio_clause') {
+              const pkt = payload as unknown as AgentVoiceClausePacket;
+              if (pkt?.text) {
+                builtDraft = builtDraft ? `${builtDraft} ${pkt.text}` : pkt.text;
+                setStreamingDraft(builtDraft);
+                voice.enqueueClause(pkt, { conversationId: resolvedConvId });
+              }
+            } else if (eventName === 'screen_block') {
+              const data = payload.data as Record<string, unknown> | undefined;
+              if (data) setStreamingScreenData(data);
+            } else if (eventName === 'action_proposal') {
+              const act = payload.action as AgentActionAuditItem | undefined;
+              if (act?.action_id) {
+                setActions((prev) => {
+                  const rest = prev.filter((a) => a.action_id !== act.action_id);
+                  return [...rest, act];
+                });
+              }
+            } else if (eventName === 'done') {
+              const assistantMsg = payload.assistant_message as AgentMessageItem | undefined;
+              if (assistantMsg?.id) {
+                if (assistantMsg.conversation_id) {
+                  resolvedConvId = assistantMsg.conversation_id;
+                  setActiveConversationId(assistantMsg.conversation_id);
+                }
+                if (useVoiceStream && resolvedConvId) {
+                  voice.bindActiveTurnIds(resolvedConvId, assistantMsg.id);
+                }
+                setMessages((prev) => [...prev.filter((m) => m.id !== assistantMsg.id), assistantMsg]);
+                setStreamingDraft('');
+              }
+            }
+          },
+          {
+            signal: ctrl.signal,
+            realmOverride: effectiveRealm,
+            slugOverride: effectiveSlug || undefined,
+          }
+        );
+
+        void loadConversations();
+      } catch (err) {
+        if ((err as { name?: string })?.name !== 'AbortError') {
+          setError(err instanceof Error ? err.message : tr('حدث خطأ أثناء التواصل مع المساعد.', 'Agent request failed.'));
+        }
+      } finally {
+        setSending(false);
+        streamAbortRef.current = null;
+      }
+    },
+    [
+      activeConversationId,
+      effectiveRealm,
+      effectiveSlug,
+      enqueueOfflineCommand,
+      isOnline,
+      loadConversations,
+      locale,
+      sending,
+      setActiveConversationId,
+      tr,
+      voice,
+      voiceEnabled,
+    ]
+  );
+
+  const handleConfirmAction = async (actionId: string) => {
+    if (!effectiveRealm) return;
+    setActionBusyId(actionId);
+    setError(null);
+    try {
+      const res = await apiFetch<{ status: string; action: AgentActionAuditItem }>(
+        `/api/v1/agent/actions/${actionId}/confirm`,
+        {
+          method: 'POST',
+          silentProgress: true,
+          realmOverride: effectiveRealm,
+          slugOverride: effectiveSlug || undefined,
+        },
+        effectiveSlug || undefined
+      );
+      if (res?.action) {
+        setActions((prev) => prev.map((a) => (a.action_id === actionId ? res.action : a)));
+      }
+      if (activeConversationId) {
+        void loadConversationDetail(activeConversationId);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : tr('تعذر تأكيد وتنفيذ الإجراء.', 'Action confirmation failed.'));
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleCancelAction = async (actionId: string) => {
+    if (!effectiveRealm) return;
+    setActionBusyId(actionId);
+    setError(null);
+    try {
+      const res = await apiFetch<{ status: string; action: AgentActionAuditItem }>(
+        `/api/v1/agent/actions/${actionId}/cancel`,
+        {
+          method: 'POST',
+          silentProgress: true,
+          realmOverride: effectiveRealm,
+          slugOverride: effectiveSlug || undefined,
+        },
+        effectiveSlug || undefined
+      );
+      if (res?.action) {
+        setActions((prev) => prev.map((a) => (a.action_id === actionId ? res.action : a)));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : tr('تعذر إلغاء المقترح.', 'Failed to cancel action.'));
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleUploadFile = async (file: File, mode: 'ocr' | 'attachment') => {
+    if (!effectiveRealm || uploadingFile) return;
+    if (!isOnline) {
+      setError(tr('يتطلب تحليل الصور والملفات توفر اتصال بالإنترنت.', 'OCR and file ingestion require internet connectivity.'));
+      return;
+    }
+    setError(null);
+    setUploadingFile(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      if (activeConversationId) fd.append('conversation_id', activeConversationId);
+      const endpoint = mode === 'ocr' ? '/api/v1/agent/vision/ocr' : '/api/v1/agent/attachments/upload';
+      const res = await apiFetch<{
+        attachment: AgentAttachmentItem;
+        pending_action?: AgentActionAuditItem | null;
+      }>(
+        endpoint,
+        {
+          method: 'POST',
+          formData: fd,
+          silentProgress: true,
+          realmOverride: effectiveRealm,
+          slugOverride: effectiveSlug || undefined,
+        },
+        effectiveSlug || undefined
+      );
+      if (res?.attachment) {
+        setActiveAttachment(res.attachment);
+      }
+      if (res?.pending_action) {
+        const pending = res.pending_action;
+        setActions((prev) => [...prev.filter((a) => a.action_id !== pending.action_id), pending]);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : tr('تعذر قراءة أو رفع الملف.', 'Failed to ingest file.'));
+    } finally {
+      setUploadingFile(false);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (it && it.type.startsWith('image/')) {
+        const blob = it.getAsFile();
+        if (blob) {
+          e.preventDefault();
+          void handleUploadFile(blob, 'ocr');
+          return;
+        }
+      }
+    }
+  };
+
+  const handleToggleMic = () => {
+    if (voice.isListening) {
+      voice.stopListening();
+      return;
+    }
+    void voice.startListening({
+      onFinalTranscript: (transcript) => {
+        void executeAgentTurn({ text: transcript, inputMode: 'voice' });
+      },
+      onRecordedWavBase64: (wavBase64) => {
+        void executeAgentTurn({ audioBase64: wavBase64, inputMode: 'voice' });
+      },
+    });
+  };
+
+  const handleExportCurrentPdf = async () => {
+    if (!activeConversationId || !effectiveRealm) return;
+    try {
+      await downloadAuthorizedFile(
+        `/api/v1/agent/conversations/${activeConversationId}/export/pdf?locale=${locale}&include_actions=true`,
+        `agent-transcript-${activeConversationId}-${locale}.pdf`,
+        effectiveSlug || undefined,
+        effectiveRealm
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : tr('تعذر تصدير PDF.', 'PDF export failed.'));
+    }
+  };
+
+  const quickTools = useMemo(() => (sessionProfile?.allowed_tools || []).slice(0, 4), [sessionProfile?.allowed_tools]);
+
+  const latestScreenData = useMemo(() => {
+    if (streamingScreenData) return streamingScreenData;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role === 'assistant' && Array.isArray(m.tool_calls_json) && m.tool_calls_json.length > 0) {
+        const res = m.tool_calls_json[0]?.result;
+        if (res && typeof res === 'object') return res;
+      }
+    }
+    return null;
+  }, [messages, streamingScreenData]);
+
+  if (!isAuthenticated || !drawerOpen) {
+    return null;
+  }
+
+  const realmBadge =
+    effectiveRealm === 'PLATFORM'
+      ? { label: tr('مستشار المنصة السيادي', 'PLATFORM STRATEGIST'), cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' }
+      : effectiveRealm === 'CLIENT'
+        ? { label: tr('مرافق الضيافة', 'CLIENT CONCIERGE'), cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' }
+        : { label: tr('زميل التشغيل', 'TENANT COWORKER'), cls: 'bg-sky-500/20 text-sky-300 border-sky-500/40' };
+
+  return (
+    <div
+      dir={isRtl ? 'rtl' : 'ltr'}
+      role="dialog"
+      aria-modal="true"
+      aria-label={sessionProfile?.persona_title || tr('المساعد الذكي والزميل الصوتي', 'Multi-Identity AI Coworker')}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          setDrawerOpen(false);
+        }
+      }}
+      className="fixed inset-0 z-[75] flex justify-end bg-slate-950/60 backdrop-blur-sm transition-opacity motion-reduce:transition-none"
+    >
+      <aside className="flex h-full w-full max-w-xl flex-col border-s border-[var(--brand-primary,#D4AF37)]/40 bg-slate-50 text-slate-900 shadow-2xl dark:bg-slate-950 dark:text-white">
+        {/* Header */}
+        <div className="border-b border-slate-200 bg-slate-950 px-4 py-3 text-white dark:border-slate-800">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--brand-primary,#D4AF37)] text-slate-950">
+                  <Sparkles className="h-3.5 w-3.5" />
+                </span>
+                <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${realmBadge.cls}`}>
+                  {realmBadge.label}
+                </span>
+                <span dir="ltr" className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  {sessionProfile?.preferences?.preferred_dialect || 'AUTO'}
+                </span>
+                {!isOnline && (
+                  <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                    <WifiOff className="h-3 w-3" />
+                    <span>{tr('غير متصل', 'Offline')}</span>
+                  </span>
+                )}
+              </div>
+              <h2 className="mt-1.5 truncate text-sm font-bold text-white">
+                {sessionProfile?.persona_title || tr('المساعد الذكي متعدد الهويات', 'Multi-Identity AI Coworker')}
+              </h2>
+            </div>
+
+            <div className="relative flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={startNewConversation}
+                title={tr('محادثة جديدة', 'New conversation')}
+                aria-label={tr('محادثة جديدة', 'New conversation')}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 hover:border-[var(--brand-primary,#D4AF37)] hover:text-white"
+              >
+                <MessageSquarePlus className="h-4 w-4" />
+              </button>
+
+              {activeConversationId && (
+                <button
+                  type="button"
+                  onClick={() => void handleExportCurrentPdf()}
+                  title={tr('تصدير المحادثة PDF (منقح)', 'Export redacted conversation PDF')}
+                  aria-label={tr('تصدير PDF', 'Export PDF')}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--brand-primary,#D4AF37)]/50 bg-[var(--brand-primary,#D4AF37)]/15 px-2 text-[11px] font-bold text-[#D4AF37] hover:bg-[var(--brand-primary,#D4AF37)] hover:text-slate-950"
+                >
+                  <FileDown className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">PDF</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (voice.isSpeaking) void voice.bargeIn();
+                  void updatePreferences({ voice_enabled: !voiceEnabled });
+                }}
+                title={voiceEnabled ? tr('كتم النطق الصوتي', 'Mute voice replies') : tr('تفعيل النطق الصوتي', 'Enable voice replies')}
+                aria-label={voiceEnabled ? tr('كتم النطق الصوتي', 'Mute voice replies') : tr('تفعيل النطق الصوتي', 'Enable voice replies')}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 hover:border-[var(--brand-primary,#D4AF37)] hover:text-white"
+              >
+                {voiceEnabled ? <Volume2 className="h-4 w-4 text-[#D4AF37]" /> : <VolumeX className="h-4 w-4 text-slate-500" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setHideDropdownOpen((prev) => !prev)}
+                title={tr('إخفاء أيقونة المساعد', 'Hide launcher icon')}
+                aria-label={tr('إخفاء أيقونة المساعد', 'Hide launcher icon')}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 hover:border-[var(--brand-primary,#D4AF37)] hover:text-white"
+              >
+                <EyeOff className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                aria-label={tr('إغلاق نافذة المساعد', 'Close assistant drawer')}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 hover:border-rose-500 hover:text-rose-400"
+              >
+                <X className="h-4 w-4" />
+              </button>
+
+              {hideDropdownOpen && (
+                <div className="absolute end-0 top-10 z-20 w-56 rounded-xl border border-slate-700 bg-slate-900 p-2 text-start text-xs shadow-2xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHideDropdownOpen(false);
+                      void hideLauncher('HIDDEN_SESSION');
+                    }}
+                    className="block w-full rounded-lg px-2.5 py-2 text-start font-semibold text-slate-200 hover:bg-slate-800"
+                  >
+                    {tr('إخفاء الأيقونة حتى الدخول القادم', 'Hide icon until next login')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHideDropdownOpen(false);
+                      void hideLauncher('HIDDEN_ALWAYS');
+                    }}
+                    className="mt-0.5 block w-full rounded-lg px-2.5 py-2 text-start font-semibold text-rose-400 hover:bg-rose-500/10"
+                  >
+                    {tr('إخفاء الأيقونة بالكامل', 'Hide icon completely')}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Navigation Tabs */}
+          <div role="tablist" className="mt-3 flex gap-1 border-t border-slate-800 pt-2">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'CHAT'}
+              onClick={() => setTab('CHAT')}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${
+                tab === 'CHAT'
+                  ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                  : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{tr('المحادثة والتنفيذ', 'Chat & Coworker')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'ARCHIVE'}
+              onClick={() => setTab('ARCHIVE')}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${
+                tab === 'ARCHIVE'
+                  ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                  : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+              }`}
+            >
+              <Archive className="h-3.5 w-3.5" />
+              <span>{tr('الأرشيف والـ PDF', 'Archive & PDF')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'SETTINGS'}
+              onClick={() => setTab('SETTINGS')}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${
+                tab === 'SETTINGS'
+                  ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                  : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+              }`}
+            >
+              <Settings className="h-3.5 w-3.5" />
+              <span>{tr('الصوت والذاكرة', 'Voice & Memory')}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Error / Voice / Offline Banners */}
+        {(error || voice.voiceError || voice.lastBargeInNotice) && (
+          <div className="space-y-1 border-b border-slate-200 bg-white px-4 py-2 text-xs dark:border-slate-800 dark:bg-slate-900">
+            {error && (
+              <div className="flex items-center justify-between gap-2 text-rose-600 dark:text-rose-400">
+                <span className="min-w-0 flex-1 break-words font-semibold">{error}</span>
+                <button type="button" onClick={() => setError(null)} className="shrink-0">
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+            {voice.voiceError && (
+              <div className="flex items-center justify-between gap-2 text-amber-600 dark:text-amber-300">
+                <span className="min-w-0 flex-1 break-words font-semibold">{voice.voiceError}</span>
+                <button type="button" onClick={() => voice.setVoiceError(null)} className="shrink-0">
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+            {voice.lastBargeInNotice && (
+              <div className="flex items-center justify-between gap-2 text-emerald-600 dark:text-emerald-300">
+                <span>{voice.lastBargeInNotice}</span>
+                <button type="button" onClick={() => voice.setLastBargeInNotice(null)} className="shrink-0">
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Offline Queue Status */}
+        {offlineQueue.length > 0 && (
+          <div className="flex items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200">
+            <div className="flex items-center gap-2 font-semibold">
+              <WifiOff className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {tr(
+                  `لديك ${offlineQueue.length} أوامر/ملاحظات محفوظة محلياً للمزامنة.`,
+                  `${offlineQueue.length} queued offline command(s) ready to sync.`
+                )}
+              </span>
+            </div>
+            {isOnline && (
+              <button
+                type="button"
+                onClick={() => void flushOfflineQueue()}
+                className="rounded-lg bg-[var(--brand-primary,#D4AF37)] px-2.5 py-1 text-[11px] font-bold text-slate-950"
+              >
+                {tr('مزامنة الآن', 'Sync Now')}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Active Live Voice Playback & Barge-In Banner */}
+        {voice.isSpeaking && (
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--brand-primary,#D4AF37)]/40 bg-[var(--brand-primary,#D4AF37)]/15 px-4 py-2 text-xs">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 font-bold text-amber-800 dark:text-[#D4AF37]">
+                <Volume2 className="h-3.5 w-3.5 shrink-0 animate-pulse motion-reduce:animate-none" />
+                <span className="truncate">{voice.currentClauseText || tr('جاري التحدث...', 'Speaking...')}</span>
+              </div>
+              <div dir="ltr" className="font-mono text-[10px] text-slate-500 dark:text-slate-300">
+                Clause #{(voice.currentClauseIndex ?? 0) + 1} · Spoken chars: {voice.spokenCharsCount}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void voice.bargeIn()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-rose-500"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              <span>{tr('مقاطعة الصوت', 'Interrupt')}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Tab Bodies */}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {tab === 'ARCHIVE' && (
+            <AgentArchiveTab
+              locale={locale}
+              archivedFilter={archivedFilter}
+              onChangeArchivedFilter={setArchivedFilter}
+              searchQuery={searchQuery}
+              onChangeSearchQuery={setSearchQuery}
+              conversations={conversations}
+              loading={loadingConvs}
+              activeConversationId={activeConversationId}
+              effectiveRealm={effectiveRealm}
+              effectiveSlug={effectiveSlug}
+              onSelectConversation={async (cid) => {
+                await loadConversationDetail(cid);
+                setTab('CHAT');
+              }}
+              onReloadList={loadConversations}
+              onError={setError}
+            />
+          )}
+
+          {tab === 'SETTINGS' && <AgentSettingsTab locale={locale} onError={setError} />}
+
+          {tab === 'CHAT' && (
+            <div className="flex h-full flex-col">
+              {/* Conversation Stream + Actions */}
+              <div className="flex-1 space-y-3 overflow-y-auto p-4">
+                {hasGateClearanceTool && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setGateScannerOpen((prev) => !prev)}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold transition motion-reduce:transition-none ${
+                          gateScannerOpen
+                            ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                            : 'border-slate-300 bg-white text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                        }`}
+                      >
+                        <QrCode className="h-3.5 w-3.5" />
+                        <span>
+                          {gateScannerOpen
+                            ? tr('إخفاء ماسح بوابة QR', 'Hide Gate QR Scanner')
+                            : tr('ماسح بوابة QR والتحقق الصوتي', 'Gate QR & Spoken Clearance')}
+                        </span>
+                      </button>
+                    </div>
+                    {gateScannerOpen && (
+                      <GateClearanceScannerPanel
+                        locale={locale}
+                        effectiveRealm={effectiveRealm}
+                        effectiveSlug={effectiveSlug}
+                        conversationId={activeConversationId}
+                        onError={setError}
+                      />
+                    )}
+                  </div>
+                )}
+
+                {messages.length === 0 && !streamingDraft && (
+                  <div className="space-y-3 rounded-2xl border border-[var(--brand-primary,#D4AF37)]/40 bg-white p-4 shadow-sm dark:bg-slate-900/70">
+                    <div className="text-xs font-bold text-[var(--brand-primary,#D4AF37)]">
+                      {sessionProfile?.persona_title}
+                    </div>
+                    <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-200">
+                      {sessionProfile?.greeting ||
+                        tr(
+                          'مرحباً بك! اسألني صوتياً أو نصياً، أو التقط صورة لإيصال كريمي/جيب أو قائمة ضيوف وسأقرؤها لك بأمان.',
+                          'Welcome! Ask via text or voice, or paste/upload a receipt, guest list, or BEO file.'
+                        )}
+                    </p>
+
+                    {quickTools.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {quickTools.map((tool) => (
+                          <button
+                            key={tool.tool_name}
+                            type="button"
+                            disabled={sending}
+                            onClick={() => {
+                              const promptText = isRtl ? tool.title_ar : tool.title_en;
+                              if (tool.mutating) {
+                                setInputValue(promptText);
+                              } else {
+                                void executeAgentTurn({
+                                  text: promptText,
+                                  requestedTool: tool.tool_name,
+                                  inputMode: 'text',
+                                });
+                              }
+                            }}
+                            className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-semibold text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-950 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:text-white"
+                          >
+                            {tool.mutating ? '⚡ ' : ''}
+                            {isRtl ? tool.title_ar : tool.title_en}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {messages.map((msg) => {
+                  const isUser = msg.role === 'user';
+                  const toolRes =
+                    !isUser && Array.isArray(msg.tool_calls_json) && msg.tool_calls_json[0]?.result
+                      ? (msg.tool_calls_json[0].result as Record<string, unknown>)
+                      : null;
+
+                  return (
+                    <div key={msg.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
+                      <div
+                        className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed shadow-sm ${
+                          isUser
+                            ? 'bg-slate-900 text-white dark:bg-[var(--brand-primary,#D4AF37)] dark:text-slate-950'
+                            : 'border border-slate-200 bg-white text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100'
+                        }`}
+                      >
+                        <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                        {toolRes && <ScreenDataBlock data={toolRes} locale={locale} />}
+                        <div dir="ltr" className="mt-1 flex items-center justify-between gap-2 font-mono text-[9px] opacity-60">
+                          <span>{msg.input_mode}</span>
+                          <span>{msg.created_at.slice(11, 16)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {streamingDraft && (
+                  <div className="flex flex-col items-start">
+                    <div className="max-w-[90%] rounded-2xl border border-[var(--brand-primary,#D4AF37)]/50 bg-white px-3.5 py-2.5 text-xs leading-relaxed text-slate-800 shadow-sm dark:bg-slate-900 dark:text-slate-100">
+                      <div className="whitespace-pre-wrap break-words">{streamingDraft}</div>
+                      {latestScreenData && streamingScreenData && (
+                        <ScreenDataBlock data={latestScreenData} locale={locale} />
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Confirmation-Gated Action Cards */}
+                {actions
+                  .filter((act) => act.execution_status !== 'EXECUTED_READONLY')
+                  .map((act) => {
+                    const isPending = act.execution_status === 'PENDING_CONFIRM';
+                    const isExecuted = act.execution_status === 'CONFIRMED_EXECUTED';
+                    const isCancelled = act.execution_status === 'CANCELLED';
+                    const title = String(
+                      (isRtl
+                        ? act.preview_summary?.action_title_ar
+                        : act.preview_summary?.action_title_en) ||
+                        act.tool_name.replace(/_/g, ' ')
+                    );
+
+                    return (
+                      <div
+                        key={act.action_id}
+                        className={`space-y-2 rounded-xl border p-3 text-xs ${
+                          isPending
+                            ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/10'
+                            : isExecuted
+                              ? 'border-emerald-500/40 bg-emerald-500/10'
+                              : 'border-slate-300 bg-slate-100/70 dark:border-slate-800 dark:bg-slate-900/60'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
+                            {isPending ? (
+                              <ShieldAlert className="h-4 w-4 shrink-0 text-[var(--brand-primary,#D4AF37)]" />
+                            ) : isExecuted ? (
+                              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+                            ) : (
+                              <XCircle className="h-4 w-4 shrink-0 text-slate-400" />
+                            )}
+                            <span>{title}</span>
+                          </div>
+                          <span dir="ltr" className="rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase">
+                            {act.execution_status}
+                          </span>
+                        </div>
+
+                        {act.preview_summary && <ScreenDataBlock data={act.preview_summary} locale={locale} />}
+                        {isExecuted && act.result_summary && (
+                          <ScreenDataBlock data={act.result_summary} locale={locale} />
+                        )}
+
+                        {act.expires_at && isPending && (
+                          <div dir="ltr" className="font-mono text-[10px] text-slate-500">
+                            Expires: {act.expires_at.slice(0, 19).replace('T', ' ')} UTC
+                          </div>
+                        )}
+
+                        {isPending && (
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            <button
+                              type="button"
+                              disabled={actionBusyId === act.action_id}
+                              onClick={() => void handleConfirmAction(act.action_id)}
+                              className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 font-bold text-slate-950 hover:opacity-90 disabled:opacity-50"
+                            >
+                              {actionBusyId === act.action_id ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                              ) : (
+                                <Check className="h-3.5 w-3.5" />
+                              )}
+                              <span>{tr('تأكيد وتنفيذ الإجراء', 'Confirm & Execute')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={actionBusyId === act.action_id}
+                              onClick={() => void handleCancelAction(act.action_id)}
+                              className="inline-flex min-h-[34px] items-center justify-center gap-1 rounded-lg border border-slate-300 bg-white px-3 font-semibold text-slate-700 hover:border-rose-500 hover:text-rose-600 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                              <span>{tr('إلغاء', 'Cancel')}</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {isCancelled && (
+                          <div className="text-[11px] font-semibold text-slate-500">
+                            {tr('تم إلغاء هذا المقترح بأمان ولم يُجرَ أي تعديل.', 'Proposal cancelled cleanly without modifying records.')}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                {activeAttachment && (
+                  <AgentAttachmentCard
+                    locale={locale}
+                    attachment={activeAttachment}
+                    effectiveRealm={effectiveRealm}
+                    effectiveSlug={effectiveSlug}
+                    onActionProposed={(pendingAct, updatedAtt) => {
+                      setActiveAttachment(updatedAtt);
+                      setActions((prev) => [...prev.filter((a) => a.action_id !== pendingAct.action_id), pendingAct]);
+                    }}
+                    onDismiss={() => setActiveAttachment(null)}
+                    onError={setError}
+                  />
+                )}
+
+                <div ref={scrollEndRef} />
+              </div>
+
+              {/* Composer Bar */}
+              <div className="border-t border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+                {voice.isListening && (
+                  <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                    <span className="truncate">
+                      {voice.interimTranscript ||
+                        (voice.micMode === 'WAV_RECORDER'
+                          ? tr('جاري التسجيل الصوتي WAV... اضغط إيقاف عند الانتهاء.', 'Recording WAV audio... click stop when finished.')
+                          : tr('تحدث الآن (يدعم اللهجات اليمنية والإنجليزية)...', 'Listening now (Yemeni dialects & English)...'))}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => voice.stopListening()}
+                      className="shrink-0 rounded bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white"
+                    >
+                      {tr('إيقاف وإرسال', 'Stop & Send')}
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-end gap-1.5">
+                  <input
+                    ref={cameraInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    capture="environment"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) void handleUploadFile(f, 'ocr');
+                    }}
+                  />
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".pdf,.xlsx,.csv,.docx,.txt,.json,.png,.jpg,.jpeg,.webp"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) void handleUploadFile(f, 'attachment');
+                    }}
+                  />
+
+                  <button
+                    type="button"
+                    disabled={uploadingFile || sending}
+                    onClick={() => cameraInputRef.current?.click()}
+                    title={tr('التقاط أو قراءة صورة إيصال (OCR)', 'Camera / Receipt OCR')}
+                    aria-label={tr('قراءة صورة OCR', 'OCR camera upload')}
+                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-950 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300"
+                  >
+                    {uploadingFile ? (
+                      <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
+                    ) : (
+                      <Camera className="h-4 w-4" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={uploadingFile || sending}
+                    onClick={() => fileInputRef.current?.click()}
+                    title={tr('رفع ملف (PDF, Excel, CSV, Word, JSON)', 'Upload PDF / Excel / CSV / DOCX / JSON')}
+                    aria-label={tr('رفع ملف', 'Upload document')}
+                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-950 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300"
+                  >
+                    <Paperclip className="h-4 w-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={handleToggleMic}
+                    title={voice.isListening ? tr('إيقاف الميكروفون', 'Stop microphone') : tr('تحدث بالصوت', 'Voice input')}
+                    aria-label={voice.isListening ? tr('إيقاف الميكروفون', 'Stop microphone') : tr('التحدث بالصوت', 'Start microphone')}
+                    className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition motion-reduce:transition-none ${
+                      voice.isListening
+                        ? 'border-rose-500 bg-rose-500 text-white'
+                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300'
+                    }`}
+                  >
+                    {voice.isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                  </button>
+
+                  <textarea
+                    rows={1}
+                    value={inputValue}
+                    onChange={(e) => setInputValue(e.target.value)}
+                    onPaste={handlePaste}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        void executeAgentTurn({ text: inputValue, inputMode: 'text' });
+                      }
+                    }}
+                    placeholder={tr(
+                      'اكتب أمرك أو الصق صورة إيصال هنا...',
+                      'Type a request or paste a receipt screenshot...'
+                    )}
+                    className="max-h-28 min-h-[40px] flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none focus:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-950"
+                  />
+
+                  <button
+                    type="button"
+                    disabled={sending || !inputValue.trim()}
+                    onClick={() => void executeAgentTurn({ text: inputValue, inputMode: 'text' })}
+                    aria-label={tr('إرسال', 'Send message')}
+                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--brand-primary,#D4AF37)] text-slate-950 shadow transition hover:opacity-90 disabled:opacity-50"
+                  >
+                    {sending ? (
+                      <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
+                    ) : (
+                      <Send className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </aside>
+    </div>
+  );
+}

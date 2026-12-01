@@ -8,10 +8,11 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.accounting import Invoice, InvoiceStatus, JournalEntry, PaymentMilestone
 from app.models.base import utcnow
-from app.models.events import Event, EventStatus
+from app.models.events import Event, EventStatus, HOLD_EVENT_STATUSES, is_hold_status
 from app.models.tenant import Tenant
 from app.models.users import User
 from app.services.accounting_service import DoubleEntryService
+from app.services.backup_service import BackupService
 from app.services.comms_service import CommsService
 from app.services.hold_policy_service import HoldPolicyService
 
@@ -25,6 +26,18 @@ celery_app.conf.beat_schedule = {
         "task": "eventledger.send_lifecycle_reminders",
         "schedule": crontab(minute=5),
     },
+    "purge-expired-backups": {
+        "task": "eventledger.purge_expired_backups",
+        "schedule": crontab(minute=15, hour="*"),
+    },
+    "run-daily-backups": {
+        "task": "eventledger.run_daily_backups",
+        "schedule": crontab(minute=0, hour=2),
+    },
+    "run-weekly-backups": {
+        "task": "eventledger.run_weekly_backups",
+        "schedule": crontab(minute=30, hour=2, day_of_week="sun"),
+    },
 }
 
 
@@ -32,7 +45,7 @@ async def _expire_hold_async(event_id_str: str, hold_hours: int | None = None) -
     event_id = uuid.UUID(event_id_str)
     async with AsyncSessionLocal() as db:
         ev = (await db.execute(select(Event).where(Event.id == event_id))).scalar_one_or_none()
-        if not ev or ev.status != EventStatus.HOLD_48H:
+        if not ev or not is_hold_status(ev.status):
             return "SKIPPED"
         tenant = (await db.execute(select(Tenant).where(Tenant.id == ev.tenant_id))).scalar_one_or_none()
         if hold_hours is None:
@@ -130,7 +143,7 @@ async def sweep_overdue_holds_async() -> dict:
                 await db.execute(
                     select(Event).where(
                         Event.tenant_id == t.id,
-                        Event.status == EventStatus.HOLD_48H,
+                        Event.status.in_(HOLD_EVENT_STATUSES),
                     )
                 )
             ).scalars().all()
@@ -177,3 +190,33 @@ def sweep_overdue_48h_holds() -> dict:
 @celery_app.task(name="eventledger.send_lifecycle_reminders")
 def send_lifecycle_reminders() -> dict:
     return asyncio.run(_process_all_lifecycle_reminders_async())
+
+
+async def purge_expired_backups_async() -> dict:
+    async with AsyncSessionLocal() as db:
+        res = await BackupService.purge_expired_backups(db, actor=None)
+        await db.commit()
+        return res
+
+
+async def run_daily_backups_async() -> dict:
+    return await BackupService.run_scheduled_backups_and_cleanup(force_trigger=None)
+
+
+async def run_weekly_backups_async() -> dict:
+    return await BackupService.run_scheduled_backups_and_cleanup(force_trigger="WEEKLY")
+
+
+@celery_app.task(name="eventledger.purge_expired_backups")
+def purge_expired_backups_task() -> dict:
+    return asyncio.run(purge_expired_backups_async())
+
+
+@celery_app.task(name="eventledger.run_daily_backups")
+def run_daily_backups_task() -> dict:
+    return asyncio.run(run_daily_backups_async())
+
+
+@celery_app.task(name="eventledger.run_weekly_backups")
+def run_weekly_backups_task() -> dict:
+    return asyncio.run(run_weekly_backups_async())

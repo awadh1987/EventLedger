@@ -162,6 +162,23 @@ export const PLATFORM_TITLE = 'EventLedger — Venue & Conference Enterprise ERP
 export const PLATFORM_FAVICON = '/favicon.svg';
 export const PLATFORM_LOGO = '/brand/eventledger-logo.svg';
 
+function colorToRgbTriplet(rawColor: string, fallback = '212, 175, 55'): string {
+  const c = (rawColor || '').trim();
+  const hex6 = c.match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i);
+  if (hex6) {
+    return `${parseInt(hex6[1], 16)}, ${parseInt(hex6[2], 16)}, ${parseInt(hex6[3], 16)}`;
+  }
+  const hex3 = c.match(/^#([0-9a-f])([0-9a-f])([0-9a-f])$/i);
+  if (hex3) {
+    return `${parseInt(hex3[1] + hex3[1], 16)}, ${parseInt(hex3[2] + hex3[2], 16)}, ${parseInt(hex3[3] + hex3[3], 16)}`;
+  }
+  const rgbMatch = c.match(/rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i);
+  if (rgbMatch) {
+    return `${rgbMatch[1]}, ${rgbMatch[2]}, ${rgbMatch[3]}`;
+  }
+  return fallback;
+}
+
 function cleanTenantTabTitle(venueName: string, slug: string): string {
   const parts = (venueName || '')
     .split(/[|—–\-]/)
@@ -398,6 +415,7 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
   useEffect(() => {
     const root = document.documentElement;
     root.style.setProperty('--brand-primary', config.primaryColor);
+    root.style.setProperty('--brand-primary-rgb', colorToRgbTriplet(config.primaryColor));
     root.style.setProperty('--brand-accent', config.accentColor);
     root.style.setProperty('--brand-glow', config.spotlightColor);
     root.style.setProperty('--brand-btn-text', config.tokens.buttonTextColor);

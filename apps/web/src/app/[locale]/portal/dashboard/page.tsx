@@ -6,6 +6,7 @@ import { useParams } from 'next/navigation';
 import {
   AlertTriangle,
   CalendarCheck,
+  CalendarPlus,
   Camera,
   Check,
   CheckCircle2,
@@ -47,8 +48,9 @@ import { SelectOrOther } from '@/components/ui/SelectOrOther';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownloadsSection';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { apiFetch, createIdempotencyKey, downloadAuthorizedFile, getAccessToken, isNativeBuild, tenantPath } from '@/lib/api';
-import { formatEventStatusLabel, formatHoldCountdown, parseUtcTimestamp, sanitizeHoldTermsCopy } from '@/lib/hold-policy';
+import { apiFetch, createIdempotencyKey, downloadAuthorizedFile, getAccessToken, isNativeBuild, localizedVenueName, tenantPath } from '@/lib/api';
+import { formatEventStatusLabel, formatHoldCountdown, isProvisionalHoldStatus, parseUtcTimestamp, sanitizeHoldTermsCopy } from '@/lib/hold-policy';
+import { downloadCalendarIcs } from '@/lib/ics';
 import { validateAvatarFile } from '@/lib/media';
 import { buildSanitizedWhatsAppUrl, sanitizePhoneInput } from '@/lib/validation';
 import { UserAvatar } from '@/components/profile/UserAvatar';
@@ -101,8 +103,13 @@ interface GuestDto {
   dietary_notes: string | null;
   table_label: string | null;
   rsvp_status: string;
+  pass_id?: string | null;
   qr_token: string | null;
   pass_type: string | null;
+  clearance_status?: string | null;
+  valid_from?: string | null;
+  valid_until?: string | null;
+  entry_allowance?: string | null;
   is_checked_in: boolean;
 }
 
@@ -921,6 +928,8 @@ export default function ClientPortalDashboard() {
   const [selectedPortalQrPass, setSelectedPortalQrPass] = React.useState<GatePassPreviewData | null>(null);
   const [portalBrandName, setPortalBrandName] = React.useState<string>('');
   const [portalBrandLogoUrl, setPortalBrandLogoUrl] = React.useState<string | null>(null);
+  const [portalBrandAddress, setPortalBrandAddress] = React.useState<string>('');
+  const [portalBrandPhone, setPortalBrandPhone] = React.useState<string>('');
 
   React.useEffect(() => {
     let active = true;
@@ -950,14 +959,18 @@ export default function ClientPortalDashboard() {
         rawLogo && typeof window !== 'undefined' && rawLogo.startsWith('/')
           ? `${window.location.origin}${rawLogo}`
           : rawLogo;
-      if (name) setPortalBrandName(name);
+      if (name) setPortalBrandName(localizedVenueName(name, locale) || name);
       if (resolvedLogo) setPortalBrandLogoUrl(resolvedLogo);
+      const addr = (isRtl ? tenantData?.location?.address_ar || tenantData?.location?.city_ar : tenantData?.location?.address_en || tenantData?.location?.city_en) || '';
+      const phone = tenantData?.branding?.contactPhone || tenantData?.contact_phone || '';
+      if (addr) setPortalBrandAddress(addr);
+      if (phone) setPortalBrandPhone(phone);
     });
 
     return () => {
       active = false;
     };
-  }, []);
+  }, [isRtl, locale]);
 
   return (
     <div dir={isRtl ? 'rtl' : 'ltr'} className="min-h-screen w-full max-w-full min-w-0 overflow-x-clip bg-slate-50 pb-24 dark:bg-slate-950 md:pb-12">
@@ -973,7 +986,7 @@ export default function ClientPortalDashboard() {
             {activeEvent && (
               <p className="mt-1 break-words text-xs text-slate-600 dark:text-slate-400">
                 {activeEvent.title ? `${activeEvent.title} · ` : ''}
-                {activeEvent.event_code} — {isRtl ? activeEvent.hall_name_ar : activeEvent.hall_name} ({activeEvent.status})
+                {activeEvent.event_code} — {isRtl ? activeEvent.hall_name_ar : activeEvent.hall_name} ({formatEventStatusLabel(activeEvent.status, locale)})
               </p>
             )}
           </div>
@@ -992,6 +1005,28 @@ export default function ClientPortalDashboard() {
                   </option>
                 ))}
               </select>
+            )}
+
+            {activeEvent && (activeEvent.status === 'CONFIRMED' || activeEvent.status === 'CONTRACT_PENDING') && (
+              <button
+                type="button"
+                onClick={() =>
+                  downloadCalendarIcs(activeEvent.event_code || 'booking', {
+                    uid: `booking-${activeEvent.id}`,
+                    summary: `${activeEvent.title || activeEvent.event_code} — ${isRtl ? activeEvent.hall_name_ar : activeEvent.hall_name}`,
+                    startTimeIso: activeEvent.start_time,
+                    endTimeIso: activeEvent.end_time,
+                    location: [portalBrandName, isRtl ? activeEvent.hall_name_ar : activeEvent.hall_name]
+                      .filter(Boolean)
+                      .join(' · '),
+                    description: `${tr('رمز الحجز:', 'Booking Ref:')} ${activeEvent.event_code}`,
+                  })
+                }
+                className="flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--brand-primary,#D4AF37)]/50 bg-[var(--brand-primary,#D4AF37)]/10 px-4 py-2 text-xs font-bold text-[#9A7B16] transition hover:bg-[var(--brand-primary,#D4AF37)]/20 dark:text-[#D4AF37]"
+              >
+                <CalendarPlus className="h-4 w-4" />
+                <span>{tr('إضافة للتقويم (.ics)', 'Add to Calendar (.ics)')}</span>
+              </button>
             )}
 
             {activeEvent && (
@@ -1115,7 +1150,7 @@ export default function ClientPortalDashboard() {
         {/* TAB 1: Events & Approvals */}
         {activeTab === 'EVENTS_APPROVALS' && (
           <div className="space-y-6 text-start">
-            {activeEvent && activeEvent.status === 'HOLD_48H' && (() => {
+            {activeEvent && isProvisionalHoldStatus(activeEvent.status) && (() => {
               const firstMs = activeEvent.invoice?.milestones?.[0];
               const isUnderReview = firstMs?.status === 'UNDER_REVIEW';
               const isReturned = firstMs?.status === 'RETURNED_FOR_AMENDMENT';
@@ -1133,8 +1168,8 @@ export default function ClientPortalDashboard() {
                         : isReturned
                           ? tr('إيصال الدفعة مرتجع للتعديل — يرجى إعادة الرفع قبل انتهاء المهلة', 'Deposit Receipt Returned for Amendment — Re-upload Required')
                           : tr(
-                            `${formatEventStatusLabel('HOLD_48H', locale)} — بانتظار إثبات دفع العربون`,
-                            `${formatEventStatusLabel('HOLD_48H', locale)} — Awaiting Deposit Proof`
+                            `${formatEventStatusLabel('HOLD_12H', locale)} — بانتظار إثبات دفع العربون`,
+                            `${formatEventStatusLabel('HOLD_12H', locale)} — Awaiting Deposit Proof`
                           )}
                     </div>
                     <div className="text-xs text-slate-600 dark:text-slate-300">
@@ -2351,52 +2386,99 @@ export default function ClientPortalDashboard() {
                     headerEn: 'QR Pass & Share',
                     render: (r) =>
                       r.qr_token ? (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setSelectedPortalQrPass({
-                                qrToken: r.qr_token!,
-                                holderName: r.full_name,
-                                passType: r.vip_tier,
-                                eventCode: activeEvent?.event_code,
-                                brandName: portalBrandName,
-                                brandLogoUrl: portalBrandLogoUrl,
-                              })
-                            }
-                            className="font-mono text-xs text-amber-500 underline"
-                          >
-                            {copiedKey === `qr-${r.id}` ? '✓' : r.qr_token}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setSelectedPortalQrPass({
-                                qrToken: r.qr_token!,
-                                holderName: r.full_name,
-                                passType: r.vip_tier,
-                                eventCode: activeEvent?.event_code,
-                                brandName: portalBrandName,
-                                brandLogoUrl: portalBrandLogoUrl,
-                              })
-                            }
-                            className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-300 hover:bg-amber-500/20"
-                          >
-                            {isRtl ? 'عرض QR' : 'Show QR'}
-                          </button>
-                          <a
-                            href={buildSanitizedWhatsAppUrl(
-                              r.phone,
-                              isRtl
-                                ? `دعوة ضيف / تصريح دخول (${activeEvent?.event_code || ''})\nالضيف: ${r.full_name}\nالفئة: ${r.vip_tier}\nرمز QR: ${r.qr_token}`
-                                : `Guest Gate Pass (${activeEvent?.event_code || ''})\nGuest: ${r.full_name}\nTier: ${r.vip_tier}\nQR Token: ${r.qr_token}`
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedPortalQrPass({
+                                  passId: r.pass_id,
+                                  qrToken: r.qr_token!,
+                                  holderName: r.full_name,
+                                  passType: r.vip_tier,
+                                  status: r.clearance_status || 'APPROVED',
+                                  eventCode: activeEvent?.event_code,
+                                  eventDate: activeEvent?.start_time?.slice(0, 10),
+                                  eventWindow: activeEvent
+                                    ? `${activeEvent.start_time.slice(11, 16)}–${activeEvent.end_time.slice(11, 16)}`
+                                    : null,
+                                  hallName: activeEvent ? (isRtl ? activeEvent.hall_name_ar : activeEvent.hall_name) : null,
+                                  validFrom: r.valid_from,
+                                  validUntil: r.valid_until,
+                                  entryAllowance: r.entry_allowance || 'SINGLE_ENTRY',
+                                  isCheckedIn: r.is_checked_in,
+                                  brandName: portalBrandName,
+                                  brandLogoUrl: portalBrandLogoUrl,
+                                  brandAddress: portalBrandAddress,
+                                  brandPhone: portalBrandPhone,
+                                })
+                              }
+                              className="font-mono text-xs text-amber-500 underline"
+                            >
+                              {copiedKey === `qr-${r.id}` ? '✓' : r.qr_token}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedPortalQrPass({
+                                  passId: r.pass_id,
+                                  qrToken: r.qr_token!,
+                                  holderName: r.full_name,
+                                  passType: r.vip_tier,
+                                  status: r.clearance_status || 'APPROVED',
+                                  eventCode: activeEvent?.event_code,
+                                  eventDate: activeEvent?.start_time?.slice(0, 10),
+                                  eventWindow: activeEvent
+                                    ? `${activeEvent.start_time.slice(11, 16)}–${activeEvent.end_time.slice(11, 16)}`
+                                    : null,
+                                  hallName: activeEvent ? (isRtl ? activeEvent.hall_name_ar : activeEvent.hall_name) : null,
+                                  validFrom: r.valid_from,
+                                  validUntil: r.valid_until,
+                                  entryAllowance: r.entry_allowance || 'SINGLE_ENTRY',
+                                  isCheckedIn: r.is_checked_in,
+                                  brandName: portalBrandName,
+                                  brandLogoUrl: portalBrandLogoUrl,
+                                  brandAddress: portalBrandAddress,
+                                  brandPhone: portalBrandPhone,
+                                })
+                              }
+                              className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-600 hover:bg-amber-500/20 dark:text-amber-300"
+                            >
+                              {isRtl ? 'عرض QR / طباعة' : 'QR & Print'}
+                            </button>
+                            {r.pass_id && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void downloadAuthorizedFile(
+                                    `/api/v1/exports/passes/${r.pass_id}/pdf?locale=${locale}`,
+                                    `gate-pass-${r.qr_token}-${locale}.pdf`
+                                  )
+                                }
+                                className="rounded border border-slate-300 px-2 py-0.5 text-[10px] font-bold text-slate-700 hover:border-amber-500 dark:border-slate-700 dark:text-slate-200"
+                              >
+                                PDF
+                              </button>
                             )}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300"
-                          >
-                            {tr('واتساب', 'WhatsApp')}
-                          </a>
+                            <a
+                              href={buildSanitizedWhatsAppUrl(
+                                r.phone,
+                                isRtl
+                                  ? `دعوة ضيف / تصريح دخول (${activeEvent?.event_code || ''})\nالضيف: ${r.full_name}\nالفئة: ${r.vip_tier}\nرمز QR: ${r.qr_token}`
+                                  : `Guest Gate Pass (${activeEvent?.event_code || ''})\nGuest: ${r.full_name}\nTier: ${r.vip_tier}\nQR Token: ${r.qr_token}`
+                              )}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300"
+                            >
+                              {tr('واتساب', 'WhatsApp')}
+                            </a>
+                          </div>
+                          {r.valid_from && r.valid_until && (
+                            <div dir="ltr" className="font-mono text-[10px] text-slate-500">
+                              {r.valid_from.slice(0, 16).replace('T', ' ')} → {r.valid_until.slice(0, 16).replace('T', ' ')}
+                            </div>
+                          )}
                         </div>
                       ) : (
                         '-'

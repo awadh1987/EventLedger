@@ -4,6 +4,7 @@
 
 :root {
   --brand-primary: #D4AF37;
+  --brand-primary-rgb: 212, 175, 55;
   --brand-accent: #0F172A;
   --brand-glow: rgba(212, 175, 55, 0.18);
   --brand-btn-text: #020617;
@@ -17,9 +18,9 @@
   --surface-bg: var(--brand-surface-light, #F8FAFC);
   --card-bg: var(--brand-card-light, #FFFFFF);
   --card-border: var(--brand-border-light, #E2E8F0);
-  --brand-border-subtle: color-mix(in srgb, var(--brand-primary, #D4AF37) 26%, var(--card-border));
-  --brand-border-hover: color-mix(in srgb, var(--brand-primary, #D4AF37) 56%, var(--card-border));
-  --brand-surface-hover: color-mix(in srgb, var(--brand-primary, #D4AF37) 5%, var(--card-bg));
+  --brand-border-subtle: rgba(var(--brand-primary-rgb, 212, 175, 55), 0.26);
+  --brand-border-hover: rgba(var(--brand-primary-rgb, 212, 175, 55), 0.56);
+  --brand-surface-hover: rgba(var(--brand-primary-rgb, 212, 175, 55), 0.05);
   --font-sans-en: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-sans-ar: 'IBM Plex Sans Arabic', 'Tahoma', 'Arial', system-ui, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
@@ -29,6 +30,14 @@
   --surface-bg: var(--brand-surface-dark, #020617);
   --card-bg: var(--brand-card-dark, #0F172A);
   --card-border: var(--brand-border-dark, #1E293B);
+}
+
+@supports (color: color-mix(in srgb, #000 50%, #fff)) {
+  :root {
+    --brand-border-subtle: color-mix(in srgb, var(--brand-primary, #D4AF37) 26%, var(--card-border));
+    --brand-border-hover: color-mix(in srgb, var(--brand-primary, #D4AF37) 56%, var(--card-border));
+    --brand-surface-hover: color-mix(in srgb, var(--brand-primary, #D4AF37) 5%, var(--card-bg));
+  }
 }
 
 html,
@@ -57,7 +66,7 @@ body {
   summary:focus-visible,
   [role='tab']:focus-visible,
   [role='button']:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--brand-primary, #D4AF37) 75%, transparent);
+    outline: 2px solid rgba(var(--brand-primary-rgb, 212, 175, 55), 0.75);
     outline-offset: 2px;
   }
 
@@ -66,7 +75,7 @@ body {
   textarea:focus-visible {
     outline: none;
     border-color: var(--brand-border-hover, var(--brand-primary, #D4AF37));
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand-primary, #D4AF37) 18%, transparent);
+    box-shadow: 0 0 0 2px rgba(var(--brand-primary-rgb, 212, 175, 55), 0.18);
   }
 
   [role='tab'] {
@@ -74,8 +83,8 @@ body {
   }
 
   [role='tab']:hover:not([aria-selected='true']):not(:disabled) {
-    background-color: color-mix(in srgb, var(--brand-primary, #D4AF37) 6%, transparent);
-    border-bottom-color: color-mix(in srgb, var(--brand-primary, #D4AF37) 35%, transparent);
+    background-color: rgba(var(--brand-primary-rgb, 212, 175, 55), 0.06);
+    border-bottom-color: rgba(var(--brand-primary-rgb, 212, 175, 55), 0.35);
   }
 
   [role='tab']:active:not(:disabled),

@@ -54,14 +54,19 @@ export function formatHoldCountdown(
   };
 }
 
+export function isProvisionalHoldStatus(status?: string | null): boolean {
+  const code = (status || '').trim().toUpperCase();
+  return code === 'HOLD_12H' || code === 'HOLD_48H' || code === 'PROVISIONAL_HOLD' || code === 'HELD';
+}
+
 export function formatEventStatusLabel(
   status: string,
   locale: 'ar' | 'en',
   holdWindowHours?: number
 ): string {
   const isAr = locale === 'ar';
-  const code = (status || '').toUpperCase();
-  if (code === 'HOLD_48H') {
+  const code = (status || '').trim().toUpperCase();
+  if (isProvisionalHoldStatus(code)) {
     if (holdWindowHours && holdWindowHours > 0) {
       return isAr ? `حجز مؤقت (${holdWindowHours} س)` : `Provisional Hold (${holdWindowHours}h)`;
     }
@@ -73,7 +78,7 @@ export function formatEventStatusLabel(
   if (code === 'CLOSED') return isAr ? 'مغلق' : 'Closed';
   if (code === 'CANCELLED') return isAr ? 'ملغى' : 'Cancelled';
   if (code === 'INQUIRY') return isAr ? 'استفسار' : 'Inquiry';
-  return status;
+  return code.includes('HOLD_48H') ? (isAr ? 'حجز مؤقت' : 'Provisional Hold') : status;
 }
 
 export function sanitizeHoldTermsCopy(raw: string, locale: 'ar' | 'en', holdWindowHours = 12): string {

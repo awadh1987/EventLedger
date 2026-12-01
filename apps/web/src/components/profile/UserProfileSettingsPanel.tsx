@@ -4,16 +4,20 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
+  Eye,
+  EyeOff,
   KeyRound,
   Loader2,
   MessageSquare,
   RefreshCw,
   Save,
   ShieldCheck,
+  Sparkles,
   Trash2,
   UserCheck,
   X,
 } from 'lucide-react';
+import { useAgentDock } from '@/components/agent/AgentDockProvider';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { UserAvatar } from '@/components/profile/UserAvatar';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
@@ -39,6 +43,7 @@ export function UserProfileSettingsPanel({
   const isRtl = locale === 'ar';
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
   const { user, tenantSlug, updateUserSnapshot } = useAuthSession();
+  const { isLauncherHidden, hideMode, hideLauncher, restoreLauncherAndOpen } = useAgentDock();
   const { busy, isBusy, runLocked } = useActionLock();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -708,6 +713,73 @@ export function UserProfileSettingsPanel({
                 )}
               </form>
             )}
+          </SpotlightCard>
+        )}
+
+        {showProfileCard && (
+          <SpotlightCard className={`space-y-3 ${compact ? '' : 'lg:col-span-12'}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <SpotlightHeading as="h2" className="flex items-center gap-2 text-base sm:text-lg">
+                <Sparkles className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
+                <span>{tr('المساعد الذكي وأيقونة الوصول السريع', 'AI Assistant & Launcher Visibility')}</span>
+              </SpotlightHeading>
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${
+                  isLauncherHidden
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                    : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                {isLauncherHidden
+                  ? hideMode === 'HIDDEN_SESSION'
+                    ? tr('مخفي حتى الدخول القادم', 'Hidden Until Next Login')
+                    : tr('مخفي بالكامل', 'Completely Hidden')
+                  : tr('ظاهر على الشاشة', 'Visible on Screen')}
+              </span>
+            </div>
+
+            <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              {tr(
+                'تحكم بظهور أيقونة المساعد الصوتي والكتابي على الشاشة أو استعدها فوراً. الاختصار السريع: Ctrl+Shift+A.',
+                'Show or hide the floating AI assistant button anytime, or restore it immediately here or via Ctrl+Shift+A.'
+              )}
+            </p>
+
+            <div className="flex flex-wrap gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  onDone?.();
+                  void restoreLauncherAndOpen();
+                }}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 font-bold text-slate-950 hover:opacity-90"
+              >
+                <Eye className="h-4 w-4" />
+                <span>
+                  {isLauncherHidden
+                    ? tr('إظهار وفتح المساعد الذكي', 'Show & Open AI Assistant')
+                    : tr('فتح المساعد الذكي الآن', 'Open AI Assistant Now')}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void hideLauncher('HIDDEN_SESSION')}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-300 px-3 font-semibold text-slate-700 hover:border-amber-500 dark:border-slate-700 dark:text-slate-200"
+              >
+                <EyeOff className="h-3.5 w-3.5" />
+                <span>{tr('إخفاء حتى الدخول القادم', 'Hide Until Next Login')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void hideLauncher('HIDDEN_ALWAYS')}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-rose-500/30 px-3 font-semibold text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+              >
+                <EyeOff className="h-3.5 w-3.5" />
+                <span>{tr('إخفاء الأيقونة بالكامل', 'Hide Completely')}</span>
+              </button>
+            </div>
           </SpotlightCard>
         )}
       </div>

@@ -1,8 +1,10 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Loader2, Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
-import { apiFetch } from '@/lib/api';
+import { CheckCircle2, Loader2, Lock, Plus, QrCode, RefreshCw, ShieldCheck } from 'lucide-react';
+import { apiFetch, localizedVenueName } from '@/lib/api';
+import { useTenantBranding } from '@/components/providers/theme-branding-provider';
+import { GatePassQrModal, type GatePassPreviewData } from '@/components/security/GatePassQrModal';
 import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { SelectOrOther } from '@/components/ui/SelectOrOther';
@@ -11,6 +13,7 @@ import type { PortalEvent } from '@/lib/types';
 
 interface ClientSecurityPass {
   id: string;
+  pass_type?: string;
   clearance_category: string;
   holder_name: string;
   holder_phone: string | null;
@@ -20,6 +23,10 @@ interface ClientSecurityPass {
   clearance_status: string;
   remarks: string | null;
   qr_token: string;
+  valid_from?: string;
+  valid_until?: string;
+  entry_allowance?: string;
+  validity_state?: string;
   is_checked_in: boolean;
 }
 
@@ -59,6 +66,8 @@ export function ClientSecurityPanel({ locale, event, onChanged }: Props) {
   const [inspClientRemarks, setInspClientRemarks] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [selectedQrPass, setSelectedQrPass] = useState<GatePassPreviewData | null>(null);
+  const branding = useTenantBranding();
   const { busy, runLocked } = useActionLock();
 
   useAutoDismiss(notice, () => setNotice(null), 4000);
@@ -317,10 +326,41 @@ export function ClientSecurityPanel({ locale, event, onChanged }: Props) {
                   <span className="font-bold">{p.holder_name}</span>{' '}
                   <span className="font-mono text-[11px] text-amber-500">[{p.clearance_category}]</span>{' '}
                   {p.organization && <span className="text-slate-500">· {p.organization}</span>}
+                  {p.valid_from && p.valid_until && (
+                    <div dir="ltr" className="mt-0.5 font-mono text-[10px] text-slate-500">
+                      {p.valid_from.slice(0, 16).replace('T', ' ')} → {p.valid_until.slice(0, 16).replace('T', ' ')}
+                    </div>
+                  )}
                   {p.remarks && <div className="text-[11px] text-slate-500">{p.remarks}</div>}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-white">{p.clearance_status}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedQrPass({
+                        passId: p.id,
+                        qrToken: p.qr_token,
+                        holderName: p.holder_name,
+                        passType: p.pass_type || p.clearance_category,
+                        status: p.clearance_status,
+                        eventCode: event.event_code,
+                        eventDate: event.start_time.slice(0, 10),
+                        eventWindow: `${event.start_time.slice(11, 16)}–${event.end_time.slice(11, 16)}`,
+                        hallName: isRtl ? event.hall_name_ar : event.hall_name,
+                        validFrom: p.valid_from,
+                        validUntil: p.valid_until,
+                        entryAllowance: p.entry_allowance || 'SINGLE_ENTRY',
+                        isCheckedIn: p.is_checked_in,
+                        brandName: localizedVenueName(branding.venueName, locale) || branding.venueName,
+                        brandLogoUrl: branding.logoLightUrl || branding.logoDarkUrl || null,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-600 dark:text-amber-300"
+                  >
+                    <QrCode className="h-3 w-3" />
+                    <span>{tr('بطاقة QR / PDF', 'QR & PDF')}</span>
+                  </button>
                   {p.clearance_status === 'RETURNED_FOR_AMENDMENT' && (
                     <button
                       type="button"
@@ -344,6 +384,12 @@ export function ClientSecurityPanel({ locale, event, onChanged }: Props) {
           </div>
         )}
       </SpotlightCard>
+
+      <GatePassQrModal
+        pass={selectedQrPass}
+        locale={locale}
+        onClose={() => setSelectedQrPass(null)}
+      />
     </div>
   );
 }

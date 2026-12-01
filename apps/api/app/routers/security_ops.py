@@ -14,7 +14,7 @@ from app.core.security import AuthContext, get_current_auth, require_roles, veri
 from app.core.validators import validate_optional_strict_phone
 from app.models.accounting import DepositStatus, Invoice, PaymentMilestone
 from app.models.base import utcnow
-from app.models.events import AuditLog, Event, EventStatus, GatePass
+from app.models.events import AuditLog, Event, EventStatus, GatePass, normalize_event_status_value
 from app.models.events_extensions import DamageInspection, EventContract, EventSecurityProfile
 from app.models.users import StaffRole, User, UserType
 from app.services.comms_service import CommsService
@@ -100,7 +100,23 @@ class ReopenOperationBody(BaseModel):
     reason: str = Field(..., min_length=2, max_length=1000)
 
 
+def compute_pass_validity_state(p: GatePass) -> str:
+    """Compute live validity state for a single-entry GatePass."""
+    now = utcnow()
+    clearance = (p.clearance_status or "APPROVED").upper()
+    if p.is_checked_in:
+        return "USED"
+    if clearance != "APPROVED":
+        return clearance
+    if now > p.valid_until:
+        return "EXPIRED"
+    if now < p.valid_from:
+        return "NOT_YET_VALID"
+    return "VALID"
+
+
 def _serialize_pass(p: GatePass) -> dict:
+    validity_state = compute_pass_validity_state(p)
     return {
         "id": str(p.id),
         "event_id": str(p.event_id),
@@ -116,6 +132,9 @@ def _serialize_pass(p: GatePass) -> dict:
         "qr_token": p.qr_token,
         "valid_from": p.valid_from.isoformat(),
         "valid_until": p.valid_until.isoformat(),
+        "entry_allowance": "SINGLE_ENTRY",
+        "validity_state": validity_state,
+        "pdf_url": f"/api/v1/exports/passes/{p.id}/pdf",
         "is_checked_in": p.is_checked_in,
         "checked_in_at": p.checked_in_at.isoformat() if p.checked_in_at else None,
     }
@@ -173,7 +192,7 @@ async def get_event_security_overview(
             "id": str(ev.id),
             "event_code": ev.event_code,
             "title": ev.title,
-            "status": ev.status.value,
+            "status": normalize_event_status_value(ev.status),
             "start_time": ev.start_time.isoformat(),
             "end_time": ev.end_time.isoformat(),
             "guest_count": ev.guest_count,
@@ -539,7 +558,7 @@ async def get_event_deposit_lifecycle(
             "id": str(ev.id),
             "event_code": ev.event_code,
             "title": ev.title,
-            "status": ev.status.value,
+            "status": normalize_event_status_value(ev.status),
             "is_locked": bool(ev.is_locked),
             "closed_at": ev.closed_at.isoformat() if ev.closed_at else None,
             "closing_remarks": ev.closing_remarks,

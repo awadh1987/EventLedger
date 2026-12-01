@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.accounting import Invoice, PaymentMilestone
 from app.models.base import utcnow
-from app.models.events import Event, EventMessage, EventStatus
+from app.models.events import Event, EventMessage, EventStatus, HOLD_EVENT_STATUSES
 from app.models.events_extensions import NotificationLog
 from app.models.tenant import PlatformCommunicationSettings, Tenant, TenantCommunicationSettings
 from app.models.users import StaffProfile, StaffRole, User, UserType
@@ -1786,7 +1786,7 @@ class CommsService:
         reminder_threshold_hours = max(1.0, float(hold_hours) * 0.5)
         holds = (
             await db.execute(
-                select(Event).where(Event.tenant_id == tenant.id, Event.status == EventStatus.HOLD_48H)
+                select(Event).where(Event.tenant_id == tenant.id, Event.status.in_(HOLD_EVENT_STATUSES))
             )
         ).scalars().all()
         for ev in holds:
@@ -1969,7 +1969,7 @@ class CommsService:
                 .where(
                     Event.tenant_id == user.tenant_id,
                     or_(Event.primary_client_id == user.id, Event.assigned_sales_id == user.id),
-                    Event.status.in_([EventStatus.HOLD_48H, EventStatus.CONTRACT_PENDING, EventStatus.CONFIRMED]),
+                    Event.status.in_([*HOLD_EVENT_STATUSES, EventStatus.CONTRACT_PENDING, EventStatus.CONFIRMED]),
                 )
                 .order_by(Event.start_time.asc())
             )

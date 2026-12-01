@@ -17,10 +17,12 @@ import {
   PanelLeftOpen,
   Search,
   Settings2,
+  Sparkles,
   Sun,
   UserCheck,
   X,
 } from 'lucide-react';
+import { useAgentDock } from '@/components/agent/AgentDockProvider';
 import { useNavigationHistory } from '@/components/navigation/NavigationHistoryProvider';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { useTenantBranding } from '@/components/providers/theme-branding-provider';
@@ -71,6 +73,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
   const branding = useTenantBranding();
   const { user, realm, tenantSlug, logout } = useAuthSession();
   const { currentSearch, sidebarCollapsed, toggleSidebarCollapsed, setMobileDrawerOpen } = useNavigationHistory();
+  const { isLauncherHidden, restoreLauncherAndOpen } = useAgentDock();
 
   useEffect(() => {
     setMounted(true);
@@ -261,12 +264,32 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
   }
 
   const quickDestinations = useMemo(() => {
-    const list: { labelAr: string; labelEn: string; href: string }[] = [];
+    const list: { labelAr: string; labelEn: string; href: string; action?: () => void }[] = [];
+    if (mounted && user) {
+      list.push({
+        labelAr: isLauncherHidden
+          ? 'إظهار وفتح المساعد الذكي (Ctrl+Shift+A)'
+          : 'فتح المساعد الذكي والزميل الصوتي (Ctrl+Shift+A)',
+        labelEn: isLauncherHidden
+          ? 'Show & Open AI Assistant (Ctrl+Shift+A)'
+          : 'Open AI Assistant & Voice Coworker (Ctrl+Shift+A)',
+        href: '#ai-assistant',
+        action: () => {
+          void restoreLauncherAndOpen();
+        },
+      });
+    }
     if (!isTenantCtx) {
       list.push(
         { labelAr: 'الصفحة الرئيسية للمنصة', labelEn: 'Platform Home', href: `/${locale}` },
         { labelAr: 'تسجيل منشأة جديدة', labelEn: 'SaaS Venue Onboarding', href: `/${locale}/saas-portal` },
       );
+    } else {
+      list.push({
+        labelAr: 'منصة إيفنت ليدجر الرئيسية والباقات (EventLedger)',
+        labelEn: 'EventLedger SaaS Platform & Plans',
+        href: `/${locale}`,
+      });
     }
     if (slug || user?.tenant_slug) {
       const s = slug || user?.tenant_slug;
@@ -282,6 +305,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
           { labelAr: 'المستخدمون والصلاحيات RBAC', labelEn: 'Users & RBAC', href: tenantPath(locale, s, '/erp/settings/users') },
           { labelAr: 'التحكم بالحجوزات المؤقتة', labelEn: 'Hold Control Panel', href: tenantPath(locale, s, '/erp/settings/holds') },
           { labelAr: 'الأجندة العامة والخصوصية', labelEn: 'Public Agenda & Privacy', href: tenantPath(locale, s, '/erp/settings/agenda') },
+          { labelAr: 'النسخ الاحتياطي والاستعادة', labelEn: 'Backups & Safe Restore', href: tenantPath(locale, s, '/erp/settings/backups') },
           { labelAr: 'الحسابات البنكية وطرق الدفع', labelEn: 'Bank Accounts & Wallets', href: tenantPath(locale, s, '/erp/settings/payments') },
           { labelAr: 'الواتساب والرسائل والبريد وسجل التسليم', labelEn: 'WhatsApp, SMS, Email & Comms Logs', href: tenantPath(locale, s, '/erp/settings/communications') },
           { labelAr: 'استوديو الهوية البصرية والثيمات والـ GPS', labelEn: 'Branding, Themes & GPS Studio', href: tenantPath(locale, s, '/erp/settings/branding') },
@@ -295,6 +319,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
     if (!isTenantCtx && user?.user_type === 'SUPER_ADMIN') {
       list.push(
         { labelAr: 'إدارة المنصة Super Admin', labelEn: 'Platform Super Admin Console', href: `/${locale}/admin` },
+        { labelAr: 'النسخ الاحتياطي والتعافي (المنصة)', labelEn: 'Platform Backups & Disaster Recovery', href: `/${locale}/admin?tab=BACKUPS` },
         { labelAr: 'ملفي الشخصي والأمان (Super Admin)', labelEn: 'Platform Admin Profile & Security', href: `/${locale}/admin?tab=PROFILE` },
       );
     }
@@ -302,7 +327,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
     return q
       ? list.filter((it) => it.labelAr.toLowerCase().includes(q) || it.labelEn.toLowerCase().includes(q) || it.href.toLowerCase().includes(q))
       : list;
-  }, [isStaff, isTenantCtx, locale, quickQuery, slug, user?.tenant_slug, user?.user_type]);
+  }, [isLauncherHidden, isStaff, isTenantCtx, locale, mounted, quickQuery, restoreLauncherAndOpen, slug, user]);
 
   const dedicatedProfileHref =
     activeUserRealm === 'PLATFORM'
@@ -418,6 +443,16 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
 
         <nav className="hidden items-stretch gap-5 lg:flex" aria-label="Primary">
           {renderTabs()}
+          {isTenantCtx && (
+            <Link
+              href={base}
+              title={tr('الانتقال إلى منصة إيفنت ليدجر الرئيسية والباقات', 'EventLedger SaaS Platform & Plans')}
+              className="my-auto inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--brand-primary,#D4AF37)]/45 bg-[var(--brand-primary,#D4AF37)]/10 px-2.5 py-1 text-[11px] font-bold text-[#9A7B16] transition hover:border-[var(--brand-primary,#D4AF37)] hover:bg-[var(--brand-primary,#D4AF37)]/20 dark:text-[#D4AF37]"
+            >
+              <Sparkles className="h-3 w-3 shrink-0" />
+              <span>{tr('إيفنت ليدجر', 'EventLedger')}</span>
+            </Link>
+          )}
         </nav>
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-2">
@@ -559,6 +594,16 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
       {/* Mobile / tablet tab strip */}
       <nav className="flex gap-5 overflow-x-auto border-t border-slate-200/60 px-4 dark:border-slate-800/60 lg:hidden" aria-label="Primary mobile">
         {renderTabs('!py-3')}
+        {isTenantCtx && (
+          <Link
+            href={base}
+            title={tr('منصة إيفنت ليدجر الرئيسية', 'EventLedger SaaS Platform')}
+            className="my-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--brand-primary,#D4AF37)]/45 bg-[var(--brand-primary,#D4AF37)]/10 px-2.5 py-1 text-[11px] font-bold text-[#9A7B16] dark:text-[#D4AF37]"
+          >
+            <Sparkles className="h-3 w-3 shrink-0" />
+            <span>{tr('إيفنت ليدجر', 'EventLedger')}</span>
+          </Link>
+        )}
       </nav>
     </header>
 
@@ -624,6 +669,30 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
             <Settings2 className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
             <span>{tr('إعدادات الحساب الكاملة', 'Dedicated Profile Settings')}</span>
           </Link>
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setProfileMenuOpen(false);
+              void restoreLauncherAndOpen();
+            }}
+            className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-lg px-2.5 text-start font-semibold text-slate-700 hover:bg-[var(--brand-primary,#D4AF37)]/[0.08] hover:text-slate-950 dark:text-slate-200 dark:hover:text-white"
+          >
+            <span className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
+              <span>
+                {isLauncherHidden
+                  ? tr('إظهار المساعد الذكي', 'Show AI Assistant')
+                  : tr('فتح المساعد الذكي (Ctrl+Shift+A)', 'Open AI Assistant (Ctrl+Shift+A)')}
+              </span>
+            </span>
+            {isLauncherHidden && (
+              <span className="rounded bg-[var(--brand-primary,#D4AF37)]/20 px-1.5 py-0.5 text-[10px] font-bold text-[#D4AF37]">
+                {tr('مخفي', 'Hidden')}
+              </span>
+            )}
+          </button>
         </div>
 
         <div className="mt-2 border-t border-slate-200 pt-2 dark:border-slate-800">
@@ -758,7 +827,11 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
                 onClick={() => {
                   setQuickJumpOpen(false);
                   setQuickQuery('');
-                  router.push(dest.href);
+                  if (dest.action) {
+                    dest.action();
+                  } else {
+                    router.push(dest.href);
+                  }
                 }}
                 className="flex w-full min-w-0 items-center justify-between gap-2 rounded-lg px-3 py-2 text-start text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
               >

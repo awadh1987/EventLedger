@@ -263,7 +263,7 @@ async def test_end_to_end_api_invariants():
         )
         assert r.status_code == 200
         hold_data = r.json()
-        assert hold_data["status"] == "HOLD_48H"
+        assert hold_data["status"] == "HOLD_12H"
         hold_event_id = hold_data["event_id"]
 
         # 10. Phase 2: Client contract e-signature & guest QR pass creation

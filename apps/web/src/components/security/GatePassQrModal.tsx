@@ -2,15 +2,28 @@
 
 import React, { useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
+import { downloadAuthorizedFile } from '@/lib/api';
+import { parseUtcTimestamp } from '@/lib/hold-policy';
+import { buildPrintLetterheadHtml, PRINT_LETTERHEAD_CSS } from '@/lib/pdf-letterhead';
 
 export interface GatePassPreviewData {
+  passId?: string | null;
   qrToken: string;
   holderName: string;
   passType?: string;
   status?: string;
   eventCode?: string;
+  eventDate?: string | null;
+  eventWindow?: string | null;
+  hallName?: string | null;
+  validFrom?: string | null;
+  validUntil?: string | null;
+  entryAllowance?: string | null;
+  isCheckedIn?: boolean;
   brandName?: string;
   brandLogoUrl?: string | null;
+  brandAddress?: string | null;
+  brandPhone?: string | null;
 }
 
 interface GatePassQrModalProps {
@@ -29,6 +42,59 @@ function escapeHtml(val: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function formatValidityTimestamp(iso?: string | null): string {
+  if (!iso) return '-';
+  const clean = iso.trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(clean)) {
+    return `${clean.slice(0, 10)} ${clean.slice(11, 16)} UTC`;
+  }
+  return clean;
+}
+
+function computePassValiditySummary(pass: GatePassPreviewData, isRtl: boolean): {
+  code: 'VALID' | 'USED' | 'EXPIRED' | 'NOT_YET_VALID' | 'BLOCKED';
+  label: string;
+  cls: string;
+} {
+  if (pass.isCheckedIn) {
+    return {
+      code: 'USED',
+      label: isRtl ? 'مستخدم مسبقاً (تم الدخول)' : 'USED (Already Checked In)',
+      cls: 'border-sky-500/40 bg-sky-500/15 text-sky-300',
+    };
+  }
+  const st = (pass.status || 'APPROVED').toUpperCase();
+  if (st !== 'APPROVED' && st !== 'VALID') {
+    return {
+      code: 'BLOCKED',
+      label: isRtl ? `غير معتمد (${st})` : `Not Approved (${st})`,
+      cls: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+    };
+  }
+  const now = Date.now();
+  const fromDt = parseUtcTimestamp(pass.validFrom);
+  const untilDt = parseUtcTimestamp(pass.validUntil);
+  if (untilDt && now > untilDt.getTime()) {
+    return {
+      code: 'EXPIRED',
+      label: isRtl ? 'منتهي الصلاحية (EXPIRED)' : 'EXPIRED',
+      cls: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
+    };
+  }
+  if (fromDt && now < fromDt.getTime()) {
+    return {
+      code: 'NOT_YET_VALID',
+      label: isRtl ? 'لم يبدأ وقت الدخول بعد (NOT YET VALID)' : 'NOT YET VALID',
+      cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+    };
+  }
+  return {
+    code: 'VALID',
+    label: isRtl ? 'ساري للدخول (VALID)' : 'VALID FOR ENTRY',
+    cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
+  };
+}
+
 export function GatePassQrModal({
   pass,
   locale = 'ar',
@@ -38,12 +104,18 @@ export function GatePassQrModal({
 }: GatePassQrModalProps) {
   const isRtl = locale === 'ar';
   const [copied, setCopied] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   const qrWrapperRef = useRef<HTMLDivElement | null>(null);
 
   if (!pass) return null;
 
   const resolvedBrandName = (pass.brandName || brandName || '').trim();
   const resolvedBrandLogo = pass.brandLogoUrl || brandLogoUrl || null;
+  const validitySummary = computePassValiditySummary(pass, isRtl);
+  const validFromLabel = formatValidityTimestamp(pass.validFrom);
+  const validUntilLabel = formatValidityTimestamp(pass.validUntil);
+  const allowanceLabel = isRtl ? 'دخول لمرة واحدة (Single Entry)' : 'Single Entry (SINGLE_ENTRY)';
 
   const handleCopy = async () => {
     try {
@@ -55,27 +127,47 @@ export function GatePassQrModal({
     }
   };
 
+  const handleDownloadPdf = async () => {
+    if (!pass.passId || downloadingPdf) return;
+    setDownloadingPdf(true);
+    setPdfError(null);
+    try {
+      await downloadAuthorizedFile(
+        `/api/v1/exports/passes/${pass.passId}/pdf?locale=${locale}`,
+        `gate-pass-${pass.qrToken}-${locale}.pdf`
+      );
+    } catch (err) {
+      setPdfError(
+        err instanceof Error
+          ? err.message
+          : isRtl
+            ? 'تعذر تحميل ملف التصريح PDF.'
+            : 'Failed to download Gate Pass PDF.'
+      );
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
   const handlePrintPass = () => {
     const svgEl = qrWrapperRef.current?.querySelector('svg');
     const svgMarkup = svgEl ? svgEl.outerHTML : '';
     const dir = isRtl ? 'rtl' : 'ltr';
-    const titleText = isRtl ? 'تصريح دخول القاعة — رمز QR' : 'Gate Pass QR Ticket';
+    const titleText = isRtl ? 'تصريح دخول القاعة — رمز QR' : 'Gate Pass & VIP QR Ticket';
     const typeLabel = pass.passType ? `${pass.holderName} · ${pass.passType}` : pass.holderName;
 
-    const safeBrandName = resolvedBrandName ? escapeHtml(resolvedBrandName) : '';
-    const safeLogoSrc = resolvedBrandLogo ? escapeHtml(resolvedBrandLogo) : '';
-    const brandHeaderHtml =
-      safeBrandName || safeLogoSrc
-        ? `<div class="brand-bar">${
-            safeLogoSrc
-              ? `<img src="${safeLogoSrc}" alt="${safeBrandName || 'Brand'}" class="brand-logo" />`
-              : ''
-          }${safeBrandName ? `<span class="brand-name">${safeBrandName}</span>` : ''}</div>`
-        : '';
+    const { headerHtml, footerHtml } = buildPrintLetterheadHtml({
+      scope: 'TENANT',
+      locale,
+      documentTitle: titleText,
+      referenceId: pass.eventCode ? `${pass.qrToken} · ${pass.eventCode}` : pass.qrToken,
+      venueName: resolvedBrandName || (isRtl ? 'القاعة' : 'Venue'),
+      logoUrl: resolvedBrandLogo,
+      addressLine: pass.brandAddress,
+      phoneLine: pass.brandPhone,
+    });
 
-    const eventLabel = pass.eventCode ? `<div class="meta">${escapeHtml(pass.eventCode)}</div>` : '';
-
-    const printWin = window.open('', '_blank', 'width=440,height=660');
+    const printWin = window.open('', '_blank', 'width=480,height=740');
     if (!printWin) {
       window.print();
       return;
@@ -90,7 +182,7 @@ export function GatePassQrModal({
   <style>
     @page {
       size: A5 portrait;
-      margin: 12mm;
+      margin: 10mm;
     }
     * {
       box-sizing: border-box;
@@ -101,94 +193,98 @@ export function GatePassQrModal({
       margin: 0;
       padding: 0;
       width: 100%;
-      height: 100%;
       background: #ffffff;
       color: #0f172a;
       font-family: system-ui, -apple-system, "Segoe UI", Tahoma, Arial, sans-serif;
     }
+    ${PRINT_LETTERHEAD_CSS}
     .sheet {
       width: 100%;
-      max-width: 360px;
+      max-width: 400px;
       margin: 0 auto;
-      padding: 20px;
+      padding: 18px;
       border: 2px solid #d4af37;
-      border-radius: 16px;
+      border-radius: 14px;
       text-align: center;
       page-break-inside: avoid;
       break-inside: avoid;
     }
-    .brand-bar {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      padding-bottom: 10px;
-      margin-bottom: 12px;
-      border-bottom: 1px solid #e2e8f0;
-    }
-    .brand-logo {
-      width: 32px;
-      height: 32px;
-      object-fit: contain;
-      border-radius: 6px;
-    }
-    .brand-name {
-      font-size: 13px;
+    .holder {
+      font-size: 15px;
       font-weight: 700;
       color: #0f172a;
-    }
-    .title {
-      font-size: 18px;
-      font-weight: 700;
-      color: #926c06;
-      margin: 0 0 6px;
-    }
-    .holder {
-      font-size: 14px;
-      font-weight: 600;
-      color: #1e293b;
-      margin: 0 0 4px;
+      margin: 4px 0 4px;
     }
     .meta {
-      font-size: 12px;
-      color: #64748b;
-      margin-bottom: 14px;
+      font-size: 11px;
+      color: #475569;
+      margin-bottom: 10px;
     }
     .qr-box {
       display: inline-flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: 16px;
-      border: 1px solid #e2e8f0;
+      padding: 14px;
+      border: 1px solid #cbd5e1;
       border-radius: 12px;
       background: #ffffff;
     }
     .qr-box svg {
-      width: 200px;
-      height: 200px;
+      width: 185px;
+      height: 185px;
       display: block;
     }
     .token {
-      margin-top: 12px;
+      margin-top: 10px;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 12px;
       font-weight: 700;
       color: #0f172a;
       word-break: break-all;
     }
+    .validity-card {
+      margin-top: 12px;
+      padding: 10px;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      background: #f8fafc;
+      text-align: start;
+      font-size: 11px;
+      line-height: 1.55;
+    }
+    .validity-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
   </style>
 </head>
 <body>
   <div class="sheet">
-    ${brandHeaderHtml}
-    <h1 class="title">${escapeHtml(titleText)}</h1>
+    ${headerHtml}
     <div class="holder">${escapeHtml(typeLabel)}</div>
-    ${eventLabel}
+    ${
+      pass.eventCode || pass.hallName
+        ? `<div class="meta">${[pass.eventCode, pass.hallName].filter(Boolean).map((x) => escapeHtml(String(x))).join(' · ')}</div>`
+        : ''
+    }
     <div class="qr-box">
       ${svgMarkup}
       <div class="token" dir="ltr">${escapeHtml(pass.qrToken)}</div>
     </div>
+    <div class="validity-card">
+      ${
+        pass.eventDate || pass.eventWindow
+          ? `<div class="validity-row"><strong>${isRtl ? 'موعد الفعالية:' : 'Event Window:'}</strong><span dir="ltr">${escapeHtml([pass.eventDate, pass.eventWindow].filter(Boolean).join(' · '))}</span></div>`
+          : ''
+      }
+      <div class="validity-row"><strong>${isRtl ? 'صالح من:' : 'Valid From:'}</strong><span dir="ltr">${escapeHtml(validFromLabel)}</span></div>
+      <div class="validity-row"><strong>${isRtl ? 'صالح حتى:' : 'Valid Until:'}</strong><span dir="ltr">${escapeHtml(validUntilLabel)}</span></div>
+      <div class="validity-row"><strong>${isRtl ? 'حصة الدخول:' : 'Entry Allowance:'}</strong><span>${escapeHtml(allowanceLabel)}</span></div>
+      <div class="validity-row"><strong>${isRtl ? 'الحالة:' : 'Status:'}</strong><span>${escapeHtml(validitySummary.label)}</span></div>
+    </div>
+    ${footerHtml}
   </div>
   <script>
     window.onload = function () {
@@ -210,30 +306,35 @@ export function GatePassQrModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-sm space-y-4 rounded-2xl border border-amber-500/30 bg-slate-900 p-6 text-slate-100 shadow-2xl"
+        className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/30 bg-slate-900 p-6 text-slate-100 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {(resolvedBrandName || resolvedBrandLogo) && (
-          <div className="flex items-center gap-2.5 rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2">
-            {resolvedBrandLogo && (
-              <img
-                src={resolvedBrandLogo}
-                alt={resolvedBrandName || 'Tenant Brand'}
-                className="h-7 w-7 shrink-0 rounded-md object-contain"
-              />
-            )}
-            {resolvedBrandName && (
-              <span className="truncate text-xs font-bold text-amber-300">
-                {resolvedBrandName}
-              </span>
-            )}
+          <div className="flex items-center justify-between gap-2.5 rounded-xl border border-slate-800 bg-slate-950/80 px-3 py-2">
+            <div className="flex min-w-0 items-center gap-2.5">
+              {resolvedBrandLogo && (
+                <img
+                  src={resolvedBrandLogo}
+                  alt={resolvedBrandName || 'Tenant Brand'}
+                  className="h-7 w-7 shrink-0 rounded-md object-contain"
+                />
+              )}
+              {resolvedBrandName && (
+                <span className="truncate text-xs font-bold text-amber-300">
+                  {resolvedBrandName}
+                </span>
+              )}
+            </div>
+            <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-bold ${validitySummary.cls}`}>
+              {validitySummary.label}
+            </span>
           </div>
         )}
 
         <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
           <div>
             <h3 className="text-base font-bold text-amber-400">
-              {isRtl ? 'معاينة رمز QR للتصريح' : 'Gate Pass QR Preview'}
+              {isRtl ? 'بطاقة تصريح الدخول — رمز QR' : 'Gate Pass QR Ticket'}
             </h3>
             <p className="text-xs text-slate-300">
               {pass.holderName}
@@ -257,19 +358,57 @@ export function GatePassQrModal({
         >
           <QRCodeSVG
             value={pass.qrToken}
-            size={200}
+            size={196}
             level="M"
             marginSize={2}
             bgColor="#FFFFFF"
             fgColor="#0F172A"
             title={pass.qrToken}
           />
-          <span className="font-mono text-xs font-semibold tracking-wide break-all text-center">
+          <span dir="ltr" className="font-mono text-xs font-semibold tracking-wide break-all text-center">
             {pass.qrToken}
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        {/* Pass Validity Window Details */}
+        <div className="space-y-1.5 rounded-xl border border-slate-800 bg-slate-950/90 p-3 text-[11px] text-slate-300">
+          {(pass.eventCode || pass.hallName) && (
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">{isRtl ? 'الفعالية / القاعة:' : 'Event / Hall:'}</span>
+              <span dir="ltr" className="font-mono font-bold text-slate-100">
+                {[pass.eventCode, pass.hallName].filter(Boolean).join(' · ')}
+              </span>
+            </div>
+          )}
+          {(pass.eventDate || pass.eventWindow) && (
+            <div className="flex justify-between gap-2">
+              <span className="text-slate-400">{isRtl ? 'تاريخ الفعالية:' : 'Event Date & Time:'}</span>
+              <span dir="ltr" className="font-mono text-slate-100">
+                {[pass.eventDate, pass.eventWindow].filter(Boolean).join(' · ')}
+              </span>
+            </div>
+          )}
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400">{isRtl ? 'صلاحية الدخول من:' : 'Valid From:'}</span>
+            <span dir="ltr" className="font-mono text-emerald-300">{validFromLabel}</span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400">{isRtl ? 'تنتهي الصلاحية في:' : 'Valid Until:'}</span>
+            <span dir="ltr" className="font-mono text-amber-300">{validUntilLabel}</span>
+          </div>
+          <div className="flex justify-between gap-2">
+            <span className="text-slate-400">{isRtl ? 'حصة الدخول:' : 'Entry Allowance:'}</span>
+            <span>{allowanceLabel}</span>
+          </div>
+        </div>
+
+        {pdfError && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-300">
+            {pdfError}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={handleCopy}
@@ -290,6 +429,22 @@ export function GatePassQrModal({
           >
             {isRtl ? 'طباعة التصريح' : 'Print Pass'}
           </button>
+          {pass.passId && (
+            <button
+              type="button"
+              disabled={downloadingPdf}
+              onClick={() => void handleDownloadPdf()}
+              className="flex-1 rounded-xl border border-[var(--brand-primary,#D4AF37)]/50 bg-[var(--brand-primary,#D4AF37)]/15 px-3 py-2 text-xs font-bold text-amber-300 hover:bg-[var(--brand-primary,#D4AF37)]/25 disabled:opacity-50"
+            >
+              {downloadingPdf
+                ? isRtl
+                  ? 'جارٍ التحميل...'
+                  : 'Loading...'
+                : isRtl
+                  ? 'تحميل PDF'
+                  : 'Download PDF'}
+            </button>
+          )}
         </div>
       </div>
     </div>

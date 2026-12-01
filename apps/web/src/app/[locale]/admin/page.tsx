@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { AppHeader } from '@/components/layout/AppHeader';
+import { BackupRestoreManagerPanel } from '@/components/backups/BackupRestoreManagerPanel';
 import { useNavigationHistory } from '@/components/navigation/NavigationHistoryProvider';
 import { UserProfileSettingsPanel } from '@/components/profile/UserProfileSettingsPanel';
 import { BackButton } from '@/components/ui/BackButton';
@@ -54,7 +55,7 @@ import type {
   SubscriptionTier,
 } from '@/lib/types';
 
-type AdminTab = 'TENANTS' | 'GOVERNANCE' | 'USERS' | 'PAYMENTS' | 'COMMUNICATIONS' | 'AUDIT_LOGS' | 'PROFILE';
+type AdminTab = 'TENANTS' | 'GOVERNANCE' | 'USERS' | 'PAYMENTS' | 'COMMUNICATIONS' | 'BACKUPS' | 'AUDIT_LOGS' | 'PROFILE';
 
 interface AdminTenantRow {
   id: string;
@@ -142,6 +143,7 @@ export default function SuperAdminConsolePage() {
       t === 'USERS' ||
       t === 'PAYMENTS' ||
       t === 'COMMUNICATIONS' ||
+      t === 'BACKUPS' ||
       t === 'AUDIT_LOGS' ||
       t === 'PROFILE'
     ) {
@@ -1017,6 +1019,7 @@ export default function SuperAdminConsolePage() {
             { id: 'USERS', labelAr: 'مستخدمو المنصة والمستأجرون', labelEn: 'Cross-Tenant Users' },
             { id: 'PAYMENTS', labelAr: 'طرق دفع وفوترة المنصة', labelEn: 'Platform Payments & Billing' },
             { id: 'COMMUNICATIONS', labelAr: 'بوابات التواصل والسجلات', labelEn: 'Platform Comms & Logs' },
+            { id: 'BACKUPS', labelAr: 'النسخ الاحتياطي والتعافي', labelEn: 'Backups & Disaster Recovery' },
             { id: 'AUDIT_LOGS', labelAr: 'سجل التدقيق السيادي', labelEn: 'Platform Audit Logs' },
             { id: 'PROFILE', labelAr: 'ملفي الشخصي والأمان', labelEn: 'My Profile & Security' },
           ] as { id: AdminTab; labelAr: string; labelEn: string }[]).map((tab) => {
@@ -1039,6 +1042,10 @@ export default function SuperAdminConsolePage() {
             );
           })}
         </div>
+
+        {activeTab === 'BACKUPS' && (
+          <BackupRestoreManagerPanel locale={locale} mode="PLATFORM" />
+        )}
 
         {activeTab === 'PROFILE' && (
           <UserProfileSettingsPanel locale={locale} />

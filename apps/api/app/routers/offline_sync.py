@@ -8,9 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.security import AuthContext, require_roles
 from app.models.base import utcnow
-from app.models.events import Event, GatePass
+from app.models.events import AuditLog, Event, GatePass, normalize_event_status_value
 from app.models.tenant import Tenant
 from app.models.users import StaffRole, UserType
+from app.models.venue import Hall
 from app.services.entitlement_service import enforce_tenant_active_for_mutation, require_feature
 
 router = APIRouter(prefix="/api/v1", tags=["Security Gate & Offline Sync"])
@@ -68,12 +69,24 @@ async def gate_check_in(
             "event_code": ev.event_code if ev else "",
             "checked_in_at": gp.checked_in_at.isoformat() if gp.checked_in_at else None,
         }
-    if now < gp.valid_from - timedelta(hours=6) or now > gp.valid_until + timedelta(hours=6):
+    if now > gp.valid_until:
         return {
-            "result": "OUTSIDE_WINDOW",
+            "result": "EXPIRED",
             "holder_name": gp.holder_name,
             "pass_type": gp.pass_type,
             "event_code": ev.event_code if ev else "",
+            "valid_from": gp.valid_from.isoformat(),
+            "valid_until": gp.valid_until.isoformat(),
+            "checked_in_at": None,
+        }
+    if now < gp.valid_from:
+        return {
+            "result": "NOT_YET_VALID",
+            "holder_name": gp.holder_name,
+            "pass_type": gp.pass_type,
+            "event_code": ev.event_code if ev else "",
+            "valid_from": gp.valid_from.isoformat(),
+            "valid_until": gp.valid_until.isoformat(),
             "checked_in_at": None,
         }
 
@@ -113,7 +126,13 @@ async def get_offline_manifest(
         )
     ).scalars().all()
     event_ids = [e.id for e in events]
-    ev_code_by_id = {e.id: e.event_code for e in events}
+    ev_by_id = {e.id: e for e in events}
+    halls_by_id = {
+        h.id: h
+        for h in (
+            await db.execute(select(Hall).where(Hall.tenant_id == auth.tenant_id))
+        ).scalars().all()
+    }
     passes = (
         (
             await db.execute(
@@ -129,24 +148,47 @@ async def get_offline_manifest(
         "tenant_id": str(auth.tenant_id),
         "synced_at": utcnow().isoformat(),
         "events": [
-            {"id": str(e.id), "event_code": e.event_code, "start_time": e.start_time.isoformat(), "guest_count": e.guest_count}
+            {
+                "id": str(e.id),
+                "event_code": e.event_code,
+                "title": e.title,
+                "status": normalize_event_status_value(e.status),
+                "hall_id": str(e.hall_id) if e.hall_id else None,
+                "hall_name": halls_by_id[e.hall_id].name if e.hall_id in halls_by_id else None,
+                "hall_name_ar": halls_by_id[e.hall_id].name_ar if e.hall_id in halls_by_id else None,
+                "start_time": e.start_time.isoformat(),
+                "end_time": e.end_time.isoformat(),
+                "guest_count": e.guest_count,
+            }
             for e in events
         ],
         "gate_passes": [
             {
                 "id": str(p.id),
                 "event_id": str(p.event_id),
-                "event_code": ev_code_by_id.get(p.event_id, ""),
+                "event_code": ev_by_id[p.event_id].event_code if p.event_id in ev_by_id else "",
+                "event_title": ev_by_id[p.event_id].title if p.event_id in ev_by_id else None,
+                "hall_id": str(ev_by_id[p.event_id].hall_id) if (p.event_id in ev_by_id and ev_by_id[p.event_id].hall_id) else None,
+                "hall_name": (
+                    halls_by_id[ev_by_id[p.event_id].hall_id].name
+                    if (p.event_id in ev_by_id and ev_by_id[p.event_id].hall_id in halls_by_id)
+                    else None
+                ),
+                "hall_name_ar": (
+                    halls_by_id[ev_by_id[p.event_id].hall_id].name_ar
+                    if (p.event_id in ev_by_id and ev_by_id[p.event_id].hall_id in halls_by_id)
+                    else None
+                ),
                 "qr_token": p.qr_token,
                 "holder_name": p.holder_name,
-                "holder_phone": p.holder_phone,
-                "holder_id_number": p.holder_id_number,
                 "organization": p.organization,
                 "vehicle_plate": p.vehicle_plate,
                 "pass_type": p.pass_type,
+                "vip_tier": "VIP" if "VIP" in (p.pass_type or "").upper() else (p.clearance_category or "GUEST"),
                 "clearance_category": p.clearance_category,
                 "clearance_status": p.clearance_status,
-                "remarks": p.remarks,
+                "valid_from": p.valid_from.isoformat(),
+                "valid_until": p.valid_until.isoformat(),
                 "is_checked_in": p.is_checked_in,
                 "checked_in_at": p.checked_in_at.isoformat() if p.checked_in_at else None,
             }
@@ -167,11 +209,21 @@ async def process_offline_batch(
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
     require_feature(tenant, "offline_gate_sync")
+
+    sec_acts = auth.permissions.get("security") if "security" in auth.permissions else None
+    has_gate_perm = auth.staff_role == StaffRole.OWNER or (
+        ("edit" in sec_acts or "approve" in sec_acts)
+        if sec_acts is not None
+        else (auth.staff_role in {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SECURITY})
+    )
+
     processed_ids: list[str] = []
     results: list[dict] = []
     for item in body.mutations:
         res_status = "IGNORED"
         if item.action_type == "GATE_QR_CHECKIN":
+            if not has_gate_perm:
+                raise HTTPException(status_code=403, detail="Insufficient security gate permissions for batch check-in")
             token = str((item.payload or {}).get("qr_token", "")).strip()
             if token:
                 gp = (
@@ -186,9 +238,23 @@ async def process_offline_batch(
                 elif gp.is_checked_in:
                     res_status = "ALREADY_CHECKED_IN"
                 else:
+                    recorded = item.recorded_at.replace(tzinfo=None) if item.recorded_at.tzinfo else item.recorded_at
                     gp.is_checked_in = True
-                    gp.checked_in_at = (
-                        item.recorded_at.replace(tzinfo=None) if item.recorded_at.tzinfo else item.recorded_at
+                    gp.checked_in_at = recorded
+                    db.add(
+                        AuditLog(
+                            tenant_id=auth.tenant_id,
+                            event_id=gp.event_id,
+                            actor_id=auth.user.id,
+                            action="GATE_OFFLINE_SYNC_CHECKIN",
+                            old_value={"is_checked_in": False},
+                            new_value={
+                                "pass_id": str(gp.id),
+                                "device_id": body.device_id[:64],
+                                "mutation_id": item.mutation_id[:64],
+                                "checked_in_at": recorded.isoformat(),
+                            },
+                        )
                     )
                     res_status = "ADMITTED"
         processed_ids.append(item.mutation_id)

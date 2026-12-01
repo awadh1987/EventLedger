@@ -44,7 +44,7 @@ import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, getAccessToken, getExplicitTenantSlugFromLocation, tenantPath } from '@/lib/api';
 import { pulseTransitionProgress } from '@/lib/action-progress';
-import { formatEventStatusLabel, formatHoldCountdown } from '@/lib/hold-policy';
+import { formatEventStatusLabel, formatHoldCountdown, isProvisionalHoldStatus } from '@/lib/hold-policy';
 import { buildSanitizedWhatsAppUrl } from '@/lib/validation';
 import type { HallInfo, PublicAgendaEffectiveState, PublicAgendaStatus } from '@/lib/types';
 
@@ -170,6 +170,7 @@ interface InventoryRow {
 
 const STATUS_STYLE: Record<string, string> = {
   CONFIRMED: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
+  HOLD_12H: 'border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-300',
   HOLD_48H: 'border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-300',
   CONTRACT_PENDING: 'border-sky-500/40 bg-sky-500/15 text-sky-600 dark:text-sky-300',
   COMPLETED: 'border-indigo-500/40 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300',
@@ -1121,7 +1122,7 @@ export default function ErpDashboardPage() {
                       {formatEventStatusLabel(selectedEvent.status, locale)}
                     </span>
                   </div>
-                  {selectedEvent.status === 'HOLD_48H' && (
+                  {isProvisionalHoldStatus(selectedEvent.status) && (
                     <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px]">
                       <div className="font-bold text-amber-600 dark:text-amber-300">
                         {formatHoldCountdown(selectedEvent.hold_expires_at, locale).text}

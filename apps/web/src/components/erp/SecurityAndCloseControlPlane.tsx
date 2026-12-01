@@ -19,6 +19,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch, createIdempotencyKey, downloadAuthorizedFile, tenantPath } from '@/lib/api';
+import { formatEventStatusLabel } from '@/lib/hold-policy';
 import { buildSanitizedWhatsAppUrl, sanitizePhoneInput } from '@/lib/validation';
 import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
@@ -44,12 +45,24 @@ interface SecurityPassRow {
   clearance_status: 'APPROVED' | 'PENDING_APPROVAL' | 'RETURNED_FOR_AMENDMENT' | 'REVOKED' | string;
   remarks: string | null;
   qr_token: string;
+  valid_from?: string;
+  valid_until?: string;
+  entry_allowance?: string;
+  validity_state?: string;
   is_checked_in: boolean;
   checked_in_at: string | null;
 }
 
 interface SecurityOverviewPayload {
-  event: { id: string; event_code: string; title: string | null; status: string; is_locked: boolean };
+  event: {
+    id: string;
+    event_code: string;
+    title: string | null;
+    status: string;
+    start_time?: string;
+    end_time?: string;
+    is_locked: boolean;
+  };
   security_profile: {
     readiness_checklist_json: Record<string, boolean>;
     guard_headcount: number;
@@ -547,7 +560,7 @@ export function SecurityAndCloseControlPlane({
           >
             {events.map((ev) => (
               <option key={ev.id} value={ev.id}>
-                {ev.event_code} — {ev.title || ev.client_name} ({ev.status})
+                {ev.event_code} — {ev.title || ev.client_name} ({formatEventStatusLabel(ev.status, locale)})
               </option>
             ))}
           </select>
@@ -826,28 +839,44 @@ export function SecurityAndCloseControlPlane({
                 headerEn: 'QR / Clearance',
                 render: (p) => (
                   <div className="space-y-1">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSelectedQrPass({
-                          qrToken: p.qr_token,
-                          holderName: p.holder_name,
-                          passType: p.clearance_category,
-                          status: p.clearance_status,
-                          eventCode: secData?.event?.event_code,
-                          brandName: tenantBrandName,
-                          brandLogoUrl: tenantBrandLogoUrl,
-                        })
-                      }
-                      className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[11px] text-amber-300 hover:bg-amber-500/20"
-                      title={tr('عرض رمز QR', 'Show QR Code')}
-                    >
-                      <span>▣</span>
-                      <span dir="ltr">{p.qr_token}</span>
-                    </button>
-                    <span className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-bold ${CLEARANCE_STYLE[p.clearance_status] || ''}`}>
-                      {p.clearance_status}{p.is_checked_in ? ' · ✓' : ''}
-                    </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const evRow = events.find((x) => x.id === activeId);
+                          const stIso = secData?.event?.start_time || evRow?.start_time;
+                          const enIso = secData?.event?.end_time || evRow?.end_time;
+                          setSelectedQrPass({
+                            passId: p.id,
+                            qrToken: p.qr_token,
+                            holderName: p.holder_name,
+                            passType: p.clearance_category,
+                            status: p.clearance_status,
+                            eventCode: secData?.event?.event_code,
+                            eventDate: stIso ? stIso.slice(0, 10) : null,
+                            eventWindow: stIso && enIso ? `${stIso.slice(11, 16)}–${enIso.slice(11, 16)}` : null,
+                            hallName: evRow ? (isRtl ? evRow.hall_name_ar : evRow.hall_name) : null,
+                            validFrom: p.valid_from,
+                            validUntil: p.valid_until,
+                            entryAllowance: p.entry_allowance || 'SINGLE_ENTRY',
+                            isCheckedIn: p.is_checked_in,
+                            brandName: tenantBrandName,
+                            brandLogoUrl: tenantBrandLogoUrl,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[11px] text-amber-300 hover:bg-amber-500/20"
+                        title={tr('عرض رمز QR', 'Show QR Code')}
+                      >
+                        <span>▣</span>
+                        <span dir="ltr">{p.qr_token}</span>
+                      </button>
+                      <span className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-bold ${CLEARANCE_STYLE[p.clearance_status] || ''}`}>
+                        {p.clearance_status}{p.validity_state && p.validity_state !== 'APPROVED' ? ` · ${p.validity_state}` : ''}{p.is_checked_in ? ' · ✓' : ''}
+                      </span>
+                      {p.valid_from && p.valid_until && (
+                        <div dir="ltr" className="font-mono text-[10px] text-slate-500">
+                          {p.valid_from.slice(0, 16).replace('T', ' ')} → {p.valid_until.slice(0, 16).replace('T', ' ')}
+                        </div>
+                      )}
                   </div>
                 ),
               },
@@ -899,20 +928,43 @@ export function SecurityAndCloseControlPlane({
                     </a>
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        const evRow = events.find((x) => x.id === activeId);
+                        const stIso = secData?.event?.start_time || evRow?.start_time;
+                        const enIso = secData?.event?.end_time || evRow?.end_time;
                         setSelectedQrPass({
+                          passId: p.id,
                           qrToken: p.qr_token,
                           holderName: p.holder_name,
                           passType: p.clearance_category,
                           status: p.clearance_status,
                           eventCode: secData?.event?.event_code,
+                          eventDate: stIso ? stIso.slice(0, 10) : null,
+                          eventWindow: stIso && enIso ? `${stIso.slice(11, 16)}–${enIso.slice(11, 16)}` : null,
+                          hallName: evRow ? (isRtl ? evRow.hall_name_ar : evRow.hall_name) : null,
+                          validFrom: p.valid_from,
+                          validUntil: p.valid_until,
+                          entryAllowance: p.entry_allowance || 'SINGLE_ENTRY',
+                          isCheckedIn: p.is_checked_in,
                           brandName: tenantBrandName,
                           brandLogoUrl: tenantBrandLogoUrl,
-                        })
-                      }
+                        });
+                      }}
                       className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] font-bold text-amber-300 hover:bg-amber-500/20"
                     >
-                      {tr('رمز QR', 'QR Code')}
+                      {tr('رمز QR / طباعة', 'QR & Print')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void downloadAuthorizedFile(
+                          `/api/v1/exports/passes/${p.id}/pdf?locale=${locale}`,
+                          `gate-pass-${p.qr_token}-${locale}.pdf`
+                        )
+                      }
+                      className="rounded border border-slate-300 px-2 py-1 text-[10px] font-bold text-slate-700 hover:border-amber-500 dark:border-slate-700 dark:text-slate-200"
+                    >
+                      PDF
                     </button>
                   </div>
                 ),
@@ -939,7 +991,7 @@ export function SecurityAndCloseControlPlane({
               <div className="font-bold">
                 {tr('حالة التشغيل:', 'Operation Status:')}{' '}
                 <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-white dark:bg-slate-800">
-                  {depData.event.status}
+                  {formatEventStatusLabel(depData.event.status, locale)}
                 </span>
                 {depData.invoice && (
                   <span className="ms-2 font-mono text-amber-500">

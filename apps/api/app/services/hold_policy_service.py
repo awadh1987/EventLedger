@@ -5,13 +5,13 @@ from typing import Any, Optional
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import verify_otp_code_async
 from app.models.accounting import Invoice, PaymentMilestone
 from app.models.base import utcnow
-from app.models.events import Event, EventStatus
+from app.models.events import Event, EventStatus, HOLD_EVENT_STATUSES, is_hold_status
 from app.models.tenant import Tenant
 from app.models.users import User
 
@@ -102,7 +102,7 @@ class HoldPolicyService:
         paid_amount: Optional[Decimal] = None,
         now: Optional[datetime] = None,
     ) -> bool:
-        if ev.status != EventStatus.HOLD_48H:
+        if not is_hold_status(ev.status):
             return False
         if paid_amount is not None and paid_amount > Decimal("0.00"):
             return False
@@ -113,6 +113,23 @@ class HoldPolicyService:
             ev.created_at + timedelta(hours=int(policy["hold_window_hours"]))
         )
         return (now or utcnow()) >= deadline
+
+    @staticmethod
+    async def normalize_legacy_hold_records(db: AsyncSession) -> int:
+        """Convert legacy HOLD_48H rows in the events table to HOLD_12H safely."""
+        legacy_rows = (
+            await db.execute(select(Event).where(Event.status == EventStatus.HOLD_48H))
+        ).scalars().all()
+        if not legacy_rows:
+            return 0
+        updated = 0
+        for ev in legacy_rows:
+            ev.status = EventStatus.HOLD_12H
+            if ev.hold_expires_at is None:
+                ev.hold_expires_at = ev.created_at + timedelta(hours=int(DEFAULT_HOLD_POLICY["hold_window_hours"]))
+            updated += 1
+        await db.flush()
+        return updated
 
     @staticmethod
     async def validate_public_hold_creation(
@@ -129,8 +146,8 @@ class HoldPolicyService:
     ) -> dict[str, Any]:
         policy = HoldPolicyService.get_policy(tenant)
         now = utcnow()
-        clean_mode = (payment_mode or "HOLD_48H").strip().upper()
-        is_hold_mode = clean_mode in ("HOLD_48H", "HOLD_WINDOW", "HOLD")
+        clean_mode = (payment_mode or "HOLD_12H").strip().upper()
+        is_hold_mode = clean_mode in ("HOLD_12H", "HOLD_48H", "HOLD_WINDOW", "HOLD")
 
         if is_hold_mode and not policy["holds_enabled"]:
             raise HTTPException(
@@ -186,7 +203,7 @@ class HoldPolicyService:
                         select(func.count(Event.id)).where(
                             Event.tenant_id == tenant.id,
                             Event.primary_client_id == client_user_id,
-                            Event.status == EventStatus.HOLD_48H,
+                            Event.status.in_(HOLD_EVENT_STATUSES),
                             active_hold_filter,
                         )
                     )
@@ -208,7 +225,7 @@ class HoldPolicyService:
                     .where(
                         Event.tenant_id == tenant.id,
                         User.phone == client_phone.strip(),
-                        Event.status == EventStatus.HOLD_48H,
+                        Event.status.in_(HOLD_EVENT_STATUSES),
                         active_hold_filter,
                     )
                 )
@@ -230,7 +247,7 @@ class HoldPolicyService:
                         select(func.count(Event.id)).where(
                             Event.tenant_id == tenant.id,
                             Event.client_ip == client_ip,
-                            Event.status == EventStatus.HOLD_48H,
+                            Event.status.in_(HOLD_EVENT_STATUSES),
                             Event.created_at >= since,
                         )
                     )
@@ -253,10 +270,10 @@ async def filter_active_blocking_events(
     tenant: Optional[Tenant],
     events: list[Event],
 ) -> list[Event]:
-    """Exclude unpaid expired HOLD_48H events even if background sweep hasn't run yet."""
+    """Exclude unpaid expired provisional hold events even if background sweep hasn't run yet."""
     if not events:
         return []
-    hold_ids = [ev.id for ev in events if ev.status == EventStatus.HOLD_48H]
+    hold_ids = [ev.id for ev in events if is_hold_status(ev.status)]
     paid_by_event: dict[Any, Decimal] = {}
     if hold_ids:
         ms_rows = (
@@ -273,7 +290,7 @@ async def filter_active_blocking_events(
     now = utcnow()
     kept: list[Event] = []
     for ev in events:
-        if ev.status == EventStatus.HOLD_48H and HoldPolicyService.is_hold_expired_unpaid(
+        if is_hold_status(ev.status) and HoldPolicyService.is_hold_expired_unpaid(
             ev, tenant, paid_amount=paid_by_event.get(ev.id, Decimal("0.00")), now=now
         ):
             continue

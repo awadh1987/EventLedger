@@ -14,6 +14,17 @@ class Settings(BaseSettings):
     DEBUG: bool = True
     UPLOAD_DIR: str = "uploads"
     MEDIA_DIR: str = "/opt/eventledger/media"
+    BACKUP_DIR: str = ""
+    BACKUP_RETENTION_DAYS: int = 7
+    BACKUP_MAX_PER_SCOPE: int = 30
+    BACKUP_MIN_FREE_DISK_MB: int = 128
+    AGENT_STORAGE_DIR: str = ""
+    AGENT_LLM_PROVIDER: str = "auto"
+    AGENT_LLM_MODEL: str = "gemini-2.5-flash"
+    GEMINI_API_KEY: str = ""
+    OPENAI_API_KEY: str = ""
+    AGENT_MAX_ATTACHMENT_MB: int = 15
+    AGENT_ACTION_TTL_MINUTES: int = 30
     S3_ENDPOINT: str = "http://localhost:9000"
     S3_ACCESS_KEY: str = "minio_admin"
     S3_SECRET_KEY: str = "minio_secret_password"

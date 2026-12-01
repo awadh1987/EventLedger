@@ -371,7 +371,7 @@ async def test_phase6_cross_tenant_isolation_hold_upload_and_bilingual_localizat
         )
         assert r_hold.status_code == 200, r_hold.text
         hold_data = r_hold.json()
-        assert hold_data["status"] == "HOLD_48H"
+        assert hold_data["status"] == "HOLD_12H"
         assert hold_data["hold_expires_at"] is not None
         hold_event_id = hold_data["event_id"]
         first_ms = next(m for m in hold_data["milestones"] if not m["is_security_deposit"])
@@ -418,7 +418,7 @@ async def test_phase6_cross_tenant_isolation_hold_upload_and_bilingual_localizat
 
         portal_evs = (await client.get("/api/v1/portal/events", headers=hdr_new_client)).json()
         held_ev = next(e for e in portal_evs if e["id"] == hold_event_id)
-        assert held_ev["status"] == "HOLD_48H"
+        assert held_ev["status"] == "HOLD_12H"
         assert held_ev["hold_expires_at"] is not None
         assert held_ev["invoice"]["milestones"][0]["status"] == "RETURNED_FOR_AMENDMENT"
 

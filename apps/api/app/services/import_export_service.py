@@ -1,10 +1,12 @@
 import base64
 import csv
+import hashlib
 import html
 import io
 import mimetypes
 import re
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Optional
@@ -13,8 +15,10 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.accounting import AccountType, ChartOfAccount, Invoice, JournalEntry, PaymentMilestone
-from app.models.events import DraftStatus, DraftType, Event, EventDraft, GatePass
+from app.models.base import utcnow
+from app.models.events import DraftStatus, DraftType, Event, EventDraft, GatePass, normalize_event_status_value
 from app.models.events_extensions import DamageInspection, EventContract
 from app.models.tenant import PlatformInvoice, Tenant, TenantBranding
 from app.models.users import ClientProfile, User
@@ -22,6 +26,8 @@ from app.models.venue import EventInventoryAllocation, Hall, InventoryItem
 from app.services.payment_methods_service import PaymentMethodsService
 
 MEDIA_ROOT = Path("/opt/eventledger/media")
+_PUBLIC_ASSETS_ROOT = Path(__file__).resolve().parents[4] / "apps" / "web" / "public"
+_SAFE_INLINE_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp|svg\+xml);base64,[A-Za-z0-9+/=\r\n]+$", re.IGNORECASE)
 
 
 class ImportExportService:
@@ -158,37 +164,244 @@ class ImportExportService:
         if not branding:
             return None
         raw_url = (branding.logo_light_url or branding.logo_dark_url or "").strip()
-        if not raw_url.startswith("/media/"):
+        if not raw_url:
             return None
-        try:
-            rel = raw_url[len("/media/") :].lstrip("/")
-            candidate = (MEDIA_ROOT / rel).resolve()
-            if not str(candidate).startswith(str(MEDIA_ROOT.resolve())) or not candidate.is_file():
+        if _SAFE_INLINE_IMAGE_RE.match(raw_url) and len(raw_url) <= 512 * 1024:
+            return raw_url
+        roots: list[tuple[str, Path]] = [
+            ("/media/", MEDIA_ROOT),
+            ("/uploads/", Path(settings.UPLOAD_DIR)),
+            ("/", _PUBLIC_ASSETS_ROOT),
+        ]
+        for prefix, root_dir in roots:
+            if not raw_url.startswith(prefix):
+                continue
+            try:
+                rel = raw_url[len(prefix) :].lstrip("/").split("?", 1)[0]
+                if not rel or ".." in Path(rel).parts:
+                    return None
+                root_resolved = root_dir.resolve()
+                candidate = (root_resolved / rel).resolve()
+                if root_resolved not in candidate.parents or not candidate.is_file():
+                    continue
+                mime, _ = mimetypes.guess_type(str(candidate))
+                if not mime or not mime.startswith("image/"):
+                    continue
+                raw = candidate.read_bytes()
+                if len(raw) > 2 * 1024 * 1024:
+                    continue
+                return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+            except Exception:
                 return None
-            mime, _ = mimetypes.guess_type(str(candidate))
-            if not mime or not mime.startswith("image/"):
-                return None
-            raw = candidate.read_bytes()
-            if len(raw) > 2 * 1024 * 1024:
-                return None
-            return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-        except Exception:
-            return None
+        return None
+
+    @staticmethod
+    def _safe_hex_color(value: Optional[str], default: str) -> str:
+        clean = (value or "").strip()
+        if re.match(r"^#[0-9A-Fa-f]{3,8}$", clean):
+            return clean
+        return default
+
+    @staticmethod
+    def _extract_tenant_contact_info(tenant: Optional[Tenant], is_rtl: bool) -> tuple[str, str]:
+        if not tenant:
+            return "", ""
+        t_settings = tenant.settings if isinstance(tenant.settings, dict) else {}
+        sf = t_settings.get("storefront_branding") if isinstance(t_settings.get("storefront_branding"), dict) else {}
+        city = (tenant.city_ar if is_rtl else tenant.city_en) or tenant.city_en or tenant.city_ar or ""
+        addr = (
+            (tenant.address_ar if is_rtl else tenant.address_en)
+            or (sf.get("addressAr") if is_rtl else sf.get("addressEn"))
+            or tenant.address_en
+            or tenant.address_ar
+            or ""
+        )
+        phone = str(
+            t_settings.get("contact_phone")
+            or t_settings.get("contactPhone")
+            or sf.get("contactPhone")
+            or t_settings.get("whatsapp_number")
+            or t_settings.get("whatsappNumber")
+            or sf.get("whatsappNumber")
+            or ""
+        ).strip()
+        loc_parts = [p.strip() for p in (city, addr) if p and p.strip()]
+        return " · ".join(loc_parts), phone
+
+    @staticmethod
+    def _platform_crest_svg() -> str:
+        return (
+            "<svg xmlns='http://www.w3.org/2000/svg' width='38' height='38' viewBox='0 0 40 40'>"
+            "<rect x='1' y='1' width='38' height='38' rx='10' fill='#0F172A' stroke='#D4AF37' stroke-width='2'/>"
+            "<path d='M12 11h16v4H16v3.5h10v3.8H16V26h12v4H12V11z' fill='#D4AF37'/>"
+            "</svg>"
+        )
+
+    @staticmethod
+    def _qr_svg_markup(token: str) -> str:
+        """Render a crisp deterministic 21x21 QR-like finder-pattern SVG matrix without external libs."""
+        size = 21
+        digest = hashlib.sha256((token or "EVENTLEDGER").encode("utf-8")).digest()
+        grid = [[False] * size for _ in range(size)]
+
+        def _draw_finder(ox: int, oy: int) -> None:
+            for y in range(7):
+                for x in range(7):
+                    border = x in (0, 6) or y in (0, 6)
+                    core = 2 <= x <= 4 and 2 <= y <= 4
+                    grid[oy + y][ox + x] = border or core
+
+        _draw_finder(0, 0)
+        _draw_finder(size - 7, 0)
+        _draw_finder(0, size - 7)
+        for y in range(size):
+            for x in range(size):
+                in_tl = x < 8 and y < 8
+                in_tr = x >= size - 8 and y < 8
+                in_bl = x < 8 and y >= size - 8
+                if in_tl or in_tr or in_bl:
+                    continue
+                idx = y * size + x
+                byte = digest[idx % len(digest)]
+                bit = (byte >> ((idx + x + y) % 8)) & 1
+                grid[y][x] = bool(bit)
+
+        rects = [
+            f"<rect x='{x + 2}' y='{y + 2}' width='1' height='1' fill='#0F172A'/>"
+            for y in range(size)
+            for x in range(size)
+            if grid[y][x]
+        ]
+        vb = size + 4
+        return (
+            f"<svg xmlns='http://www.w3.org/2000/svg' width='168' height='168' viewBox='0 0 {vb} {vb}'>"
+            f"<rect x='0' y='0' width='{vb}' height='{vb}' rx='2' fill='#FFFFFF'/>"
+            + "".join(rects)
+            + "</svg>"
+        )
+
+    @staticmethod
+    def build_brand_letterhead(
+        *,
+        scope: str,
+        locale: str = "ar",
+        doc_title: str,
+        ascii_doc_title: str,
+        reference_id: str,
+        status_badge: Optional[str] = None,
+        tenant: Optional[Tenant] = None,
+        branding: Optional[TenantBranding] = None,
+        extra_footer: str = "",
+        exported_at: Optional[datetime] = None,
+    ) -> tuple[str, str, list[str]]:
+        is_rtl = locale == "ar"
+        ts_dt = exported_at or datetime.now(timezone.utc)
+        ts_str = ts_dt.strftime("%Y-%m-%d %H:%M UTC")
+        ref_clean = (reference_id or "-").strip()
+
+        if scope.upper() == "PLATFORM" or tenant is None:
+            primary = "#D4AF37"
+            scope_label = "PLATFORM SOVEREIGN · الإدارة السيادية للمنصة" if is_rtl else "PLATFORM SOVEREIGN · EventLedger Cloud"
+            attr_label = "منصة إيفنت ليدجر السيادية · وثيقة رسمية" if is_rtl else "EventLedger Sovereign Platform · Official Document"
+            badge_html = f"<div class='badge'>{html.escape(status_badge)}</div>" if status_badge else ""
+            header_html = (
+                "<div class='banner'>"
+                "<div class='brand'>"
+                f"{ImportExportService._platform_crest_svg()}"
+                "<div>"
+                f"<div class='title'>EventLedger | إيفنت ليدجر</div>"
+                f"<div class='subtitle'>{html.escape(doc_title)} · <span dir='ltr'>#{html.escape(ref_clean)}</span> · <span dir='ltr'>{html.escape(ts_str)}</span></div>"
+                f"<div class='lh-attribution'>{html.escape(scope_label)}</div>"
+                "</div></div>"
+                f"<div class='lh-meta'>{badge_html}<div class='lh-ts' dir='ltr'>{html.escape(ts_str)}</div></div>"
+                "</div>"
+            )
+            extra_html = f"<div>{html.escape(extra_footer)}</div>" if extra_footer else ""
+            footer_html = (
+                f"<div class='footer'>{extra_html}"
+                f"<div><strong>{html.escape(attr_label)}</strong> · <span dir='ltr'>{html.escape(ref_clean)} · {html.escape(ts_str)}</span></div>"
+                "</div>"
+            )
+            fallback_lines = [
+                "LETTERHEAD: EventLedger | PLATFORM SOVEREIGN",
+                f"Document: {ascii_doc_title} | Ref: {ref_clean} | Exported: {ts_str}",
+            ]
+            return header_html, footer_html, fallback_lines
+
+        primary = ImportExportService._safe_hex_color(branding.primary_color if branding else None, "#D4AF37")
+        tenant_label = ImportExportService._localized_tenant_name(tenant.name, locale)
+        tenant_en = ImportExportService._localized_tenant_name(tenant.name, "en") or tenant.slug
+        loc_line, phone_line = ImportExportService._extract_tenant_contact_info(tenant, is_rtl)
+        logo_uri = ImportExportService._resolve_logo_data_uri(branding)
+        if logo_uri:
+            brand_mark_html = f"<img class='logo' src='{logo_uri}' alt='{html.escape(tenant_label)}' />"
+        else:
+            initial = html.escape((tenant_label or tenant.slug or "V").strip()[:1].upper())
+            brand_mark_html = f"<div class='lh-monogram' style='background:{primary};color:#0F172A;'>{initial}</div>"
+
+        attr_text = (
+            "مدعوم من إيفنت ليدجر · Powered by EventLedger"
+            if is_rtl
+            else "Powered by EventLedger · مدعوم من إيفنت ليدجر"
+        )
+        contact_pieces = []
+        if loc_line:
+            contact_pieces.append(html.escape(loc_line))
+        if phone_line:
+            contact_pieces.append(f"<span dir='ltr'>{html.escape(phone_line)}</span>")
+        contact_html = (
+            f"<div class='lh-contact'>{' · '.join(contact_pieces)}</div>" if contact_pieces else ""
+        )
+        badge_html = f"<div class='badge'>{html.escape(status_badge)}</div>" if status_badge else ""
+        header_html = (
+            "<div class='banner'>"
+            "<div class='brand'>"
+            f"{brand_mark_html}"
+            "<div>"
+            f"<div class='title'>{html.escape(tenant_label)}</div>"
+            f"<div class='subtitle'>{html.escape(doc_title)} · <span dir='ltr'>#{html.escape(ref_clean)}</span> · <span dir='ltr'>{html.escape(ts_str)}</span></div>"
+            f"{contact_html}"
+            f"<div class='lh-attribution'>{html.escape(attr_text)}</div>"
+            "</div></div>"
+            f"<div class='lh-meta'>{badge_html}<div class='lh-ts' dir='ltr'>/{html.escape(tenant.slug)}</div></div>"
+            "</div>"
+        )
+        extra_html = f"<div>{html.escape(extra_footer)}</div>" if extra_footer else ""
+        footer_html = (
+            f"<div class='footer'>{extra_html}"
+            f"<div>{html.escape(tenant_label)} · <strong>{html.escape(attr_text)}</strong> · <span dir='ltr'>{html.escape(ref_clean)} · {html.escape(ts_str)}</span></div>"
+            "</div>"
+        )
+        fallback_lines = [
+            f"LETTERHEAD: {tenant.slug} ({tenant_en}) | Powered by EventLedger",
+            f"Document: {ascii_doc_title} | Ref: {ref_clean} | Issued: {ts_str}",
+        ]
+        if phone_line:
+            fallback_lines.append(f"Contact: {phone_line}")
+        return header_html, footer_html, fallback_lines
 
     @staticmethod
     def _base_styles(direction: str, primary: str, accent: str) -> str:
+        safe_primary = ImportExportService._safe_hex_color(primary, "#D4AF37")
+        safe_accent = ImportExportService._safe_hex_color(accent, "#0F172A")
         return (
             f"@page {{ size: A4; margin: 16mm; }} "
             f"body {{ font-family: 'DejaVu Sans', sans-serif; color: #0f172a; font-size: 12px; line-height: 1.55; direction: {direction}; }} "
-            f".banner {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 3px solid {primary}; padding-bottom: 12px; margin-bottom: 16px; }} "
+            f".banner {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; border-bottom: 3px solid {safe_primary}; padding-bottom: 12px; margin-bottom: 16px; }} "
             f".brand {{ display: flex; align-items: center; gap: 10px; }} "
-            f".logo {{ max-height: 48px; max-width: 120px; border-radius: 6px; object-fit: contain; }} "
-            f".title {{ color: {primary}; font-size: 19px; font-weight: bold; margin: 0; }} "
+            f".logo {{ max-height: 50px; max-width: 120px; border-radius: 6px; object-fit: contain; }} "
+            f".lh-monogram {{ width: 40px; height: 40px; border-radius: 9px; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 16px; }} "
+            f".lh-meta {{ text-align: end; }} "
+            f".lh-contact {{ color: #475569; font-size: 10px; margin-top: 2px; }} "
+            f".lh-attribution {{ color: #926c06; font-size: 10px; font-weight: bold; margin-top: 3px; }} "
+            f".lh-ts {{ color: #64748b; font-size: 10px; margin-top: 4px; }} "
+            f".title {{ color: {safe_primary}; font-size: 18px; font-weight: bold; margin: 0; }} "
             f".subtitle {{ color: #475569; font-size: 11px; margin-top: 2px; }} "
-            f".badge {{ background: {accent}; color: #fff; padding: 4px 10px; border-radius: 999px; font-size: 10px; font-weight: bold; }} "
+            f".badge {{ display: inline-block; background: {safe_accent}; color: #fff; padding: 4px 10px; border-radius: 999px; font-size: 10px; font-weight: bold; }} "
             f".grid {{ display: table; width: 100%; border-collapse: separate; border-spacing: 8px; margin-bottom: 12px; }} "
             f".box {{ display: table-cell; width: 50%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; background: #f8fafc; vertical-align: top; }} "
-            f".box h4 {{ margin: 0 0 6px 0; font-size: 11px; color: {primary}; text-transform: uppercase; }} "
+            f".box h4 {{ margin: 0 0 6px 0; font-size: 11px; color: {safe_primary}; text-transform: uppercase; }} "
+            f".qr-wrap {{ text-align: center; border: 2px solid {safe_primary}; border-radius: 12px; padding: 14px; background: #ffffff; margin: 12px 0; }} "
             f"table.data {{ width: 100%; border-collapse: collapse; margin-top: 12px; }} "
             f"table.data th, table.data td {{ border: 1px solid #cbd5e1; padding: 8px 10px; text-align: start; font-size: 11px; }} "
             f"table.data th {{ background-color: #f1f5f9; font-weight: bold; color: #1e293b; }} "
@@ -196,29 +409,48 @@ class ImportExportService:
             f".clauses {{ white-space: pre-wrap; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; background: #ffffff; font-size: 11px; line-height: 1.7; }} "
             f".siggrid {{ display: table; width: 100%; margin-top: 18px; border-collapse: separate; border-spacing: 12px; }} "
             f".sigbox {{ display: table-cell; width: 50%; border: 1px dashed #94a3b8; border-radius: 8px; padding: 10px; background: #f8fafc; }} "
-            f".footer {{ margin-top: 24px; border-top: 1px solid #e2e8f0; padding-top: 8px; font-size: 10px; color: #64748b; text-align: center; }}"
+            f".footer {{ margin-top: 20px; border-top: 1px solid #e2e8f0; padding-top: 8px; font-size: 10px; color: #64748b; text-align: center; }}"
         )
 
     @staticmethod
-    def _html_to_pdf_bytes(html_content: str) -> bytes:
+    def _html_to_pdf_bytes(html_content: str, fallback_lines: Optional[list[str]] = None) -> bytes:
         try:
             from weasyprint import HTML
 
             return HTML(string=html_content).write_pdf()
         except Exception:
             plain = re.sub(r"<style[^>]*>.*?</style>", " ", html_content, flags=re.DOTALL | re.IGNORECASE)
+            plain = re.sub(r"<svg[^>]*>.*?</svg>", " ", plain, flags=re.DOTALL | re.IGNORECASE)
             plain = re.sub(r"<[^>]+>", "\n", plain)
             plain = html.unescape(plain)
-            lines = [
-                re.sub(r"[^\x20-\x7E]", "?", ln.strip())
-                for ln in plain.splitlines()
-                if ln.strip()
-            ][:40]
-            if not lines:
-                lines = ["EventLedger PDF Document"]
-            text_ops = ["BT", "/F1 10 Tf", "40 770 Td", "14 TL"]
+
+            merged: list[str] = []
+            seen: set[str] = set()
+            for fl in fallback_lines or []:
+                cleaned_fl = re.sub(r"[^\x20-\x7E]", "", (fl or "").strip()).strip()
+                if cleaned_fl and cleaned_fl not in seen:
+                    seen.add(cleaned_fl)
+                    merged.append(cleaned_fl)
+
+            for raw_ln in plain.splitlines():
+                stripped = raw_ln.strip()
+                if not stripped:
+                    continue
+                # Preserve readable ASCII identifiers/numbers/dates cleanly without emitting '????' noise for Arabic prose.
+                ascii_ln = re.sub(r"[^\x20-\x7E]+", " ", stripped)
+                ascii_ln = re.sub(r"\s{2,}", " ", ascii_ln).strip(" -|·:")
+                if not ascii_ln or not re.search(r"[A-Za-z0-9]", ascii_ln):
+                    continue
+                if ascii_ln not in seen:
+                    seen.add(ascii_ln)
+                    merged.append(ascii_ln)
+                if len(merged) >= 48:
+                    break
+
+            lines = merged[:48] or ["EventLedger PDF Document"]
+            text_ops = ["BT", "/F1 9.5 Tf", "40 785 Td", "13 TL"]
             for idx, ln in enumerate(lines):
-                safe = ln[:95].replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+                safe = ln[:98].replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
                 if idx == 0:
                     text_ops.append(f"({safe}) Tj")
                 else:
@@ -381,8 +613,17 @@ class ImportExportService:
         direction = "rtl" if is_rtl else "ltr"
         title = "فاتورة ضريبية وكشف حجز" if is_rtl else "Tax Invoice & Event Statement"
         footer = (branding.invoice_footer_ar if is_rtl else branding.invoice_footer_en) if branding else ""
-        logo_uri = ImportExportService._resolve_logo_data_uri(branding)
-        logo_html = f"<img class='logo' src='{logo_uri}' alt='Logo' />" if logo_uri else ""
+        header_html, footer_html, fallback_lines = ImportExportService.build_brand_letterhead(
+            scope="TENANT",
+            locale=locale,
+            doc_title=f"{title} · {tenant.currency}",
+            ascii_doc_title=f"Tax Invoice & Event Statement ({tenant.currency})",
+            reference_id=f"{invoice.invoice_number} | {event.event_code if event else '-'}",
+            status_badge=invoice.status.value,
+            tenant=tenant,
+            branding=branding,
+            extra_footer=footer or "",
+        )
 
         line_items = ImportExportService._extract_invoice_line_items(invoice, is_rtl)
         item_rows = "".join(
@@ -450,39 +691,36 @@ class ImportExportService:
         html_content = (
             f'<!DOCTYPE html><html lang="{locale}" dir="{direction}"><head><meta charset="utf-8" />'
             f"<style>{ImportExportService._base_styles(direction, primary, accent)}</style></head><body>"
-            f"<div class='banner'><div class='brand'>{logo_html}"
-            f"<div><div class='title'>{html.escape(tenant_label)}</div>"
-            f"<div class='subtitle'>{title} · #{html.escape(invoice.invoice_number)} · {tenant.currency}</div></div></div>"
-            f"<div class='badge'>{html.escape(invoice.status.value)}</div></div>"
+            f"{header_html}"
             f"<div class='grid'>"
             f"<div class='box'><h4>{'بيانات العميل' if is_rtl else 'Client Details'}</h4>"
             f"<div><strong>{html.escape(client.full_name if client else '-')}</strong></div>"
-            f"<div>{html.escape(client.phone if client else '-')}</div>"
+            f"<div dir='ltr'>{html.escape(client.phone if client else '-')}</div>"
             f"{'<div>' + html.escape(client_prof.company_name) + '</div>' if client_prof and client_prof.company_name else ''}"
-            f"{'<div>Tax ID: ' + html.escape(client_prof.tax_id) + '</div>' if client_prof and client_prof.tax_id else ''}</div>"
+            f"{'<div dir=\"ltr\">Tax ID: ' + html.escape(client_prof.tax_id) + '</div>' if client_prof and client_prof.tax_id else ''}</div>"
             f"<div class='box'><h4>{'تفاصيل الفعالية والقاعة' if is_rtl else 'Event & Venue Details'}</h4>"
             f"<div><strong>{html.escape(ev_label)}</strong></div>"
-            f"<div>{html.escape(hall_label)} · {event.guest_count if event else 0} {'ضيف' if is_rtl else 'guests'}</div>"
+            f"<div>{html.escape(hall_label)} · <span dir='ltr'>{event.guest_count if event else 0}</span> {'ضيف' if is_rtl else 'guests'}</div>"
             f"<div dir='ltr'>{html.escape(ev_sched)}</div></div>"
             f"</div>"
             f"<table class='data'><thead><tr><th>{'البند / الخدمة' if is_rtl else 'Item / Service'}</th>"
             f"<th>{'الكمية' if is_rtl else 'Qty'}</th><th>{'سعر الوحدة' if is_rtl else 'Unit Price'}</th>"
             f"<th>{'الإجمالي' if is_rtl else 'Line Total'}</th></tr></thead><tbody>{item_rows}</tbody></table>"
             f"<table class='data'><tbody>"
-            f"<tr><td>{'المجموع الفرعي' if is_rtl else 'Subtotal'}</td><td>{invoice.subtotal:,.2f} {tenant.currency}</td></tr>"
-            f"<tr><td>{disc_label}</td><td>-{invoice.discount_amount:,.2f} {tenant.currency}</td></tr>"
-            f"<tr><td>{'الضريبة' if is_rtl else 'Tax / VAT'}</td><td>{invoice.tax_amount:,.2f} {tenant.currency}</td></tr>"
-            f"<tr class='totrow'><td>{'الإجمالي الصافي المستحق' if is_rtl else 'Net Invoice Total'}</td><td>{invoice.total_amount:,.2f} {tenant.currency}</td></tr>"
+            f"<tr><td>{'المجموع الفرعي' if is_rtl else 'Subtotal'}</td><td dir='ltr'>{invoice.subtotal:,.2f} {tenant.currency}</td></tr>"
+            f"<tr><td>{disc_label}</td><td dir='ltr'>-{invoice.discount_amount:,.2f} {tenant.currency}</td></tr>"
+            f"<tr><td>{'الضريبة' if is_rtl else 'Tax / VAT'}</td><td dir='ltr'>{invoice.tax_amount:,.2f} {tenant.currency}</td></tr>"
+            f"<tr class='totrow'><td>{'الإجمالي الصافي المستحق' if is_rtl else 'Net Invoice Total'}</td><td dir='ltr'>{invoice.total_amount:,.2f} {tenant.currency}</td></tr>"
             f"<tr><td>{'تأمين الأضرار المسترد (التزامات 2100)' if is_rtl else 'Refundable Security Deposit (Liability 2100)'}</td>"
-            f"<td>{invoice.security_deposit_amount:,.2f} {tenant.currency} ({invoice.deposit_status.value})</td></tr>"
+            f"<td dir='ltr'>{invoice.security_deposit_amount:,.2f} {tenant.currency} ({invoice.deposit_status.value})</td></tr>"
             f"</tbody></table>"
             f"<table class='data'><thead><tr><th>{'الدفعة' if is_rtl else 'Milestone'}</th><th>{'الاستحقاق' if is_rtl else 'Due Date'}</th>"
             f"<th>{'المستحق' if is_rtl else 'Due'}</th><th>{'المدفوع' if is_rtl else 'Paid'}</th>"
             f"<th>{'الحالة' if is_rtl else 'Status'}</th></tr></thead><tbody>{ms_rows}</tbody></table>"
             f"{payment_block}"
-            f"<div class='footer'>{html.escape(footer or '')}</div></body></html>"
+            f"{footer_html}</body></html>"
         )
-        return ImportExportService._html_to_pdf_bytes(html_content)
+        return ImportExportService._html_to_pdf_bytes(html_content, fallback_lines=fallback_lines)
 
     @staticmethod
     async def render_contract_pdf(
@@ -522,21 +760,30 @@ class ImportExportService:
         direction = "rtl" if is_rtl else "ltr"
         title = "عقد إقامة وتنظيم فعالية" if is_rtl else "Event Venue & Services Agreement"
         footer = (branding.invoice_footer_ar if is_rtl else branding.invoice_footer_en) if branding else ""
-        logo_uri = ImportExportService._resolve_logo_data_uri(branding)
-        logo_html = f"<img class='logo' src='{logo_uri}' alt='Logo' />" if logo_uri else ""
 
         clauses_raw = contract.terms_ar if is_rtl else contract.terms_en
         hall_label = await ImportExportService._resolve_hall_label(
             db, tenant_id, event, inv.line_items_json if inv else None, hall, is_rtl
         )
         c_status = getattr(contract, "status", "DRAFT") or "DRAFT"
+        header_html, footer_html, fallback_lines = ImportExportService.build_brand_letterhead(
+            scope="TENANT",
+            locale=locale,
+            doc_title=title,
+            ascii_doc_title="Event Venue & Services Agreement",
+            reference_id=f"{contract.contract_number} | {event.event_code}",
+            status_badge=c_status,
+            tenant=tenant,
+            branding=branding,
+            extra_footer=footer or "",
+        )
         client_sig = (
-            f"{html.escape(contract.client_signature_name or '-')} ({contract.client_signed_at.strftime('%Y-%m-%d %H:%M')})"
+            f"{html.escape(contract.client_signature_name or '-')} (<span dir='ltr'>{contract.client_signed_at.strftime('%Y-%m-%d %H:%M')}</span>)"
             if contract.client_signed_at
             else ("بانتظار توقيع العميل" if is_rtl else "Pending Client Signature")
         )
         staff_sig = (
-            f"{'معتمد وموقّع' if is_rtl else 'Countersigned'} ({contract.staff_countersigned_at.strftime('%Y-%m-%d %H:%M')})"
+            f"{'معتمد وموقّع' if is_rtl else 'Countersigned'} (<span dir='ltr'>{contract.staff_countersigned_at.strftime('%Y-%m-%d %H:%M')}</span>)"
             if contract.staff_countersigned_at
             else ("بانتظار اعتماد الإدارة" if is_rtl else "Pending Venue Countersignature")
         )
@@ -551,28 +798,25 @@ class ImportExportService:
         html_content = (
             f'<!DOCTYPE html><html lang="{locale}" dir="{direction}"><head><meta charset="utf-8" />'
             f"<style>{ImportExportService._base_styles(direction, primary, accent)}</style></head><body>"
-            f"<div class='banner'><div class='brand'>{logo_html}"
-            f"<div><div class='title'>{html.escape(tenant_label)} — {title}</div>"
-            f"<div class='subtitle'>#{html.escape(contract.contract_number)} · {html.escape(event.event_code)}</div></div></div>"
-            f"<div class='badge'>{html.escape(c_status)}</div></div>"
+            f"{header_html}"
             f"<div class='grid'>"
             f"<div class='box'><h4>{'الطرف الأول (المنشأة)' if is_rtl else 'First Party (Venue)'}</h4>"
             f"<div><strong>{html.escape(tenant_label)}</strong></div>"
             f"<div>{'القاعة:' if is_rtl else 'Hall:'} {html.escape(hall_label)}</div>"
-            f"<div>{'الموعد:' if is_rtl else 'Schedule:'} {event.start_time.strftime('%Y-%m-%d %H:%M')}</div></div>"
+            f"<div>{'الموعد:' if is_rtl else 'Schedule:'} <span dir='ltr'>{event.start_time.strftime('%Y-%m-%d %H:%M')}</span></div></div>"
             f"<div class='box'><h4>{'الطرف الثاني (العميل)' if is_rtl else 'Second Party (Client)'}</h4>"
             f"<div><strong>{html.escape(client.full_name if client else '-')}</strong></div>"
-            f"<div>{html.escape(client.phone if client else '-')}</div>"
-            f"<div>{'القيمة المالية:' if is_rtl else 'Contract Financials:'} {html.escape(fin_summary)}</div></div>"
+            f"<div dir='ltr'>{html.escape(client.phone if client else '-')}</div>"
+            f"<div>{'القيمة المالية:' if is_rtl else 'Contract Financials:'} <span dir='ltr'>{html.escape(fin_summary)}</span></div></div>"
             f"</div>"
             f"<div class='clauses'>{html.escape(clauses_raw or '')}</div>"
             f"<div class='siggrid'>"
             f"<div class='sigbox'><strong>{'توقيع العميل الإلكتروني' if is_rtl else 'Client E-Signature'}</strong><div>{client_sig}</div></div>"
             f"<div class='sigbox'><strong>{'اعتماد إدارة المنشأة' if is_rtl else 'Venue Management Approval'}</strong><div>{staff_sig}</div></div>"
             f"</div>"
-            f"<div class='footer'>{html.escape(footer or '')}</div></body></html>"
+            f"{footer_html}</body></html>"
         )
-        return ImportExportService._html_to_pdf_bytes(html_content)
+        return ImportExportService._html_to_pdf_bytes(html_content, fallback_lines=fallback_lines)
 
     @staticmethod
     async def render_deposit_settlement_pdf(
@@ -644,18 +888,27 @@ class ImportExportService:
         direction = "rtl" if is_rtl else "ltr"
         title = "سند تسوية ورد مبلغ التأمين المسترد" if is_rtl else "Security Deposit Settlement & Refund Voucher"
         footer = (branding.invoice_footer_ar if is_rtl else branding.invoice_footer_en) if branding else ""
-        logo_uri = ImportExportService._resolve_logo_data_uri(branding)
-        logo_html = f"<img class='logo' src='{logo_uri}' alt='Logo' />" if logo_uri else ""
 
         held_amt = Decimal(str(inv.security_deposit_amount))
         deduct_amt = Decimal(str(insp.deduction_amount)) if insp else Decimal("0.00")
         net_refund = max(Decimal("0.00"), held_amt - deduct_amt).quantize(Decimal("0.01"))
         voucher_no = getattr(inv, "refund_voucher_number", None) or f"SETTLE-{inv.invoice_number}"
+        header_html, footer_html, fallback_lines = ImportExportService.build_brand_letterhead(
+            scope="TENANT",
+            locale=locale,
+            doc_title=title,
+            ascii_doc_title="Security Deposit Settlement & Refund Voucher",
+            reference_id=f"{voucher_no} | {inv.invoice_number} | {event.event_code}",
+            status_badge=inv.deposit_status.value,
+            tenant=tenant,
+            branding=branding,
+            extra_footer=event.closing_remarks or footer or "",
+        )
 
         ded_items = (insp.deduction_items_json or []) if insp else []
         ded_rows = "".join(
             f"<tr><td>{html.escape(str(it.get('description') or it.get('label') or '-'))}</td>"
-            f"<td>{Decimal(str(it.get('amount') or 0)):,.2f} {tenant.currency}</td></tr>"
+            f"<td dir='ltr'>{Decimal(str(it.get('amount') or 0)):,.2f} {tenant.currency}</td></tr>"
             for it in ded_items
             if isinstance(it, dict)
         ) or f"<tr><td colspan='2'>{'لا توجد أضرار أو خصومات مسجلة' if is_rtl else 'No damage deductions recorded'}</td></tr>"
@@ -663,31 +916,28 @@ class ImportExportService:
         html_content = (
             f'<!DOCTYPE html><html lang="{locale}" dir="{direction}"><head><meta charset="utf-8" />'
             f"<style>{ImportExportService._base_styles(direction, primary, accent)}</style></head><body>"
-            f"<div class='banner'><div class='brand'>{logo_html}"
-            f"<div><div class='title'>{html.escape(tenant_label)} — {title}</div>"
-            f"<div class='subtitle'>{html.escape(voucher_no)} · {html.escape(inv.invoice_number)} · {html.escape(event.event_code)}</div></div></div>"
-            f"<div class='badge'>{html.escape(inv.deposit_status.value)}</div></div>"
+            f"{header_html}"
             f"<div class='grid'>"
             f"<div class='box'><h4>{'بيانات العميل وحساب الاسترداد' if is_rtl else 'Client & Refund Account'}</h4>"
             f"<div><strong>{html.escape(client.full_name if client else '-')}</strong></div>"
-            f"<div>{html.escape(client.phone if client else '-')}</div>"
+            f"<div dir='ltr'>{html.escape(client.phone if client else '-')}</div>"
             f"<div>{'حساب الاسترداد المسجل:' if is_rtl else 'Saved Refund Account:'} <span dir='ltr'>{client_refund_line}</span></div></div>"
             f"<div class='box'><h4>{'تفاصيل التسوية المحاسبية' if is_rtl else 'Settlement Reference'}</h4>"
             f"<div>{'طريقة الصرف:' if is_rtl else 'Payout Method:'} {html.escape(getattr(inv, 'refund_payment_method', None) or '-')}</div>"
-            f"<div>{'المرجع:' if is_rtl else 'Reference:'} {html.escape(getattr(inv, 'refund_reference', None) or '-')}</div>"
-            f"<div>{'قيد اليومية (2100):' if is_rtl else 'GL Entry (2100):'} {html.escape(je_num or '-')}</div>"
+            f"<div>{'المرجع:' if is_rtl else 'Reference:'} <span dir='ltr'>{html.escape(getattr(inv, 'refund_reference', None) or '-')}</span></div>"
+            f"<div>{'قيد اليومية (2100):' if is_rtl else 'GL Entry (2100):'} <span dir='ltr'>{html.escape(je_num or '-')}</span></div>"
             f"{'<div>' + html.escape(refund_instr) + '</div>' if refund_instr else ''}</div>"
             f"</div>"
             f"<table class='data'><thead><tr><th>{'بيان خصم الفحص بعد الفعالية' if is_rtl else 'Post-Event Inspection Item'}</th>"
             f"<th>{'المبلغ المخصوم' if is_rtl else 'Deducted'}</th></tr></thead><tbody>{ded_rows}</tbody></table>"
             f"<table class='data'><tbody>"
-            f"<tr><td>{'تأمين الأضرار المحصل (التزامات 2100)' if is_rtl else 'Collected Security Deposit (GL 2100)'}</td><td>{held_amt:,.2f} {tenant.currency}</td></tr>"
-            f"<tr><td>{'إجمالي الاستقطاعات / الأضرار (إيراد 4200)' if is_rtl else 'Total Damage Deductions (GL 4200)'}</td><td>-{deduct_amt:,.2f} {tenant.currency}</td></tr>"
-            f"<tr class='totrow'><td>{'صافي المبلغ المسترد للعميل' if is_rtl else 'Net Refundable / Paid Out to Client'}</td><td>{net_refund:,.2f} {tenant.currency}</td></tr>"
+            f"<tr><td>{'تأمين الأضرار المحصل (التزامات 2100)' if is_rtl else 'Collected Security Deposit (GL 2100)'}</td><td dir='ltr'>{held_amt:,.2f} {tenant.currency}</td></tr>"
+            f"<tr><td>{'إجمالي الاستقطاعات / الأضرار (إيراد 4200)' if is_rtl else 'Total Damage Deductions (GL 4200)'}</td><td dir='ltr'>-{deduct_amt:,.2f} {tenant.currency}</td></tr>"
+            f"<tr class='totrow'><td>{'صافي المبلغ المسترد للعميل' if is_rtl else 'Net Refundable / Paid Out to Client'}</td><td dir='ltr'>{net_refund:,.2f} {tenant.currency}</td></tr>"
             f"</tbody></table>"
-            f"<div class='footer'>{html.escape(event.closing_remarks or footer or '')}</div></body></html>"
+            f"{footer_html}</body></html>"
         )
-        return ImportExportService._html_to_pdf_bytes(html_content)
+        return ImportExportService._html_to_pdf_bytes(html_content, fallback_lines=fallback_lines)
 
     @staticmethod
     async def render_platform_invoice_pdf(
@@ -708,6 +958,15 @@ class ImportExportService:
         direction = "rtl" if is_rtl else "ltr"
         title = "فاتورة اشتراك منصة إيفنت ليدجر" if is_rtl else "EventLedger SaaS Subscription Invoice"
         t_name = ImportExportService._localized_tenant_name(tenant.name, locale) if tenant else "-"
+        header_html, footer_html, fallback_lines = ImportExportService.build_brand_letterhead(
+            scope="PLATFORM",
+            locale=locale,
+            doc_title=title,
+            ascii_doc_title="EventLedger SaaS Subscription Invoice",
+            reference_id=inv.invoice_number,
+            status_badge=inv.status,
+            extra_footer=f"EventLedger SaaS Billing · #{inv.invoice_number}",
+        )
 
         pay_rows = "".join(
             f"<tr>"
@@ -723,18 +982,15 @@ class ImportExportService:
         html_content = (
             f'<!DOCTYPE html><html lang="{locale}" dir="{direction}"><head><meta charset="utf-8" />'
             f"<style>{ImportExportService._base_styles(direction, '#D4AF37', '#0F172A')}</style></head><body>"
-            f"<div class='banner'><div class='brand'>"
-            f"<div><div class='title'>EventLedger Platform</div>"
-            f"<div class='subtitle'>{title} · #{html.escape(inv.invoice_number)}</div></div></div>"
-            f"<div class='badge'>{html.escape(inv.status)}</div></div>"
+            f"{header_html}"
             f"<div class='grid'>"
             f"<div class='box'><h4>{'بيانات المنشأة المشتركة' if is_rtl else 'Subscriber Venue'}</h4>"
             f"<div><strong>{html.escape(t_name)}</strong></div>"
             f"<div dir='ltr'>/{html.escape(tenant.slug if tenant else '-')}</div></div>"
             f"<div class='box'><h4>{'تفاصيل الباقة والدفع' if is_rtl else 'Subscription & Payment'}</h4>"
-            f"<div>{'الباقة:' if is_rtl else 'Tier:'} {html.escape(inv.subscription_tier)} ({html.escape(inv.billing_cycle)})</div>"
-            f"<div>{'المبلغ:' if is_rtl else 'Amount:'} <strong>{inv.amount:,.2f} {html.escape(inv.currency)}</strong></div>"
-            f"<div>{'المرجع:' if is_rtl else 'Ref:'} {html.escape(inv.transfer_reference or '-')}</div></div>"
+            f"<div>{'الباقة:' if is_rtl else 'Tier:'} <span dir='ltr'>{html.escape(inv.subscription_tier)} ({html.escape(inv.billing_cycle)})</span></div>"
+            f"<div>{'المبلغ:' if is_rtl else 'Amount:'} <strong dir='ltr'>{inv.amount:,.2f} {html.escape(inv.currency)}</strong></div>"
+            f"<div>{'المرجع:' if is_rtl else 'Ref:'} <span dir='ltr'>{html.escape(inv.transfer_reference or '-')}</span></div></div>"
             f"</div>"
             f"<div class='box' style='display:block;width:100%;margin-top:12px;'>"
             f"<h4>{'حسابات السداد الرسمية لمنصة إيفنت ليدجر' if is_rtl else 'Official EventLedger Platform Payment Accounts'}</h4>"
@@ -743,9 +999,9 @@ class ImportExportService:
             f"<th>{'بيانات التحويل' if is_rtl else 'Account / IBAN / Merchant'}</th>"
             f"<th>{'التعليمات' if is_rtl else 'Instructions'}</th>"
             f"</tr></thead><tbody>{pay_rows}</tbody></table></div>"
-            f"<div class='footer'>EventLedger SaaS Billing · #{html.escape(inv.invoice_number)}</div></body></html>"
+            f"{footer_html}</body></html>"
         )
-        return ImportExportService._html_to_pdf_bytes(html_content)
+        return ImportExportService._html_to_pdf_bytes(html_content, fallback_lines=fallback_lines)
 
     @staticmethod
     async def render_beo_pdf(
@@ -799,23 +1055,133 @@ class ImportExportService:
         hall_label = await ImportExportService._resolve_hall_label(
             db, tenant_id, event, beo_inv.line_items_json if beo_inv else None, hall, is_rtl
         )
-        logo_uri = ImportExportService._resolve_logo_data_uri(branding)
-        logo_html = f"<img class='logo' src='{logo_uri}' alt='Logo' />" if logo_uri else ""
+        header_html, footer_html, fallback_lines = ImportExportService.build_brand_letterhead(
+            scope="TENANT",
+            locale=locale,
+            doc_title=f"{title} · {hall_label}",
+            ascii_doc_title="Banquet Event Order (BEO)",
+            reference_id=event.event_code,
+            status_badge=normalize_event_status_value(event.status),
+            tenant=tenant,
+            branding=branding,
+        )
 
         inv_rows = "".join(
-            f"<tr><td>{html.escape(item.name)}</td><td>{alloc.quantity_reserved}</td></tr>" for alloc, item in allocs
+            f"<tr><td>{html.escape(item.name)}</td><td dir='ltr'>{alloc.quantity_reserved}</td></tr>" for alloc, item in allocs
         ) or f"<tr><td colspan='2'>{'لا توجد تجهيزات مخصصة' if is_rtl else 'No reserved inventory items'}</td></tr>"
 
         elements_count = len((floor_plan or {}).get("elements", []))
         html_content = (
             f'<!DOCTYPE html><html lang="{locale}" dir="{direction}"><head><meta charset="utf-8" />'
             f"<style>{ImportExportService._base_styles(direction, primary, accent)}</style></head><body>"
-            f"<div class='banner'><div class='brand'>{logo_html}"
-            f"<div><div class='title'>{html.escape(tenant_label)} — {title}</div>"
-            f"<div class='subtitle'>{html.escape(event.event_code)} | {html.escape(hall_label)} | {event.guest_count} {'ضيف' if is_rtl else 'guests'}</div></div></div></div>"
-            f"<p><strong>{'الوقت' if is_rtl else 'Schedule'}:</strong> {event.start_time.isoformat()} → {event.end_time.isoformat()}</p>"
-            f"<p><strong>{'عناصر المخطط المعتمد' if is_rtl else 'Approved Floor Plan Elements'}:</strong> {elements_count}</p>"
+            f"{header_html}"
+            f"<p><strong>{'الوقت' if is_rtl else 'Schedule'}:</strong> <span dir='ltr'>{event.start_time.strftime('%Y-%m-%d %H:%M')} → {event.end_time.strftime('%Y-%m-%d %H:%M')}</span> · "
+            f"<strong>{'الضيوف' if is_rtl else 'Guests'}:</strong> <span dir='ltr'>{event.guest_count}</span></p>"
+            f"<p><strong>{'عناصر المخطط المعتمد' if is_rtl else 'Approved Floor Plan Elements'}:</strong> <span dir='ltr'>{elements_count}</span></p>"
             f"<table class='data'><thead><tr><th>{'التجهيز' if is_rtl else 'Equipment / Item'}</th>"
-            f"<th>{'الكمية' if is_rtl else 'Qty'}</th></tr></thead><tbody>{inv_rows}</tbody></table></body></html>"
+            f"<th>{'الكمية' if is_rtl else 'Qty'}</th></tr></thead><tbody>{inv_rows}</tbody></table>"
+            f"{footer_html}</body></html>"
         )
-        return ImportExportService._html_to_pdf_bytes(html_content)
+        return ImportExportService._html_to_pdf_bytes(html_content, fallback_lines=fallback_lines)
+
+    @staticmethod
+    async def render_gate_pass_pdf(
+        db: AsyncSession, tenant_id: uuid.UUID, pass_id: uuid.UUID, locale: str = "ar"
+    ) -> bytes:
+        gp = (
+            await db.execute(select(GatePass).where(GatePass.id == pass_id, GatePass.tenant_id == tenant_id))
+        ).scalar_one_or_none()
+        if not gp:
+            raise HTTPException(status_code=404, detail="Gate pass not found")
+
+        tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one()
+        branding = (
+            await db.execute(select(TenantBranding).where(TenantBranding.tenant_id == tenant_id))
+        ).scalar_one_or_none()
+        event = (
+            await db.execute(select(Event).where(Event.id == gp.event_id, Event.tenant_id == tenant_id))
+        ).scalar_one_or_none()
+        hall = (
+            (await db.execute(select(Hall).where(Hall.id == event.hall_id, Hall.tenant_id == tenant_id))).scalar_one_or_none()
+            if event and event.hall_id
+            else None
+        )
+
+        primary = branding.primary_color if branding else "#D4AF37"
+        accent = branding.accent_color if branding else "#0F172A"
+        is_rtl = locale == "ar"
+        direction = "rtl" if is_rtl else "ltr"
+
+        now = utcnow()
+        if gp.is_checked_in:
+            validity_state = "USED"
+            validity_label = "مستخدم مسبقاً (تم تسجيل الدخول)" if is_rtl else "USED (Already Checked In)"
+        elif (gp.clearance_status or "APPROVED").upper() != "APPROVED":
+            validity_state = (gp.clearance_status or "REVOKED").upper()
+            validity_label = (
+                f"غير معتمد ({validity_state})" if is_rtl else f"Not Approved ({validity_state})"
+            )
+        elif now > gp.valid_until:
+            validity_state = "EXPIRED"
+            validity_label = "منتهي الصلاحية (EXPIRED)" if is_rtl else "EXPIRED"
+        elif now < gp.valid_from:
+            validity_state = "NOT_YET_VALID"
+            validity_label = "غير نشط بعد (NOT YET VALID)" if is_rtl else "NOT YET VALID"
+        else:
+            validity_state = "VALID"
+            validity_label = "ساري للدخول (VALID)" if is_rtl else "VALID FOR ENTRY"
+
+        valid_from_str = gp.valid_from.strftime("%Y-%m-%d %H:%M UTC")
+        valid_until_str = gp.valid_until.strftime("%Y-%m-%d %H:%M UTC")
+        event_date_str = event.start_time.strftime("%Y-%m-%d") if event else "-"
+        event_window_str = (
+            f"{event.start_time.strftime('%H:%M')} - {event.end_time.strftime('%H:%M')}"
+            if event
+            else "-"
+        )
+        hall_label = ((hall.name_ar if is_rtl else hall.name) if hall else "-")
+        allowance_label = "دخول لمرة واحدة (SINGLE_ENTRY)" if is_rtl else "Single Entry (SINGLE_ENTRY)"
+        doc_title = "بطاقة وتصريح دخول البوابة QR" if is_rtl else "Gate Pass & VIP QR Entry Ticket"
+        header_html, footer_html, base_fallback = ImportExportService.build_brand_letterhead(
+            scope="TENANT",
+            locale=locale,
+            doc_title=doc_title,
+            ascii_doc_title="Gate Pass & QR Entry Ticket",
+            reference_id=f"{gp.qr_token} | {event.event_code if event else '-'}",
+            status_badge=validity_state,
+            tenant=tenant,
+            branding=branding,
+        )
+        qr_svg = ImportExportService._qr_svg_markup(gp.qr_token)
+        fallback_lines = [
+            *base_fallback,
+            f"QR_TOKEN: {gp.qr_token} | PassType: {gp.pass_type} | Category: {gp.clearance_category}",
+            f"ValidityWindow: valid_from={valid_from_str} -> valid_until={valid_until_str}",
+            f"Event: {event.event_code if event else '-'} | EventDate: {event_date_str} {event_window_str} | Allowance: SINGLE_ENTRY | Status: {validity_state}",
+        ]
+
+        html_content = (
+            f'<!DOCTYPE html><html lang="{locale}" dir="{direction}"><head><meta charset="utf-8" />'
+            f"<style>{ImportExportService._base_styles(direction, primary, accent)}</style></head><body>"
+            f"{header_html}"
+            f"<div class='qr-wrap'>"
+            f"{qr_svg}"
+            f"<div dir='ltr' style='margin-top:10px;font-family:monospace;font-size:13px;font-weight:bold;color:#0F172A;'>{html.escape(gp.qr_token)}</div>"
+            f"</div>"
+            f"<div class='grid'>"
+            f"<div class='box'><h4>{'بيانات حامل التصريح' if is_rtl else 'Pass Holder Details'}</h4>"
+            f"<div><strong>{html.escape(gp.holder_name)}</strong></div>"
+            f"<div>{'الفئة:' if is_rtl else 'Pass Tier:'} <span dir='ltr'>{html.escape(gp.pass_type)} ({html.escape(gp.clearance_category)})</span></div>"
+            f"<div>{'الجهة:' if is_rtl else 'Organization:'} {html.escape(gp.organization or '-')}</div>"
+            f"<div>{'حصة الدخول:' if is_rtl else 'Entry Allowance:'} {html.escape(allowance_label)}</div></div>"
+            f"<div class='box'><h4>{'نطاق صلاحية التصريح والفعالية' if is_rtl else 'Pass Validity Window & Event'}</h4>"
+            f"<div><strong>{html.escape(event.event_code if event else '-')}</strong>{(' — ' + html.escape(event.title)) if (event and event.title) else ''}</div>"
+            f"<div>{'القاعة:' if is_rtl else 'Hall:'} {html.escape(hall_label)}</div>"
+            f"<div>{'تاريخ الفعالية:' if is_rtl else 'Event Date & Time:'} <span dir='ltr'>{html.escape(event_date_str)} · {html.escape(event_window_str)}</span></div>"
+            f"<div>{'صالح من:' if is_rtl else 'Valid From:'} <span dir='ltr'>{html.escape(valid_from_str)}</span></div>"
+            f"<div>{'صالح حتى:' if is_rtl else 'Valid Until:'} <span dir='ltr'>{html.escape(valid_until_str)}</span></div>"
+            f"<div>{'الحالة الحالية:' if is_rtl else 'Current Status:'} <strong>{html.escape(validity_label)}</strong></div></div>"
+            f"</div>"
+            f"{footer_html}</body></html>"
+        )
+        return ImportExportService._html_to_pdf_bytes(html_content, fallback_lines=fallback_lines)

@@ -462,3 +462,279 @@ export interface FloorPlanElement {
   seats: number;
   label: string;
 }
+
+export type BackupScopeType = 'PLATFORM_DB' | 'TENANT_DATA';
+export type BackupTriggerType = 'DAILY' | 'WEEKLY' | 'MANUAL' | 'PRE_RESTORE';
+export type BackupStatusType = 'COMPLETED' | 'FAILED' | 'RESTORING';
+
+export interface BackupRecordItem {
+  id: string;
+  scope: BackupScopeType;
+  tenant_id: string | null;
+  trigger_type: BackupTriggerType;
+  status: BackupStatusType;
+  filename: string;
+  file_size_bytes: number;
+  sha256_checksum: string;
+  created_by_id: string | null;
+  created_at: string;
+  expires_at: string;
+  downloaded_at: string | null;
+  is_downloaded: boolean;
+  is_expired: boolean;
+  expires_in_seconds: number;
+  notes: string | null;
+}
+
+export interface BackupDiskUsage {
+  total_bytes: number;
+  used_bytes: number;
+  free_bytes: number;
+  backup_dir_bytes: number;
+  archive_files_count: number;
+  retention_days: number;
+  max_per_scope: number;
+}
+
+export interface BackupScheduleStatus {
+  daily_enabled: boolean;
+  weekly_enabled: boolean;
+  retention_days: number;
+  max_per_scope: number;
+  latest_daily_at: string | null;
+  latest_weekly_at: string | null;
+  latest_manual_at: string | null;
+  latest_pre_restore_at: string | null;
+}
+
+export interface BackupOffsiteReminder {
+  retention_days: number;
+  needs_attention: boolean;
+  undownloaded_count: number;
+  undownloaded_weekly_count: number;
+  downloaded_count: number;
+  latest_downloaded_at: string | null;
+  recommended_backup_id: string | null;
+  recommended_trigger_type: BackupTriggerType | null;
+  next_expiring_at: string | null;
+}
+
+export interface BackupListResponse {
+  scope: BackupScopeType | 'ALL';
+  tenant_id?: string;
+  tenant_slug?: string;
+  items: BackupRecordItem[];
+  disk_usage: BackupDiskUsage;
+  schedule: BackupScheduleStatus;
+  offsite_reminder: BackupOffsiteReminder;
+}
+
+export type AgentPortalRealm = 'PLATFORM' | 'STAFF' | 'CLIENT';
+export type AgentIdentityMode = 'PLATFORM_STRATEGIST' | 'TENANT_COWORKER' | 'CLIENT_CONCIERGE';
+export type AgentHideMode = 'VISIBLE' | 'HIDDEN_SESSION' | 'HIDDEN_ALWAYS';
+export type AgentDialectCode = 'AUTO' | 'SANAANI' | 'TAIZZI' | 'ADENI' | 'HADHRAMI' | 'TIHAMI' | 'MSA' | 'EN';
+export type AgentVoiceGender = 'FEMALE' | 'MALE';
+export type AgentVoiceTone = 'FORMAL' | 'HOSPITABLE' | 'EXECUTIVE';
+export type AgentAdoptionType = 'IMPORT_GUESTS' | 'IMPORT_INVENTORY' | 'RECORD_RECEIPT_DRAFT' | 'UPDATE_BEO_DRAFT';
+
+export interface AgentUserPreferences {
+  ui_icon_hidden: boolean;
+  hide_mode: AgentHideMode;
+  voice_enabled: boolean;
+  voice_gender: AgentVoiceGender;
+  voice_tone: AgentVoiceTone;
+  preferred_dialect: AgentDialectCode;
+  speaking_rate: number;
+  speaker_match_opt_in: boolean;
+  face_unlock_opt_in: boolean;
+  updated_at: string;
+}
+
+export interface AgentAllowedTool {
+  tool_name: string;
+  mutating: boolean;
+  requires_confirmation: boolean;
+  title_ar: string;
+  title_en: string;
+}
+
+export interface AgentSessionProfile {
+  portal_realm: AgentPortalRealm;
+  identity_mode: AgentIdentityMode;
+  user_id: string;
+  user_name: string;
+  user_type: string;
+  staff_role?: string | null;
+  tenant_id?: string | null;
+  tenant_slug?: string | null;
+  tenant_name_ar?: string | null;
+  tenant_name_en?: string | null;
+  persona_title: string;
+  persona_title_ar: string;
+  persona_title_en: string;
+  greeting: string;
+  greeting_ar: string;
+  greeting_en: string;
+  allowed_tools: AgentAllowedTool[];
+  preferences: AgentUserPreferences;
+}
+
+export interface AgentConversationItem {
+  id: string;
+  tenant_id?: string | null;
+  portal_realm: AgentPortalRealm;
+  user_id: string;
+  identity_mode: AgentIdentityMode;
+  title: string;
+  is_pinned: boolean;
+  is_archived: boolean;
+  archived_at?: string | null;
+  last_message_at: string;
+  created_at: string;
+}
+
+export interface AgentMessageItem {
+  id: string;
+  conversation_id: string;
+  role: 'user' | 'assistant' | 'system' | 'tool';
+  content: string;
+  spoken_content?: string | null;
+  input_mode: 'text' | 'voice' | 'ocr' | 'file';
+  tool_calls_json?: Array<{ tool_name: string; mutating?: boolean; result?: Record<string, unknown> }> | null;
+  action_status?: string | null;
+  spoken_chars_count?: number | null;
+  created_at: string;
+}
+
+export interface AgentActionAuditItem {
+  action_id: string;
+  tool_name: string;
+  arguments_json: Record<string, unknown>;
+  preview_summary?: Record<string, unknown> | null;
+  confirmed_by_user: boolean;
+  execution_status: 'PENDING_CONFIRM' | 'CONFIRMED_EXECUTED' | 'EXECUTED_READONLY' | 'CANCELLED' | 'DENIED_RBAC' | string;
+  result_summary?: Record<string, unknown> | null;
+  expires_at?: string | null;
+  executed_at?: string | null;
+  created_at: string;
+}
+
+export interface AgentConversationDetailResponse {
+  conversation: AgentConversationItem;
+  messages: AgentMessageItem[];
+  actions: AgentActionAuditItem[];
+}
+
+export interface AgentVoiceClausePacket {
+  index: number;
+  text: string;
+  char_start: number;
+  char_end: number;
+  estimated_duration_ms: number;
+  lang_tag: string;
+  voice_gender: AgentVoiceGender;
+  voice_tone: AgentVoiceTone;
+  speaking_rate: number;
+  audio_mime?: string;
+  audio_base64?: string;
+}
+
+export interface AgentAttachmentStructured {
+  detected_kind?: string;
+  confidence?: number;
+  receipt_fields?: {
+    provider?: string | null;
+    amount?: string | null;
+    currency?: string | null;
+    reference?: string | null;
+    date?: string | null;
+    event_code?: string | null;
+  };
+  guests?: Array<{ full_name: string; phone?: string; pass_type?: string }>;
+  inventory_items?: Array<{ name_ar: string; quantity?: number | string; unit_price?: number | string; category?: string }>;
+  beo_notes?: string[];
+  image_metadata?: { width?: number; height?: number; format?: string };
+  security_scan?: { injection_detected?: boolean; flags?: string[] };
+  [key: string]: unknown;
+}
+
+export interface AgentAttachmentItem {
+  id: string;
+  conversation_id?: string | null;
+  tenant_id?: string | null;
+  portal_realm: AgentPortalRealm;
+  user_id: string;
+  file_name: string;
+  mime_type: string;
+  file_size: number;
+  sha256_checksum: string;
+  extracted_text: string;
+  structured_json: AgentAttachmentStructured;
+  adoption_status: string;
+  created_at: string;
+}
+
+export interface AgentMemoryItemRecord {
+  id: string;
+  memory_key: string;
+  memory_value: string;
+  category: 'preference' | 'relationship' | 'glossary' | 'followup' | string;
+  confidence: number;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface AgentOfflineQueuedItem {
+  id: string;
+  created_at: string;
+  message: string;
+  locale: 'ar' | 'en';
+  input_mode: 'text' | 'voice';
+}
+
+export type AgentGateVerdict =
+  | 'APPROVED'
+  | 'ALREADY_USED'
+  | 'EXPIRED'
+  | 'NOT_YET_VALID'
+  | 'INVALID_OR_NOT_FOUND'
+  | 'WRONG_EVENT_OR_TENANT';
+
+export interface AgentGatePassDetails {
+  pass_id: string;
+  qr_masked: string;
+  guest_display_name: string;
+  party_count: number;
+  vip_tier: string;
+  pass_type: string;
+  clearance_category: string;
+  clearance_status: string;
+  table_label?: string | null;
+  event_id: string;
+  event_code?: string | null;
+  event_title?: string | null;
+  hall_id?: string | null;
+  hall_name?: string | null;
+  is_checked_in: boolean;
+  checked_in_at?: string | null;
+  valid_from: string;
+  valid_until: string;
+  entry_allowance?: string;
+  event_start_time?: string | null;
+  event_end_time?: string | null;
+}
+
+export interface AgentGateVerifyResponse {
+  verdict: AgentGateVerdict;
+  reason_code: string;
+  can_enter: boolean;
+  qr_masked: string;
+  injection_detected: boolean;
+  security_flags: string[];
+  spoken_announcement_ar: string;
+  spoken_announcement_en: string;
+  spoken_announcement: string;
+  pass_details: AgentGatePassDetails | null;
+  voice_clauses: AgentVoiceClausePacket[];
+  pending_action?: AgentActionAuditItem | null;
+}

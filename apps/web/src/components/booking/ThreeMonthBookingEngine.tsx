@@ -2,9 +2,9 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Loader2, X } from 'lucide-react';
+import { Clock, Loader2, ShieldCheck, X } from 'lucide-react';
 import { ApiError, apiFetch, createIdempotencyKey, getAccessToken, localizedVenueName, setTenantSlug, tenantPath } from '@/lib/api';
-import { DEFAULT_HOLD_POLICY, formatEventStatusLabel, parseUtcTimestamp } from '@/lib/hold-policy';
+import { DEFAULT_HOLD_POLICY, formatEventStatusLabel, isProvisionalHoldStatus, parseUtcTimestamp } from '@/lib/hold-policy';
 import { buildSanitizedWhatsAppUrl, sanitizePhoneInput, validatePhoneClient } from '@/lib/validation';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { useAuthSession } from '@/components/providers/auth-provider';
@@ -18,7 +18,7 @@ import type { AuthUser, HoldPolicy, PublicAgendaDisplayMode, PublicAgendaPolicy 
 /* ------------------------------------------------------------------ */
 
 type Locale = 'ar' | 'en';
-type DayStatus = 'AVAILABLE' | 'HOLD_48H' | 'UNAVAILABLE';
+type DayStatus = 'AVAILABLE' | 'HOLD_12H' | 'HOLD_48H' | 'PARTIALLY_BOOKED' | 'BOOKED' | 'UNAVAILABLE';
 type SlotCode = 'MORNING_09_15' | 'EVENING_17_23' | 'FULL_DAY';
 
 interface CalHall {
@@ -60,9 +60,19 @@ interface CalTenant extends CatalogFields {
 interface CalDay {
   date: string;
   status: DayStatus;
+  booking_state?: string;
+  has_confirmed_booking?: boolean;
+  booked_slots?: SlotCode[];
+  held_slots?: SlotCode[];
   dynamic_price: number;
   multiplier: number;
-  occupied_events: { public_status: string; start_time: string; end_time: string }[];
+  occupied_events: {
+    hall_id?: string;
+    public_status: string;
+    start_time: string;
+    end_time: string;
+    slot_window?: string;
+  }[];
   available_slots: SlotCode[];
 }
 
@@ -230,7 +240,10 @@ const TXT = {
   transferRef: { ar: 'رقم الحوالة / المرجع', en: 'Transfer reference' },
   holdDesc: { ar: 'تثبيت مؤقت للتاريخ لحين إتمام العربون وفق سياسة القاعة.', en: 'Lock the date temporarily while arranging the deposit under venue policy.' },
   payNowDesc: { ar: 'ادفع العربون الآن وأرفق الإيصال ليراجعه الحسابات فوراً.', en: 'Pay the deposit now and attach the receipt so Finance can review it immediately.' },
-  receiptUploaded: { ar: 'تم رفع الإيصال — الحالة: قيد المراجعة (UNDER_REVIEW)', en: 'Receipt uploaded — status: UNDER_REVIEW' },
+  receiptUploaded: {
+    ar: 'تم إرفاق إيصال العربون بنجاح وأُحيل لقسم المالية والإدارة للاعتماد ✓',
+    en: 'Deposit receipt attached and sent to Finance/Admin for confirmation ✓',
+  },
   receiptUploading: { ar: 'جارٍ رفع الإيصال بأمان…', en: 'Uploading receipt…' },
   receiptFailed: { ar: 'تم إنشاء الحجز لكن فشل رفع الإيصال؛ يمكنك رفعه من البوابة.', en: 'Booking created, but the receipt upload failed; you can upload it from the portal.' },
   stock: { ar: 'المتوفر', en: 'In stock' },
@@ -267,13 +280,44 @@ const addHorizonMonths = (d: Date, n: number) => {
 };
 const money = (v: number, cur: string) => `${Math.round(v).toLocaleString('en-US')} ${cur}`;
 
-const STATUS_RANK: Record<DayStatus, number> = { AVAILABLE: 0, HOLD_48H: 1, UNAVAILABLE: 2 };
+const STATUS_RANK: Record<DayStatus, number> = {
+  AVAILABLE: 0,
+  HOLD_12H: 1,
+  HOLD_48H: 1,
+  PARTIALLY_BOOKED: 2,
+  BOOKED: 3,
+  UNAVAILABLE: 4,
+};
+
+const isNonBookableDayStatus = (status?: DayStatus | null): boolean =>
+  !status || status === 'UNAVAILABLE' || status === 'BOOKED';
+
+const extractBookedWindows = (day?: CalDay | null): string[] => {
+  if (!day) return [];
+  const windows: string[] = [];
+  for (const ev of day.occupied_events || []) {
+    if (ev.public_status !== 'BOOKED') continue;
+    const w =
+      ev.slot_window ||
+      (ev.start_time && ev.end_time ? `${ev.start_time.slice(11, 16)}–${ev.end_time.slice(11, 16)}` : '');
+    if (w && !windows.includes(w)) windows.push(w);
+  }
+  return windows;
+};
 
 const STATUS_CLASS: Record<DayStatus, string> = {
   AVAILABLE:
     'bg-emerald-100 text-emerald-900 hover:bg-emerald-200 dark:bg-emerald-900/40 dark:text-emerald-100 cursor-pointer',
-  HOLD_48H: 'bg-amber-100 text-amber-900 hover:bg-amber-200 dark:bg-amber-900/40 dark:text-amber-100 cursor-pointer',
-  UNAVAILABLE: 'bg-rose-100 text-rose-900 dark:bg-rose-900/40 dark:text-rose-100 cursor-not-allowed opacity-80',
+  HOLD_12H:
+    'bg-amber-100 text-amber-900 hover:bg-amber-200 dark:bg-amber-900/40 dark:text-amber-100 cursor-pointer',
+  HOLD_48H:
+    'bg-amber-100 text-amber-900 hover:bg-amber-200 dark:bg-amber-900/40 dark:text-amber-100 cursor-pointer',
+  PARTIALLY_BOOKED:
+    'border border-rose-300 bg-rose-100 text-rose-900 hover:bg-rose-200 dark:border-rose-800 dark:bg-rose-950/65 dark:text-rose-100 cursor-pointer',
+  BOOKED:
+    'border border-rose-400/80 bg-rose-200/90 text-rose-950 dark:border-rose-800 dark:bg-rose-950/85 dark:text-rose-100 cursor-not-allowed',
+  UNAVAILABLE:
+    'bg-rose-100/70 text-rose-500 line-through dark:bg-rose-950/35 dark:text-rose-400 cursor-not-allowed opacity-75',
 };
 
 /* ------------------------------------------------------------------ */
@@ -462,6 +506,11 @@ export default function ThreeMonthBookingEngine({
       hallDayLookup.set(hall.id, m);
     });
 
+    const bookedMetaByDate = new Map<
+      string,
+      { hasConfirmed: boolean; windows: string[]; occupiedEvents: CalDay['occupied_events'] }
+    >();
+
     visibleHalls.forEach(({ tenant: tn, hall }) => {
       const combineWith: CalHall[] = [];
       if (hallFilter === hall.id && extraHallIds.length > 0) {
@@ -477,19 +526,57 @@ export default function ThreeMonthBookingEngine({
       }
 
       (hallDays[hall.id] ?? []).forEach((d) => {
-        let effective: CalDay =
-          d.date < todayStr || d.date > maxHorizonStr ? { ...d, status: 'UNAVAILABLE', available_slots: [] } : d;
+        const isOut = d.date < todayStr || d.date > maxHorizonStr;
+        let effective: CalDay = isOut
+          ? {
+              ...d,
+              status: 'UNAVAILABLE',
+              booking_state: 'OUT_OF_WINDOW',
+              has_confirmed_booking: false,
+              booked_slots: [],
+              occupied_events: [],
+              available_slots: [],
+            }
+          : d;
 
-        if (combineWith.length > 0 && effective.status !== 'UNAVAILABLE') {
+        if (!isOut) {
+          const dayHasConfirmed =
+            Boolean(d.has_confirmed_booking) ||
+            d.status === 'BOOKED' ||
+            d.status === 'PARTIALLY_BOOKED' ||
+            (d.occupied_events || []).some((e) => e.public_status === 'BOOKED');
+          if (dayHasConfirmed) {
+            const prevMeta = bookedMetaByDate.get(d.date) ?? {
+              hasConfirmed: true,
+              windows: [],
+              occupiedEvents: [],
+            };
+            prevMeta.hasConfirmed = true;
+            for (const w of extractBookedWindows(d)) {
+              if (!prevMeta.windows.includes(w)) prevMeta.windows.push(w);
+            }
+            for (const oe of d.occupied_events || []) {
+              if (oe.public_status === 'BOOKED') prevMeta.occupiedEvents.push(oe);
+            }
+            bookedMetaByDate.set(d.date, prevMeta);
+          }
+        }
+
+        if (combineWith.length > 0 && !isNonBookableDayStatus(effective.status)) {
           let sharedSlots = [...effective.available_slots];
           let statusRank = STATUS_RANK[effective.status];
+          let anyConfirmed = Boolean(effective.has_confirmed_booking);
           let addPrice = 0;
           for (const eh of combineWith) {
             const ehDay = (hallDays[eh.id] ?? []).find((x) => x.date === d.date);
-            if (!ehDay || ehDay.status === 'UNAVAILABLE') {
+            if (!ehDay || isNonBookableDayStatus(ehDay.status)) {
               sharedSlots = [];
-              statusRank = STATUS_RANK.UNAVAILABLE;
+              anyConfirmed = anyConfirmed || Boolean(ehDay?.has_confirmed_booking || ehDay?.status === 'BOOKED');
+              statusRank = anyConfirmed ? STATUS_RANK.BOOKED : STATUS_RANK.UNAVAILABLE;
               break;
+            }
+            if (ehDay.has_confirmed_booking || ehDay.status === 'PARTIALLY_BOOKED') {
+              anyConfirmed = true;
             }
             sharedSlots = sharedSlots.filter((s) => ehDay.available_slots.includes(s));
             statusRank = Math.max(statusRank, STATUS_RANK[ehDay.status]);
@@ -497,13 +584,19 @@ export default function ThreeMonthBookingEngine({
           }
           const combinedStatus: DayStatus =
             sharedSlots.length === 0
-              ? 'UNAVAILABLE'
-              : statusRank === STATUS_RANK.HOLD_48H
-                ? 'HOLD_48H'
-                : 'AVAILABLE';
+              ? anyConfirmed
+                ? 'BOOKED'
+                : 'UNAVAILABLE'
+              : anyConfirmed || statusRank === STATUS_RANK.PARTIALLY_BOOKED
+                ? 'PARTIALLY_BOOKED'
+                : isProvisionalHoldStatus(Object.keys(STATUS_RANK).find((k) => STATUS_RANK[k as DayStatus] === statusRank)) ||
+                    statusRank === STATUS_RANK.HOLD_12H
+                  ? 'HOLD_12H'
+                  : 'AVAILABLE';
           effective = {
             ...effective,
             status: combinedStatus,
+            has_confirmed_booking: anyConfirmed,
             available_slots: sharedSlots,
             dynamic_price: effective.dynamic_price + addPrice,
           };
@@ -511,7 +604,7 @@ export default function ThreeMonthBookingEngine({
 
         const cur = idx.get(d.date);
         const betterStatus = !cur || STATUS_RANK[effective.status] < STATUS_RANK[cur.status];
-        const sameStatus = cur && effective.status === cur.status && effective.status !== 'UNAVAILABLE';
+        const sameStatus = cur && effective.status === cur.status && !isNonBookableDayStatus(effective.status);
         const moreSlots = sameStatus && effective.available_slots.length > (cur?.available_slots.length ?? 0);
         const sameSlotsCheaper =
           sameStatus &&
@@ -524,8 +617,30 @@ export default function ThreeMonthBookingEngine({
         }
       });
     });
+
+    // Preserve visible confirmed-booked signal when viewing a venue/single-hall filter so booked dates stay rose.
+    const singleVenueScope = locked || venueSlug !== 'ALL' || hallFilter !== 'ALL';
+    if (singleVenueScope) {
+      bookedMetaByDate.forEach((meta, dt) => {
+        const cur = idx.get(dt);
+        if (!cur || !meta.hasConfirmed) return;
+        const nextStatus: DayStatus =
+          cur.available_slots.length === 0
+            ? 'BOOKED'
+            : cur.status === 'BOOKED'
+              ? 'BOOKED'
+              : 'PARTIALLY_BOOKED';
+        idx.set(dt, {
+          ...cur,
+          status: nextStatus,
+          has_confirmed_booking: true,
+          occupied_events: cur.occupied_events.length > 0 ? cur.occupied_events : meta.occupiedEvents,
+        });
+      });
+    }
+
     return { idx, bestHall };
-  }, [calendar, visibleHalls, maxHorizonDate, hallFilter, extraHallIds, merge, getPartnerHall]);
+  }, [calendar, visibleHalls, maxHorizonDate, hallFilter, extraHallIds, merge, getPartnerHall, locked, venueSlug]);
 
   const selectedCtx = selected ? hallLookup.get(selected.hallId) : undefined;
   const selectedVenueHalls = selectedCtx?.tenant.halls ?? [];
@@ -549,20 +664,36 @@ export default function ThreeMonthBookingEngine({
     if (activeExtraHalls.length === 0) return rawSelectedDay;
     let slots = [...rawSelectedDay.available_slots];
     let stRank = STATUS_RANK[rawSelectedDay.status];
+    let anyConfirmed = Boolean(rawSelectedDay.has_confirmed_booking);
     for (const eh of activeExtraHalls) {
       const ehDay = (calendar?.days[eh.id] ?? []).find((d) => d.date === selected.date);
-      if (!ehDay || ehDay.status === 'UNAVAILABLE') {
+      if (!ehDay || isNonBookableDayStatus(ehDay.status)) {
         slots = [];
-        stRank = STATUS_RANK.UNAVAILABLE;
+        anyConfirmed = anyConfirmed || Boolean(ehDay?.has_confirmed_booking || ehDay?.status === 'BOOKED');
+        stRank = anyConfirmed ? STATUS_RANK.BOOKED : STATUS_RANK.UNAVAILABLE;
         break;
+      }
+      if (ehDay.has_confirmed_booking || ehDay.status === 'PARTIALLY_BOOKED') {
+        anyConfirmed = true;
       }
       slots = slots.filter((s) => ehDay.available_slots.includes(s));
       stRank = Math.max(stRank, STATUS_RANK[ehDay.status]);
     }
+    const mergedStatus: DayStatus =
+      slots.length === 0
+        ? anyConfirmed
+          ? 'BOOKED'
+          : 'UNAVAILABLE'
+        : anyConfirmed || stRank === STATUS_RANK.PARTIALLY_BOOKED
+          ? 'PARTIALLY_BOOKED'
+          : stRank === STATUS_RANK.HOLD_12H
+            ? 'HOLD_12H'
+            : 'AVAILABLE';
     return {
       ...rawSelectedDay,
       available_slots: slots,
-      status: slots.length === 0 ? 'UNAVAILABLE' : stRank === STATUS_RANK.HOLD_48H ? 'HOLD_48H' : 'AVAILABLE',
+      has_confirmed_booking: anyConfirmed,
+      status: mergedStatus,
     };
   }, [selected, rawSelectedDay, activeExtraHalls, calendar]);
 
@@ -682,13 +813,15 @@ export default function ThreeMonthBookingEngine({
       setExtraHallIds(nextExtras);
       if (selected && nextCtx) {
         const dEntry = (calendar?.days[newHallFilter] ?? []).find((d) => d.date === selected.date);
-        if (dEntry && dEntry.status !== 'UNAVAILABLE') {
+        if (dEntry && !isNonBookableDayStatus(dEntry.status)) {
           setSelected({ date: selected.date, slug: nextCtx.tenant.slug, hallId: newHallFilter });
           const firstFree = SESSIONS.find((s) => dEntry.available_slots.includes(s.code));
           if (firstFree && !dEntry.available_slots.includes(slot)) {
             setSlot(firstFree.code);
           }
           setFormError(null);
+        } else if (dEntry && isNonBookableDayStatus(dEntry.status)) {
+          setSelected({ date: selected.date, slug: nextCtx.tenant.slug, hallId: newHallFilter });
         }
       }
     },
@@ -728,7 +861,7 @@ export default function ThreeMonthBookingEngine({
   const pickDay = (date: string) => {
     const day = dayIndex.idx.get(date);
     const hallId = hallFilter !== 'ALL' && hallLookup.has(hallFilter) ? hallFilter : dayIndex.bestHall.get(date);
-    if (!day || !hallId || day.status === 'UNAVAILABLE') return;
+    if (!day || !hallId || isNonBookableDayStatus(day.status) || day.available_slots.length === 0) return;
     const ctx = hallLookup.get(hallId);
     if (!ctx) return;
     setSelected({ date, slug: ctx.tenant.slug, hallId });
@@ -1001,8 +1134,8 @@ export default function ThreeMonthBookingEngine({
             })),
             offer_id: appliedOffer?.id || null,
             addons,
-            payment_mode: payMode === 'HOLD' ? 'HOLD_48H' : 'IMMEDIATE_DEPOSIT',
-            selected_payment_method: payMode === 'HOLD' ? 'PAY_LATER_48H' : payMethod,
+            payment_mode: payMode === 'HOLD' ? 'HOLD_12H' : 'IMMEDIATE_DEPOSIT',
+            selected_payment_method: payMode === 'HOLD' ? 'PAY_LATER_HOLD' : payMethod,
             transfer_reference: transferRef.trim() || null,
             ...(payMode === 'HOLD' && holdOtpCode.trim() ? { hold_otp_code: holdOtpCode.trim() } : {}),
             client_full_name: fullName.trim(),
@@ -1047,7 +1180,21 @@ export default function ThreeMonthBookingEngine({
             { method: 'POST', formData: fd, skipAuth: true, idempotencyKey: createIdempotencyKey('rcpt') },
             selected.slug
           );
-          setReceiptState(up.status === 'UNDER_REVIEW' ? 'UPLOADED' : 'FAILED');
+          if (up.status === 'UNDER_REVIEW') {
+            setReceiptState('UPLOADED');
+            setResult((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    milestones: prev.milestones.map((m, idx) =>
+                      idx === 0 ? { ...m, status: 'UNDER_REVIEW' } : m
+                    ),
+                  }
+                : prev
+            );
+          } else {
+            setReceiptState('FAILED');
+          }
         } catch {
           setReceiptState('FAILED');
         }
@@ -1137,23 +1284,62 @@ export default function ThreeMonthBookingEngine({
             const day = dayIndex.idx.get(ds);
             const isSel = selected?.date === ds;
             const cls = day ? STATUS_CLASS[day.status] : 'bg-slate-100 text-slate-400 dark:bg-slate-800';
+            const dayWindows = extractBookedWindows(day);
+            const winText = dayWindows.join(' · ');
+            const isBlocked = !day || isNonBookableDayStatus(day.status) || day.available_slots.length === 0;
+            const isPartialBooked =
+              Boolean(day) &&
+              (day?.status === 'PARTIALLY_BOOKED' ||
+                (Boolean(day?.has_confirmed_booking) && (day?.available_slots.length ?? 0) > 0));
+            const isFullBooked = Boolean(day && day.status === 'BOOKED');
+            const isHoldDay = Boolean(day && isProvisionalHoldStatus(day.status));
+
+            const dayTooltip = isFullBooked
+              ? isAr
+                ? `هذا اليوم محجوز بالكامل${winText ? ` (${winText})` : ''}`
+                : `Booked — This day is fully reserved${winText ? ` (${winText})` : ''}`
+              : isPartialBooked
+                ? isAr
+                  ? `محجوز جزئياً (${winText || 'فترة محجوزة'}) — تتوفر فترة أخرى للحجز`
+                  : `Booked (${winText || 'slot occupied'}) — another session remains open`
+                : isHoldDay
+                  ? isAr
+                    ? 'حجز مؤقت قيد التأكيد'
+                    : 'Provisional hold'
+                  : day?.status === 'UNAVAILABLE'
+                    ? isAr
+                      ? 'غير متاح'
+                      : 'Unavailable'
+                    : isAr
+                      ? 'متاح للحجز'
+                      : 'Available';
+
             return (
               <button
                 type="button"
                 key={ds}
-                disabled={!day || day.status === 'UNAVAILABLE'}
+                disabled={isBlocked}
                 onClick={() => pickDay(ds)}
-                aria-label={ds}
+                title={dayTooltip}
+                aria-label={`${ds} — ${dayTooltip}`}
                 aria-pressed={isSel}
-                className={`flex h-12 flex-col items-center justify-center rounded-md text-xs transition ${cls} ${isSel ? 'ring-2 ring-[var(--brand-primary,#D4AF37)] ring-offset-1' : ''
+                className={`flex h-12 flex-col items-center justify-center rounded-md px-0.5 text-xs transition ${cls} ${isSel ? 'ring-2 ring-[var(--brand-primary,#D4AF37)] ring-offset-1' : ''
                   }`}
               >
-                <span className="font-semibold">{d}</span>
-                {day && day.status !== 'UNAVAILABLE' && (
+                <span className="font-semibold leading-tight">{d}</span>
+                {isFullBooked ? (
+                  <span className="mt-0.5 rounded bg-rose-600/90 px-1 py-0.5 text-[8px] font-bold leading-none text-white">
+                    {isAr ? 'محجوز' : 'Booked'}
+                  </span>
+                ) : isPartialBooked ? (
+                  <span className="mt-0.5 rounded bg-rose-600 px-1 py-0.5 text-[8px] font-bold leading-none text-white">
+                    {isAr ? 'فترة محجوزة' : 'Booked'}
+                  </span>
+                ) : day && day.status !== 'UNAVAILABLE' ? (
                   <span className="text-[9px] leading-none opacity-80">
                     {day.dynamic_price >= 1000 ? `${Math.round(day.dynamic_price / 1000)}k` : Math.round(day.dynamic_price)}
                   </span>
-                )}
+                ) : null}
               </button>
             );
           })}
@@ -1162,10 +1348,12 @@ export default function ThreeMonthBookingEngine({
     );
   };
 
-  const row = (label: string, value: string, strong = false) => (
-    <div className={`flex justify-between text-sm ${strong ? 'font-bold' : ''}`}>
+  const row = (label: string, value: React.ReactNode, strong = false, ltr = false) => (
+    <div className={`flex items-center justify-between gap-2 text-sm ${strong ? 'font-bold' : ''}`}>
       <span className="text-slate-600 dark:text-slate-300">{label}</span>
-      <span>{value}</span>
+      <span dir={ltr ? 'ltr' : undefined} className={ltr ? 'font-mono tabular-nums' : undefined}>
+        {value}
+      </span>
     </div>
   );
 
@@ -1391,9 +1579,23 @@ export default function ThreeMonthBookingEngine({
 
       {selected && selectedCtx && (
         <p className="rounded-lg bg-emerald-50 p-3 text-sm font-medium text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-100">
-          {isAr
-            ? `✔ تم اختيار ${localizedVenueName(selectedCtx.tenant.name, locale)} — ${selectedCtx.hall.name_ar}${activeExtraHalls.length > 0 ? ` + ${activeExtraHalls.map((h) => h.name_ar).join(' + ')}` : ''} بتاريخ ${selected.date}`
-            : `✔ ${localizedVenueName(selectedCtx.tenant.name, locale)} — ${selectedCtx.hall.name}${activeExtraHalls.length > 0 ? ` + ${activeExtraHalls.map((h) => h.name).join(' + ')}` : ''} selected for ${selected.date}`}
+          {isAr ? (
+            <>
+              ✔ تم اختيار {localizedVenueName(selectedCtx.tenant.name, locale)} — {selectedCtx.hall.name_ar}
+              {activeExtraHalls.length > 0 ? ` + ${activeExtraHalls.map((h) => h.name_ar).join(' + ')}` : ''} بتاريخ{' '}
+              <span dir="ltr" className="font-mono font-semibold">
+                {selected.date}
+              </span>
+            </>
+          ) : (
+            <>
+              ✔ {localizedVenueName(selectedCtx.tenant.name, locale)} — {selectedCtx.hall.name}
+              {activeExtraHalls.length > 0 ? ` + ${activeExtraHalls.map((h) => h.name).join(' + ')}` : ''} selected for{' '}
+              <span dir="ltr" className="font-mono font-semibold">
+                {selected.date}
+              </span>
+            </>
+          )}
         </p>
       )}
 
@@ -1439,134 +1641,235 @@ export default function ThreeMonthBookingEngine({
               </button>
             </div>
             {result ? (
-              <div className="space-y-3">
-                <SpotlightHeading as="h3">{t('success')}</SpotlightHeading>
-                <div className="grid gap-1 text-sm">
-                  {row(t('invoice'), result.invoice.invoice_number)}
-                  {row(t('contract'), result.contract.contract_number)}
-                  {row(t('total'), money(result.quote.total_amount, result.quote.currency), true)}
-                  {row(t('deposit'), money(result.quote.security_deposit_amount, result.quote.currency))}
-                  {row(
-                    t('expires'),
-                    (parseUtcTimestamp(result.hold_expires_at) ?? new Date(result.hold_expires_at)).toLocaleString(
-                      isAr ? 'ar-YE-u-nu-latn' : 'en-US'
-                    )
-                  )}
-                </div>
-                {payMode === 'PAY_NOW' && (receiptState === 'UPLOADED' || transferRef.trim()) ? (
-                  <p className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs text-sky-800 dark:text-sky-200">
-                    {isAr
-                      ? 'تم تسجيل إثبات دفع العربون وهو قيد المراجعة من قسم المالية (UNDER_REVIEW)، ما يحمي الموعد من الإلغاء التلقائي أثناء المراجعة.'
-                      : 'Immediate deposit proof is submitted and UNDER_REVIEW with Finance, protecting this slot from auto-expiry during verification.'}
-                  </p>
-                ) : (
-                  <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
-                    {isAr
-                      ? `${formatEventStatusLabel('HOLD_48H', locale)} (${result.expires_in_hours || activeHoldPolicy.hold_window_hours} ساعة): يرجى رفع إيصال دفعة التأكيد قبل ${(parseUtcTimestamp(result.hold_expires_at) ?? new Date(result.hold_expires_at)).toLocaleString('ar-YE-u-nu-latn')} لتجنب تحرير الموعد تلقائياً.`
-                      : `${formatEventStatusLabel('HOLD_48H', locale)} (${result.expires_in_hours || activeHoldPolicy.hold_window_hours}h): upload your confirmation deposit receipt before ${(parseUtcTimestamp(result.hold_expires_at) ?? new Date(result.hold_expires_at)).toLocaleString('en-US')} to avoid automatic release.`}
-                  </p>
-                )}
-                {result.portal_auth_hint === 'OTP_LOGIN_REQUIRED' && (
-                  <p className="rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
-                    {isAr
-                      ? 'للدخول إلى بوابة العميل وتوقيع العقد، استخدم تسجيل الدخول برمز التحقق (OTP) عبر رقم هاتفك.'
-                      : 'To access the Client Portal and sign your contract, use OTP login with your phone number.'}
-                  </p>
-                )}
-                <ul className="space-y-1 text-sm">
-                  {result.milestones.map((m) => (
-                    <li key={m.title} className="flex justify-between gap-2">
-                      <span>{m.title}</span>
-                      <span>{money(m.amount_due, result.quote.currency)}</span>
-                    </li>
-                  ))}
-                </ul>
-                {result.payment_accounts?.length > 0 && (
-                  <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs dark:border-slate-700 dark:bg-slate-800/40">
-                    <div className="font-bold">
-                      {isAr ? 'حسابات السداد وتعليمات التحويل المعتمدة:' : 'Authorized Payment Accounts & Transfer Instructions:'}
+              (() => {
+                const activeSession = SESSIONS.find((s) => s.code === slot) ?? SESSIONS[0];
+                const holdExpiresFormatted = (
+                  parseUtcTimestamp(result.hold_expires_at) ?? new Date(result.hold_expires_at)
+                ).toLocaleString(isAr ? 'ar-YE-u-nu-latn' : 'en-US');
+                const isDepositUnderReview = Boolean(
+                  receiptState === 'UPLOADED' ||
+                    (result.milestones?.some((m) => (m.status || '').toUpperCase() === 'UNDER_REVIEW') &&
+                      !(receiptState === 'FAILED' && !transferRef.trim()))
+                );
+
+                return (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <SpotlightHeading as="h3">
+                        {isDepositUnderReview
+                          ? isAr
+                            ? 'تم استلام إثبات العربون — بانتظار تأكيد المالية والإدارة'
+                            : 'Deposit Proof Received — Awaiting Finance/Admin Confirmation'
+                          : t('success')}
+                      </SpotlightHeading>
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-bold ${
+                          isDepositUnderReview
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
+                            : 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                        }`}
+                      >
+                        {isDepositUnderReview ? <ShieldCheck className="h-3.5 w-3.5" /> : <Clock className="h-3.5 w-3.5" />}
+                        <span>
+                          {isDepositUnderReview
+                            ? isAr
+                              ? 'إثبات الدفع قيد المراجعة · الموعد محمي'
+                              : 'Deposit Under Review · Hold Protected'
+                            : formatEventStatusLabel('HOLD_12H', locale)}
+                        </span>
+                      </span>
                     </div>
-                    {(isAr ? result.payment_instructions_ar : result.payment_instructions_en) && (
-                      <p className="text-slate-600 dark:text-slate-300">
-                        {isAr ? result.payment_instructions_ar : result.payment_instructions_en}
+
+                    {isDepositUnderReview ? (
+                      <div
+                        role="status"
+                        className="space-y-1 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-3 text-xs text-emerald-950 dark:border-emerald-500/35 dark:bg-emerald-950/40 dark:text-emerald-100"
+                      >
+                        <div className="flex items-start gap-2 font-bold">
+                          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-300" />
+                          <span>
+                            {isAr
+                              ? 'تم استلام إثبات سداد العربون وهو الآن بانتظار مراجعة وتأكيد قسم المالية / إدارة المنشأة.'
+                              : 'Deposit payment proof received — awaiting Finance / Venue Admin confirmation.'}
+                          </span>
+                        </div>
+                        <p className="leading-relaxed text-emerald-900/90 dark:text-emerald-200/90">
+                          {isAr
+                            ? 'موعدك المختار محجوز ومحمي بالكامل من الإلغاء التلقائي طوال فترة المراجعة (UNDER_REVIEW)، وسيتم إشعارك فور اعتماد الدفعة وتأكيد الحجز نهائياً.'
+                            : 'Your selected date and session are locked and protected from automatic hold expiration while under review (UNDER_REVIEW). You will be notified as soon as your booking is confirmed.'}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                        {isAr ? (
+                          <>
+                            {formatEventStatusLabel('HOLD_12H', locale)} ({result.expires_in_hours || activeHoldPolicy.hold_window_hours} ساعة): يرجى رفع إيصال دفعة التأكيد قبل{' '}
+                            <span dir="ltr" className="font-mono font-semibold">
+                              {holdExpiresFormatted}
+                            </span>{' '}
+                            لتجنب تحرير الموعد تلقائياً.
+                          </>
+                        ) : (
+                          <>
+                            {formatEventStatusLabel('HOLD_12H', locale)} ({result.expires_in_hours || activeHoldPolicy.hold_window_hours}h): upload your confirmation deposit receipt before{' '}
+                            <span dir="ltr" className="font-mono font-semibold">
+                              {holdExpiresFormatted}
+                            </span>{' '}
+                            to avoid automatic release.
+                          </>
+                        )}
                       </p>
                     )}
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      {result.payment_accounts.map((pa) => (
-                        <div key={pa.code} className="rounded border border-slate-200 bg-white p-2 dark:border-slate-700 dark:bg-slate-900">
-                          <div className="font-semibold">{isAr ? pa.label_ar || pa.labelAr : pa.label_en || pa.labelEn}</div>
-                          {pa.account_holder_name && <div className="text-[11px] text-slate-500">{pa.account_holder_name}</div>}
-                          {(pa.account_number || pa.account) && (
-                            <div dir="ltr" className="font-mono text-[11px] font-bold">{pa.account_number || pa.account}</div>
-                          )}
-                          {pa.iban && <div dir="ltr" className="font-mono text-[10px] text-slate-500">IBAN: {pa.iban}</div>}
-                          {pa.merchant_code && <div dir="ltr" className="font-mono text-[10px] text-slate-500">Merchant: {pa.merchant_code}</div>}
-                          {(isAr ? pa.instructions_ar : pa.instructions_en) && (
-                            <div className="mt-0.5 text-[10px] text-slate-500">{isAr ? pa.instructions_ar : pa.instructions_en}</div>
-                          )}
+
+                    <div className="grid gap-1.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 text-sm dark:border-slate-800 dark:bg-slate-900/60">
+                      {row(isAr ? 'مرجع الحجز' : 'Booking Ref', result.event_code, false, true)}
+                      {row(isAr ? 'التاريخ والفترة' : 'Date & Time', `${selected.date} · ${activeSession.start}–${activeSession.end}`, false, true)}
+                      {row(t('invoice'), result.invoice.invoice_number, false, true)}
+                      {row(t('contract'), result.contract.contract_number, false, true)}
+                      {transferRef.trim() ? row(t('transferRef'), transferRef.trim(), false, true) : null}
+                      {row(t('total'), money(result.quote.total_amount, result.quote.currency), true, true)}
+                      {row(t('deposit'), money(result.quote.security_deposit_amount, result.quote.currency), false, true)}
+                      {isDepositUnderReview
+                        ? row(
+                            isAr ? 'حماية الموعد أثناء المراجعة' : 'Hold Protection During Review',
+                            <span className="inline-flex flex-wrap items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                              <span>{isAr ? 'محمي أثناء مراجعة المالية' : 'Protected during Finance review'}</span>
+                              <span dir="ltr" className="font-mono font-normal text-slate-500 dark:text-slate-400">
+                                ({holdExpiresFormatted})
+                              </span>
+                            </span>
+                          )
+                        : row(t('expires'), holdExpiresFormatted, false, true)}
+                    </div>
+
+                    {result.portal_auth_hint === 'OTP_LOGIN_REQUIRED' && (
+                      <p className="rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
+                        {isAr
+                          ? 'للدخول إلى بوابة العميل وتوقيع العقد، استخدم تسجيل الدخول برمز التحقق (OTP) عبر رقم هاتفك.'
+                          : 'To access the Client Portal and sign your contract, use OTP login with your phone number.'}
+                      </p>
+                    )}
+                    <ul className="space-y-1.5 text-sm">
+                      {result.milestones.map((m) => {
+                        const [rawLabel, rawRef] = m.title.split('| Ref:');
+                        const bilingualParts = rawLabel.split('/').map((part) => part.trim()).filter(Boolean);
+                        const localizedMilestoneTitle =
+                          bilingualParts.length >= 2 ? (isAr ? bilingualParts[0] : bilingualParts[1]) : rawLabel.trim();
+                        const milestoneStatus = (m.status || '').toUpperCase();
+                        return (
+                          <li key={m.title} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/70 px-3 py-2 dark:border-slate-800">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span>{localizedMilestoneTitle}</span>
+                              {rawRef && (
+                                <span dir="ltr" className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] dark:bg-slate-800">
+                                  Ref: {rawRef.trim()}
+                                </span>
+                              )}
+                              {milestoneStatus === 'UNDER_REVIEW' && (
+                                <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                                  {isAr ? 'قيد مراجعة المالية' : 'Awaiting Finance Confirmation'}
+                                </span>
+                              )}
+                            </div>
+                            <span dir="ltr" className="font-mono font-semibold tabular-nums">
+                              {money(m.amount_due, result.quote.currency)}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                    {result.payment_accounts?.length > 0 && (
+                      <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs dark:border-slate-700 dark:bg-slate-800/40">
+                        <div className="font-bold">
+                          {isAr ? 'حسابات السداد وتعليمات التحويل المعتمدة:' : 'Authorized Payment Accounts & Transfer Instructions:'}
                         </div>
-                      ))}
+                        {(isAr ? result.payment_instructions_ar : result.payment_instructions_en) && (
+                          <p className="text-slate-600 dark:text-slate-300">
+                            {isAr ? result.payment_instructions_ar : result.payment_instructions_en}
+                          </p>
+                        )}
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          {result.payment_accounts.map((pa) => (
+                            <div key={pa.code} className="rounded border border-slate-200 bg-white p-2 dark:border-slate-700 dark:bg-slate-900">
+                              <div className="font-semibold">{isAr ? pa.label_ar || pa.labelAr : pa.label_en || pa.labelEn}</div>
+                              {pa.account_holder_name && <div className="text-[11px] text-slate-500">{pa.account_holder_name}</div>}
+                              {(pa.account_number || pa.account) && (
+                                <div dir="ltr" className="font-mono text-[11px] font-bold">{pa.account_number || pa.account}</div>
+                              )}
+                              {pa.iban && <div dir="ltr" className="font-mono text-[10px] text-slate-500">IBAN: {pa.iban}</div>}
+                              {pa.merchant_code && <div dir="ltr" className="font-mono text-[10px] text-slate-500">Merchant: {pa.merchant_code}</div>}
+                              {(isAr ? pa.instructions_ar : pa.instructions_en) && (
+                                <div className="mt-0.5 text-[10px] text-slate-500">{isAr ? pa.instructions_ar : pa.instructions_en}</div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {receiptState === 'UPLOADING' && (
+                      <p role="status" className="flex items-center gap-2 rounded-lg bg-sky-50 p-2 text-sm text-sky-800 dark:bg-sky-900/30 dark:text-sky-200">
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>{t('receiptUploading')}</span>
+                      </p>
+                    )}
+                    {receiptState === 'UPLOADED' && (
+                      <p role="status" className="rounded-lg bg-emerald-50 p-2 text-sm text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-200">
+                        {t('receiptUploaded')}
+                      </p>
+                    )}
+                    {receiptState === 'FAILED' && (
+                      <p role="alert" className="rounded-lg bg-amber-50 p-2 text-sm text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
+                        {t('receiptFailed')}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (typeof window !== 'undefined') {
+                            setTenantSlug(selected.slug);
+                            localStorage.setItem(
+                              'el_pending_booking',
+                              JSON.stringify({
+                                booking_code: result.event_code,
+                                client_phone: phone.trim(),
+                                client_name: fullName.trim(),
+                                tenant_slug: selected.slug,
+                              })
+                            );
+                          }
+                          const hasToken = Boolean(getAccessToken(selected.slug, 'CLIENT'));
+                          router.push(
+                            hasToken
+                              ? tenantPath(locale, selected.slug, '/portal/dashboard')
+                              : `${tenantPath(locale, selected.slug, '/portal/login')}?booking=${encodeURIComponent(result.event_code)}`
+                          );
+                        }}
+                        className="inline-block rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 py-2 text-sm font-semibold text-slate-900"
+                      >
+                        {t('enterPortal')}
+                      </button>
+                      <a
+                        href={buildSanitizedWhatsAppUrl(
+                          phone,
+                          isDepositUnderReview
+                            ? isAr
+                              ? `تأكيد استلام عربون قيد المراجعة ${result.event_code}\nالقاعة: ${hallName(selectedCtx.hall)}\nالتاريخ والفترة: ${selected.date} (${activeSession.start}–${activeSession.end})\nالفاتورة: ${result.invoice.invoice_number}\nالعقد: ${result.contract.contract_number}\nالإجمالي: ${money(result.quote.total_amount, result.quote.currency)}`
+                              : `Booking Deposit Proof Under Review ${result.event_code}\nHall: ${hallName(selectedCtx.hall)}\nDate & Time: ${selected.date} (${activeSession.start}–${activeSession.end})\nInvoice: ${result.invoice.invoice_number}\nContract: ${result.contract.contract_number}\nTotal: ${money(result.quote.total_amount, result.quote.currency)}`
+                            : isAr
+                              ? `تأكيد حجز مؤقت ${result.event_code}\nالقاعة: ${hallName(selectedCtx.hall)}\nالتاريخ والفترة: ${selected.date} (${activeSession.start}–${activeSession.end})\nالفاتورة: ${result.invoice.invoice_number}\nالعقد: ${result.contract.contract_number}\nالإجمالي: ${money(result.quote.total_amount, result.quote.currency)}`
+                              : `Provisional Hold ${result.event_code}\nHall: ${hallName(selectedCtx.hall)}\nDate & Time: ${selected.date} (${activeSession.start}–${activeSession.end})\nInvoice: ${result.invoice.invoice_number}\nContract: ${result.contract.contract_number}\nTotal: ${money(result.quote.total_amount, result.quote.currency)}`
+                        )}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-sm font-semibold text-emerald-700 dark:text-emerald-300"
+                      >
+                        {isAr ? 'مشاركة التأكيد عبر واتساب' : 'Share via WhatsApp'}
+                      </a>
                     </div>
                   </div>
-                )}
-                {receiptState === 'UPLOADING' && (
-                  <p role="status" className="flex items-center gap-2 rounded-lg bg-sky-50 p-2 text-sm text-sky-800 dark:bg-sky-900/30 dark:text-sky-200">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    <span>{t('receiptUploading')}</span>
-                  </p>
-                )}
-                {receiptState === 'UPLOADED' && (
-                  <p role="status" className="rounded-lg bg-emerald-50 p-2 text-sm text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-200">
-                    {t('receiptUploaded')}
-                  </p>
-                )}
-                {receiptState === 'FAILED' && (
-                  <p role="alert" className="rounded-lg bg-amber-50 p-2 text-sm text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
-                    {t('receiptFailed')}
-                  </p>
-                )}
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (typeof window !== 'undefined') {
-                        setTenantSlug(selected.slug);
-                        localStorage.setItem(
-                          'el_pending_booking',
-                          JSON.stringify({
-                            booking_code: result.event_code,
-                            client_phone: phone.trim(),
-                            client_name: fullName.trim(),
-                            tenant_slug: selected.slug,
-                          })
-                        );
-                      }
-                      const hasToken = Boolean(getAccessToken(selected.slug, 'CLIENT'));
-                      router.push(
-                        hasToken
-                          ? tenantPath(locale, selected.slug, '/portal/dashboard')
-                          : `${tenantPath(locale, selected.slug, '/portal/login')}?booking=${encodeURIComponent(result.event_code)}`
-                      );
-                    }}
-                    className="inline-block rounded-lg bg-[var(--brand-primary,#D4AF37)] px-4 py-2 text-sm font-semibold text-slate-900"
-                  >
-                    {t('enterPortal')}
-                  </button>
-                  <a
-                    href={buildSanitizedWhatsAppUrl(
-                      phone,
-                      isAr
-                        ? `تأكيد حجز مؤقت ${result.event_code}\nالقاعة: ${hallName(selectedCtx.hall)}\nالتاريخ: ${selected.date}\nالفاتورة: ${result.invoice.invoice_number}\nالإجمالي: ${money(result.quote.total_amount, result.quote.currency)}`
-                        : `Provisional Hold ${result.event_code}\nHall: ${hallName(selectedCtx.hall)}\nDate: ${selected.date}\nInvoice: ${result.invoice.invoice_number}\nTotal: ${money(result.quote.total_amount, result.quote.currency)}`
-                    )}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-sm font-semibold text-emerald-700 dark:text-emerald-300"
-                  >
-                    {isAr ? 'مشاركة التأكيد عبر واتساب' : 'Share via WhatsApp'}
-                  </a>
-                </div>
-              </div>
+                );
+              })()
             ) : (
               <div className="space-y-4">
                 <ol className="flex flex-wrap gap-2 text-xs" aria-label="steps">
@@ -1596,7 +1899,7 @@ export default function ThreeMonthBookingEngine({
                           ? ` + ${activeExtraHalls.map((h) => hallName(h)).join(' + ')}`
                           : '')
                       )}
-                      {row('📅', selected.date)}
+                      {row('📅', selected.date, false, true)}
                     </div>
                     {selectedVenueHalls.length > 1 && (
                       <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-800/40">
@@ -1606,7 +1909,8 @@ export default function ThreeMonthBookingEngine({
                             const hDay = (calendar?.days[vh.id] ?? []).find((d) => d.date === selected.date);
                             const isPrimary = selected.hallId === vh.id;
                             const isExtra = activeExtraHalls.some((eh) => eh.id === vh.id);
-                            const isAvail = Boolean(hDay && hDay.status !== 'UNAVAILABLE');
+                            const isAvail = Boolean(hDay && !isNonBookableDayStatus(hDay.status) && hDay.available_slots.length > 0);
+                            const hBookedWindows = extractBookedWindows(hDay);
                             return (
                               <button
                                 type="button"
@@ -1625,6 +1929,11 @@ export default function ThreeMonthBookingEngine({
                                 className={`${pill(isPrimary)} disabled:cursor-not-allowed disabled:opacity-40`}
                               >
                                 {hallName(vh)} ({vh.capacity_banquet})
+                                {hBookedWindows.length > 0 && (
+                                  <span className="ms-1 rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                                    {isAr ? 'محجوز' : 'Booked'}
+                                  </span>
+                                )}
                               </button>
                             );
                           })}
@@ -1635,7 +1944,7 @@ export default function ThreeMonthBookingEngine({
                             .filter((vh) => vh.id !== selected.hallId)
                             .map((vh) => {
                               const hDay = (calendar?.days[vh.id] ?? []).find((d) => d.date === selected.date);
-                              const isAvail = Boolean(hDay && hDay.status !== 'UNAVAILABLE');
+                              const isAvail = Boolean(hDay && !isNonBookableDayStatus(hDay.status) && hDay.available_slots.length > 0);
                               const isChecked = activeExtraHalls.some((eh) => eh.id === vh.id);
                               const isPartner = partner?.id === vh.id;
                               return (
@@ -1655,20 +1964,67 @@ export default function ThreeMonthBookingEngine({
                         </div>
                       </div>
                     )}
+                    {extractBookedWindows(selectedDay).length > 0 && (
+                      <div
+                        role="status"
+                        className="rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-900 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-100"
+                      >
+                        {isAr ? (
+                          <>
+                            تنبيه: هذا اليوم محجوز جزئياً — الفترة{' '}
+                            <span dir="ltr" className="font-mono font-bold">
+                              {extractBookedWindows(selectedDay).join(' ، ')}
+                            </span>{' '}
+                            محجوزة ومقفلة تلقائياً عن التداخل، ويمكنك اختيار فترة متاحة فقط.
+                          </>
+                        ) : (
+                          <>
+                            Booked time slot on this date:{' '}
+                            <span dir="ltr" className="font-mono font-bold">
+                              {extractBookedWindows(selectedDay).join(', ')}
+                            </span>
+                            . Overlapping sessions are locked automatically.
+                          </>
+                        )}
+                      </div>
+                    )}
                     <div>
                       <span className={labelCls}>{t('session')}</span>
                       <div className="flex flex-wrap gap-2">
                         {SESSIONS.map((s) => {
                           const ok = selectedDay.available_slots.includes(s.code);
+                          const isFirmBookedSlot = (selectedDay.booked_slots || []).includes(s.code);
+                          const isHeldSlot = (selectedDay.held_slots || []).includes(s.code);
                           return (
                             <button
                               type="button"
                               key={s.code}
                               disabled={!ok}
                               onClick={() => setSlot(s.code)}
-                              className={`${pill(slot === s.code)} ${ok ? '' : 'cursor-not-allowed opacity-40'}`}
+                              className={`${pill(slot === s.code)} ${
+                                ok
+                                  ? ''
+                                  : isFirmBookedSlot
+                                    ? '!border-rose-300 !bg-rose-100 !text-rose-800 cursor-not-allowed opacity-85 dark:!border-rose-800 dark:!bg-rose-950/60 dark:!text-rose-200'
+                                    : 'cursor-not-allowed opacity-45'
+                              }`}
                             >
-                              {isAr ? s.ar : s.en}
+                              <span>{isAr ? s.ar : s.en}</span>
+                              {!ok && (
+                                <span className="ms-1.5 font-bold">
+                                  {isFirmBookedSlot
+                                    ? isAr
+                                      ? '· محجوز'
+                                      : '· Booked'
+                                    : isHeldSlot
+                                      ? isAr
+                                        ? '· حجز مؤقت'
+                                        : '· Held'
+                                      : isAr
+                                        ? '· غير متاح'
+                                        : '· Unavailable'}
+                                </span>
+                              )}
                             </button>
                           );
                         })}
@@ -2008,20 +2364,22 @@ export default function ThreeMonthBookingEngine({
                     </div>
 
                     <div className="space-y-1 rounded-lg bg-slate-50 p-3 dark:bg-slate-800/60">
-                      {row(t('hallPrice'), money(pricing.hallPrice, currency))}
-                      {row(t('multiplier'), `×${selectedDay.multiplier.toFixed(2)}`)}
-                      {pricing.mergedAddon > 0 && row(t('mergedAddon'), money(pricing.mergedAddon, currency))}
-                      {row(t('cateringTotal'), money(pricing.catering, currency))}
-                      {row(t('addonsTotal'), money(pricing.addons, currency))}
+                      {row(t('hallPrice'), money(pricing.hallPrice, currency), false, true)}
+                      {row(t('multiplier'), `×${selectedDay.multiplier.toFixed(2)}`, false, true)}
+                      {pricing.mergedAddon > 0 && row(t('mergedAddon'), money(pricing.mergedAddon, currency), false, true)}
+                      {row(t('cateringTotal'), money(pricing.catering, currency), false, true)}
+                      {row(t('addonsTotal'), money(pricing.addons, currency), false, true)}
                       {pricing.discount > 0 &&
                         row(
                           `${isAr ? appliedOffer?.title_ar : appliedOffer?.title_en} (-${appliedOffer?.discount_percent}%)`,
-                          `-${money(pricing.discount, currency)}`
+                          `-${money(pricing.discount, currency)}`,
+                          false,
+                          true
                         )}
-                      {row(t('subtotal'), money(pricing.subtotal, currency))}
-                      {row(`${t('tax')} (${taxRate}%)`, money(pricing.tax, currency))}
-                      {row(t('total'), money(pricing.total, currency), true)}
-                      {row(t('deposit'), money(securityDeposit, currency))}
+                      {row(t('subtotal'), money(pricing.subtotal, currency), false, true)}
+                      {row(`${t('tax')} (${taxRate}%)`, money(pricing.tax, currency), false, true)}
+                      {row(t('total'), money(pricing.total, currency), true, true)}
+                      {row(t('deposit'), money(securityDeposit, currency), false, true)}
                     </div>
                   </div>
                 )}
@@ -2415,7 +2773,7 @@ export default function ThreeMonthBookingEngine({
                       </div>
                     )}
                     <div className="space-y-1 rounded-lg bg-slate-50 p-3 dark:bg-slate-800/60">
-                      {row(t('total'), money(pricing.total, currency), true)}
+                      {row(t('total'), money(pricing.total, currency), true, true)}
                     </div>
                   </div>
                 )}

@@ -8,5 +8,8 @@
     "workbench.editor.enablePreviewFromQuickOpen": true,
     "workbench.editor.highlightModifiedTabs": true,
     "workbench.editor.enablePreview": true,
-    "workbench.editor.decorations.colors": false
+    "workbench.editor.decorations.colors": false,
+    "css.customData": [
+        ".vscode/tailwind.css-data.json"
+    ]
 }

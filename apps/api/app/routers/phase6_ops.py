@@ -206,6 +206,29 @@ async def export_contract_pdf(
     )
 
 
+@router.get("/exports/passes/{pass_id}/pdf")
+async def export_gate_pass_pdf(
+    pass_id: uuid.UUID,
+    locale: str = Query(default="ar", pattern="^(ar|en)$"),
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    if not auth.tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    gp = (
+        await db.execute(select(GatePass).where(GatePass.id == pass_id, GatePass.tenant_id == auth.tenant_id))
+    ).scalar_one_or_none()
+    if not gp:
+        raise HTTPException(status_code=404, detail="Gate pass not found")
+    await verify_event_access(db, auth, gp.event_id)
+    pdf_bytes = await ImportExportService.render_gate_pass_pdf(db, auth.tenant_id, pass_id, locale)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="gate-pass-{pass_id}-{locale}.pdf"'},
+    )
+
+
 @router.get("/exports/events/{event_id}/deposit-settlement.pdf")
 async def export_deposit_settlement_pdf(
     event_id: uuid.UUID,

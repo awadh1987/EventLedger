@@ -10,14 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.accounting import Invoice
 from app.models.base import RecordLifecycle
-from app.models.events import Event, EventStatus
+from app.models.events import Event, EventStatus, HOLD_EVENT_STATUSES
 from app.models.tenant import Tenant
 from app.models.venue import Hall, PricingRule
 from app.services.hold_policy_service import filter_active_blocking_events
 
 
 class AvailabilityService:
-    BLOCKING_STATUSES = [EventStatus.HOLD_48H, EventStatus.CONTRACT_PENDING, EventStatus.CONFIRMED]
+    BLOCKING_STATUSES = [*HOLD_EVENT_STATUSES, EventStatus.CONTRACT_PENDING, EventStatus.CONFIRMED]
     MAX_BOOKING_HORIZON_MONTHS = 60
 
     @staticmethod

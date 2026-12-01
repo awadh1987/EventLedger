@@ -403,3 +403,47 @@ class PublicAgendaService:
                 "public_agenda_requires_approval"
             ]
         return out
+
+    @staticmethod
+    def build_ics_calendar_bytes(
+        *,
+        uid: str,
+        summary: str,
+        start_time: datetime,
+        end_time: datetime,
+        location: str = "",
+        description: str = "",
+    ) -> bytes:
+        """Build a privacy-safe RFC-5545 .ics calendar payload."""
+        def _esc(val: str) -> str:
+            return (
+                (val or "")
+                .replace("\\", "\\\\")
+                .replace(";", "\\;")
+                .replace(",", "\\,")
+                .replace("\r\n", "\\n")
+                .replace("\n", "\\n")
+            )
+
+        dt_stamp = utcnow().strftime("%Y%m%dT%H%M%SZ")
+        dt_start = start_time.strftime("%Y%m%dT%H%M%S")
+        dt_end = end_time.strftime("%Y%m%dT%H%M%S")
+        lines = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//EventLedger//Calendar//EN",
+            "CALSCALE:GREGORIAN",
+            "METHOD:PUBLISH",
+            "BEGIN:VEVENT",
+            f"UID:{_esc(uid)}@eventledger.local",
+            f"DTSTAMP:{dt_stamp}",
+            f"DTSTART:{dt_start}",
+            f"DTEND:{dt_end}",
+            f"SUMMARY:{_esc(summary)}",
+            f"LOCATION:{_esc(location)}",
+            f"DESCRIPTION:{_esc(description)}",
+            "STATUS:CONFIRMED",
+            "END:VEVENT",
+            "END:VCALENDAR",
+        ]
+        return ("\r\n".join(lines) + "\r\n").encode("utf-8")

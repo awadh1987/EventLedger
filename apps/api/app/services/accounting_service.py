@@ -27,7 +27,7 @@ from app.models.accounting import (
     default_normal_balance,
 )
 from app.models.base import RecordLifecycle, utcnow
-from app.models.events import AuditLog, Event, EventStatus
+from app.models.events import AuditLog, Event, EventStatus, is_hold_status
 from app.models.users import User
 from app.services.comms_service import CommsService
 
@@ -516,7 +516,7 @@ class DoubleEntryService:
             elif total_paid > Decimal("0.00"):
                 invoice.status = InvoiceStatus.PARTIALLY_PAID
 
-            if ev_obj and ev_obj.status == EventStatus.HOLD_48H:
+            if ev_obj and is_hold_status(ev_obj.status):
                 ev_obj.status = EventStatus.CONFIRMED
 
         db.add(

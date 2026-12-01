@@ -9,6 +9,9 @@ import { AuthProvider } from '@/components/providers/auth-provider';
 import { LocaleDirSync } from '@/components/providers/locale-dir-sync';
 import { NavigationHistoryProvider } from '@/components/navigation/NavigationHistoryProvider';
 import { WorkspaceSidebar } from '@/components/layout/WorkspaceSidebar';
+import { AgentDockProvider } from '@/components/agent/AgentDockProvider';
+import { AgentFloatingTrigger } from '@/components/agent/AgentFloatingTrigger';
+import { AgentWorkspaceDrawer } from '@/components/agent/AgentWorkspaceDrawer';
 
 export function generateStaticParams() {
   return [{ locale: 'ar' }, { locale: 'en' }];
@@ -31,9 +34,13 @@ export default function LocaleLayout({
         <ThemeBrandingProvider>
           <AuthProvider>
             <NavigationHistoryProvider>
-              <WorkspaceSidebar locale={locale}>{children}</WorkspaceSidebar>
-              <SessionKeepaliveModal />
-              <GlobalActionProgressModal />
+              <AgentDockProvider locale={locale}>
+                <WorkspaceSidebar locale={locale}>{children}</WorkspaceSidebar>
+                <AgentFloatingTrigger locale={locale} />
+                <AgentWorkspaceDrawer locale={locale} />
+                <SessionKeepaliveModal />
+                <GlobalActionProgressModal />
+              </AgentDockProvider>
             </NavigationHistoryProvider>
           </AuthProvider>
         </ThemeBrandingProvider>

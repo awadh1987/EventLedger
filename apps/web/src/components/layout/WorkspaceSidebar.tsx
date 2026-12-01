@@ -12,6 +12,7 @@ import {
   ChevronRight,
   ClipboardCheck,
   Clock,
+  Database,
   Film,
   FileText,
   Globe,
@@ -193,6 +194,7 @@ export function WorkspaceSidebar({
             { key: 'admin-gov', href: `/${locale}/admin?tab=GOVERNANCE`, tabParam: 'GOVERNANCE', labelAr: 'اعتمادات الحوكمة', labelEn: 'Governance Queue', icon: ShieldCheck },
             { key: 'admin-users', href: `/${locale}/admin?tab=USERS`, tabParam: 'USERS', labelAr: 'مستخدمو المنصة', labelEn: 'Platform Users', icon: Users },
             { key: 'admin-payments', href: `/${locale}/admin?tab=PAYMENTS`, tabParam: 'PAYMENTS', labelAr: 'طرق الدفع وفوترة المنصة', labelEn: 'Platform Payments & Billing', icon: Wallet },
+            { key: 'admin-backups', href: `/${locale}/admin?tab=BACKUPS`, tabParam: 'BACKUPS', labelAr: 'النسخ الاحتياطي والتعافي', labelEn: 'Backups & Recovery', icon: Database },
           ],
         },
         {
@@ -298,6 +300,7 @@ export function WorkspaceSidebar({
           { key: 'e-branding', href: tenantPath(locale, effectiveSlug, '/erp/settings/branding'), labelAr: 'استوديو الهوية والثيمات والـ GPS', labelEn: 'Branding, Themes & GPS', icon: Palette },
           { key: 'e-media', href: tenantPath(locale, effectiveSlug, '/erp/settings/media'), labelAr: 'معرض الصور والفيديو', labelEn: 'Media & Gallery', icon: SlidersHorizontal },
           { key: 'e-agenda', href: tenantPath(locale, effectiveSlug, '/erp/settings/agenda'), labelAr: 'الأجندة العامة والخصوصية', labelEn: 'Public Agenda & Privacy', icon: Globe },
+          { key: 'e-backups', href: tenantPath(locale, effectiveSlug, '/erp/settings/backups'), labelAr: 'النسخ الاحتياطي والاستعادة', labelEn: 'Backups & Restore', icon: Database },
           { key: 'e-lookups', href: tenantPath(locale, effectiveSlug, '/erp/settings/lookups'), labelAr: 'القوائم المرجعية', labelEn: 'System Lookups', icon: ListChecks },
           { key: 'e-profile', href: tenantPath(locale, effectiveSlug, '/erp/settings/profile'), labelAr: 'ملفي الشخصي والأمان', labelEn: 'My Profile & Security', icon: UserCog },
         ],
@@ -566,8 +569,22 @@ export function WorkspaceSidebar({
         })}
       </nav>
 
-      {/* Anchored Non-Scrolling Bottom Controls: Sign Out & Collapse Toggle */}
+      {/* Anchored Non-Scrolling Bottom Controls: Platform Link, Sign Out & Collapse Toggle */}
       <div className="shrink-0 space-y-2 border-t border-slate-200/80 bg-white/95 p-3 dark:border-slate-800 dark:bg-slate-950/95">
+        {workspaceScope !== 'ADMIN' && (
+          <Link
+            href={`/${locale}`}
+            onClick={() => setMobileDrawerOpen(false)}
+            title={collapsed ? tr('منصة إيفنت ليدجر الرئيسية (EventLedger)', 'EventLedger SaaS Platform') : undefined}
+            className={`flex min-h-[36px] w-full items-center gap-2 rounded-lg border border-[var(--brand-primary,#D4AF37)]/40 bg-[var(--brand-primary,#D4AF37)]/10 px-2.5 text-xs font-bold text-[#9A7B16] transition hover:border-[var(--brand-primary,#D4AF37)] hover:bg-[var(--brand-primary,#D4AF37)]/20 dark:text-[#D4AF37] ${
+              collapsed ? 'justify-center' : ''
+            }`}
+          >
+            <Sparkles className="h-4 w-4 shrink-0" />
+            {!collapsed && <span className="truncate">{tr('منصة إيفنت ليدجر', 'EventLedger')}</span>}
+          </Link>
+        )}
+
         <button
           type="button"
           onClick={() => {

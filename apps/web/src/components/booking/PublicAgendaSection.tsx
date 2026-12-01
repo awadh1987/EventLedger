@@ -2,9 +2,10 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { CalendarDays, Clock, Globe, Loader2, MapPin, ShieldCheck, Sparkles } from 'lucide-react';
+import { CalendarDays, CalendarPlus, Clock, Globe, Loader2, MapPin, ShieldCheck, Sparkles } from 'lucide-react';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, localizedVenueCity, localizedVenueName, tenantPath } from '@/lib/api';
+import { downloadCalendarIcs } from '@/lib/ics';
 import type { PublicAgendaItem } from '@/lib/types';
 
 interface AgendaPayload {
@@ -335,6 +336,23 @@ export function PublicAgendaSection({
                                 {cityLabel ? ` · ${cityLabel}` : ''}
                               </span>
                             </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                downloadCalendarIcs(`event-${datePart}`, {
+                                  uid: `agenda-${item.id}`,
+                                  summary: `${primaryLabel} — ${hallLabel}`,
+                                  startTimeIso: item.start_time,
+                                  endTimeIso: item.end_time,
+                                  location: [venueLabel, hallLabel, cityLabel].filter(Boolean).join(' · '),
+                                  description: `${catLabel} · ${venueLabel}`,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--brand-primary,#D4AF37)]/40 bg-[var(--brand-primary,#D4AF37)]/10 px-2.5 py-1 text-[10px] font-bold text-[#9A7B16] transition hover:bg-[var(--brand-primary,#D4AF37)]/20 dark:text-[#D4AF37]"
+                            >
+                              <CalendarPlus className="h-3 w-3" />
+                              <span>{tr('إضافة للتقويم (.ics)', 'Add to Calendar (.ics)')}</span>
+                            </button>
                           </div>
                         </div>
                       );

@@ -869,8 +869,16 @@ export default function TenantVenueStorefrontPage() {
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
             <div className="flex flex-wrap items-center gap-2">
               <span>{tenantName} ·</span>
+              <Link
+                href={`/${locale}`}
+                className="inline-flex items-center gap-1 font-bold text-[var(--brand-primary,#D4AF37)] hover:underline"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{tr('إيفنت ليدجر — الرئيسية والباقات', 'EventLedger Platform & Plans')}</span>
+              </Link>
+              <span>·</span>
               <Link href={`/${locale}/saas-portal`} className="font-semibold hover:text-[var(--brand-primary,#D4AF37)] hover:underline">
-                EventLedger SaaS
+                {tr('تسجيل منشأة جديدة', 'EventLedger SaaS Onboarding')}
               </Link>
             </div>
             <Link href={tenantPath(locale, effectiveSlug, '/staff-login')} className="font-semibold text-[var(--brand-primary,#D4AF37)] hover:underline">
