@@ -276,6 +276,7 @@ class AgentVoiceService:
             {
                 "assistant_message": voice_turn["assistant_message"],
                 "clauses_count": len(voice_turn.get("voice_clauses") or []),
+                "suggested_prompts": voice_turn.get("suggested_prompts") or [],
             },
         )
 

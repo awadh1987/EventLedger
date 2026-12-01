@@ -721,7 +721,7 @@ export function UserProfileSettingsPanel({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <SpotlightHeading as="h2" className="flex items-center gap-2 text-base sm:text-lg">
                 <Sparkles className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
-                <span>{tr('المساعد الذكي وأيقونة الوصول السريع', 'AI Assistant & Launcher Visibility')}</span>
+                <span>{tr('مساعد القاعة الذكي وأيقونة الوصول السريع', 'Smart Hall Assistant & Launcher Visibility')}</span>
               </SpotlightHeading>
               <span
                 className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${
@@ -757,8 +757,8 @@ export function UserProfileSettingsPanel({
                 <Eye className="h-4 w-4" />
                 <span>
                   {isLauncherHidden
-                    ? tr('إظهار وفتح المساعد الذكي', 'Show & Open AI Assistant')
-                    : tr('فتح المساعد الذكي الآن', 'Open AI Assistant Now')}
+                    ? tr('إظهار وفتح مساعد القاعة الذكي', 'Show & Open Smart Hall Assistant')
+                    : tr('فتح مساعد القاعة الذكي الآن', 'Open Smart Hall Assistant Now')}
                 </span>
               </button>
 

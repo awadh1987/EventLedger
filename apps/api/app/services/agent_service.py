@@ -450,6 +450,202 @@ def _is_tool_authorized(auth: AuthContext, tool_name: str) -> bool:
     return False
 
 
+_STAFF_ROLE_LABELS: dict[StaffRole, tuple[str, str]] = {
+    StaffRole.OWNER: ("المالك", "Owner"),
+    StaffRole.ADMIN: ("مدير النظام", "Admin"),
+    StaffRole.SALES_MANAGER: ("مدير المبيعات", "Sales Manager"),
+    StaffRole.SALES_REP: ("المبيعات", "Sales"),
+    StaffRole.SALES: ("المبيعات", "Sales"),
+    StaffRole.OPS_MANAGER: ("مدير التشغيل", "Operations Manager"),
+    StaffRole.FINANCE: ("المالية", "Finance"),
+    StaffRole.HEAD_CHEF: ("الشيف التنفيذي", "Head Chef"),
+    StaffRole.SECURITY: ("بوابة الأمن", "Security Gate"),
+}
+
+
+def _localized_role_label(staff_role: Optional[StaffRole], locale: str) -> str:
+    if staff_role and staff_role in _STAFF_ROLE_LABELS:
+        ar_lbl, en_lbl = _STAFF_ROLE_LABELS[staff_role]
+        return ar_lbl if locale == "ar" else en_lbl
+    return "فريق القاعة" if locale == "ar" else "Staff"
+
+
+def _assistant_display_name(locale: str) -> str:
+    return "مساعد القاعة الذكي" if locale == "ar" else "Smart Hall Assistant"
+
+
+def _first_name(full_name: Optional[str]) -> str:
+    clean = redact_agent_text((full_name or "").strip())
+    if not clean:
+        return ""
+    return clean.split()[0][:40]
+
+
+_ARABIC_INTENT_TRANS = str.maketrans("أإآٱىة", "اااايه")
+
+
+def _normalize_intent_text(text: str) -> str:
+    no_tashkeel = re.sub(r"[\u064b-\u065f\u0670]", "", text or "")
+    return re.sub(r"\s+", " ", no_tashkeel.translate(_ARABIC_INTENT_TRANS)).strip().lower()
+
+
+def _build_suggested_prompts(
+    auth: AuthContext,
+    realm: str,
+    *,
+    context_intent: Optional[str] = None,
+    active_tool: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Build interactive follow-up chips strictly filtered to authorized tools."""
+    candidates: list[dict[str, Any]] = []
+
+    overview_chip = {
+        "label_ar": "نبذة عن النظام",
+        "label_en": "About System",
+        "prompt_ar": "تحدثني قليلاً عن هذا النظام وما يمكنك فعله",
+        "prompt_en": "Tell me about this system and what you can do",
+        "tool_name": None,
+        "mutating": False,
+    }
+
+    if realm == "PLATFORM":
+        candidates.extend(
+            [
+                {
+                    "label_ar": "صحة المنشآت",
+                    "label_en": "Tenant Health",
+                    "prompt_ar": "اعرض ملخص صحة المنشآت والاشتراكات",
+                    "prompt_en": "Show platform tenant health summary",
+                    "tool_name": "platform_tenant_health_summary",
+                    "mutating": False,
+                },
+                {
+                    "label_ar": "الباقات والأسعار",
+                    "label_en": "Plans & Pricing",
+                    "prompt_ar": "اعرض باقات وأسعار المنصة",
+                    "prompt_en": "Show SaaS tier pricing & quotas",
+                    "tool_name": "platform_tier_catalog_lookup",
+                    "mutating": False,
+                },
+                {
+                    "label_ar": "النسخ الاحتياطي",
+                    "label_en": "Backup Status",
+                    "prompt_ar": "ما هي حالة النسخ الاحتياطي للمنصة؟",
+                    "prompt_en": "Check platform backup and purge status",
+                    "tool_name": "platform_backup_status",
+                    "mutating": False,
+                },
+            ]
+        )
+    elif realm == "STAFF":
+        if auth.staff_role == StaffRole.SECURITY:
+            candidates.append(
+                {
+                    "label_ar": "ماسح البوابة المباشر",
+                    "label_en": "Open Gate Camera",
+                    "prompt_ar": "فحص تصريح البوابة بالكاميرا",
+                    "prompt_en": "Scan gate QR pass with live camera",
+                    "tool_name": "verify_gate_pass_clearance",
+                    "mutating": False,
+                }
+            )
+        candidates.extend(
+            [
+                {
+                    "label_ar": "إيجاز اليوم والحجوزات",
+                    "label_en": "Daily Ops & Holds",
+                    "prompt_ar": "أعطني إيجاز التشغيل اليومي والحجوزات المؤقتة",
+                    "prompt_en": "Give me today's operations and holds briefing",
+                    "tool_name": "daily_ops_and_hold_briefing",
+                    "mutating": False,
+                },
+                {
+                    "label_ar": "القاعات والأسعار",
+                    "label_en": "Halls & Pricing",
+                    "prompt_ar": "افحص القاعات المتاحة لفترات المقيل والزفة",
+                    "prompt_en": "Check hall availability and Maqil/Zaffa pricing",
+                    "tool_name": "check_hall_availability_and_pairing",
+                    "mutating": False,
+                },
+                {
+                    "label_ar": "الملخص المالي",
+                    "label_en": "Financial Summary",
+                    "prompt_ar": "أعطني الملخص المالي والأرباح والتأمينات",
+                    "prompt_en": "Show financial revenue and security deposit summary",
+                    "tool_name": "financial_pnl_and_deposit_summary",
+                    "mutating": False,
+                },
+            ]
+        )
+        if auth.staff_role != StaffRole.SECURITY:
+            candidates.append(
+                {
+                    "label_ar": "ماسح البوابة المباشر",
+                    "label_en": "Open Gate Camera",
+                    "prompt_ar": "فحص تصريح البوابة بالكاميرا",
+                    "prompt_en": "Scan gate QR pass with live camera",
+                    "tool_name": "verify_gate_pass_clearance",
+                    "mutating": False,
+                }
+            )
+        candidates.append(
+            {
+                "label_ar": "قراءة إيصال أو ملف",
+                "label_en": "Scan Receipt / File",
+                "prompt_ar": "كيف أرفع إيصال حوالة أو ملف ضيوف لقراءته؟",
+                "prompt_en": "How can I scan a payment receipt or import a file?",
+                "tool_name": None,
+                "mutating": False,
+            }
+        )
+    else:
+        candidates.extend(
+            [
+                {
+                    "label_ar": "فعالياتي والدفعات",
+                    "label_en": "My Events & Milestones",
+                    "prompt_ar": "اعرض ملخص فعالياتي والدفعات والمواعيد",
+                    "prompt_en": "Show my events, contracts, and payment milestones",
+                    "tool_name": "my_events_and_milestones_summary",
+                    "mutating": False,
+                },
+                {
+                    "label_ar": "القاعات والموقع GPS",
+                    "label_en": "Halls & GPS Map",
+                    "prompt_ar": "أرني معلومات القاعات وخريطة الموقع GPS",
+                    "prompt_en": "Show venue halls and GPS map directions",
+                    "tool_name": "venue_halls_and_gps_guide",
+                    "mutating": False,
+                },
+                {
+                    "label_ar": "إرسال ملاحظة أو إيصال",
+                    "label_en": "Send Note / Receipt",
+                    "prompt_ar": "كيف أرسل ملاحظة لإدارة القاعة أو أرفع إيصال الدفع؟",
+                    "prompt_en": "How can I send a note or upload a receipt to the venue?",
+                    "tool_name": None,
+                    "mutating": False,
+                },
+            ]
+        )
+
+    if context_intent != "SYSTEM_OVERVIEW":
+        insert_idx = 2 if len(candidates) >= 2 else len(candidates)
+        candidates.insert(insert_idx, overview_chip)
+
+    filtered: list[dict[str, Any]] = []
+    for c in candidates:
+        tname = c.get("tool_name")
+        if tname:
+            if not _is_tool_authorized(auth, str(tname)):
+                continue
+            if active_tool and str(tname) == active_tool and str(tname) != "verify_gate_pass_clearance":
+                continue
+        filtered.append(c)
+        if len(filtered) >= 4:
+            break
+    return filtered
+
+
 def _allowed_tools_for_auth(auth: AuthContext) -> list[dict[str, Any]]:
     out = []
     for name, meta in TOOL_METADATA.items():
@@ -553,27 +749,50 @@ class AgentService:
         venue_en = _localized_tenant_name(tenant.name, "en") if tenant else "EventLedger"
 
         if identity_mode == AgentIdentityMode.PLATFORM_STRATEGIST.value:
-            persona_title_ar = "مساعد المنصة السيادي (EventLedger Platform Strategist)"
-            persona_title_en = "EventLedger Platform Strategist & Governance Co-Pilot"
-            greeting_ar = f"أهلاً {auth.user.full_name}، أعمل معك الآن بصفة مستشار المنصة السيادي لتحليل المنشآت والحوكمة والنسخ الاحتياطي."
-            greeting_en = f"Welcome {auth.user.full_name}. Active identity: EventLedger Platform Strategist for cross-tenant analytics, governance, and DR."
+            persona_title_ar = "مساعد القاعة الذكي — مستشار المنصة السيادي (EventLedger)"
+            persona_title_en = "Smart Hall Assistant — Platform Strategist (EventLedger)"
+            greeting_ar = (
+                f"أهلاً {auth.user.full_name}، أنا مساعد القاعة الذكي على مستوى المنصة لمراقبة صحة المنشآت والحوكمة والنسخ الاحتياطي."
+            )
+            greeting_en = (
+                f"Welcome {auth.user.full_name}. I am your Smart Hall Assistant (Platform Strategist) for cross-tenant analytics, governance, and backups."
+            )
         elif identity_mode == AgentIdentityMode.TENANT_COWORKER.value:
-            role_label = (auth.staff_role.value if auth.staff_role else "STAFF")
+            role_ar = _localized_role_label(auth.staff_role, "ar")
+            role_en = _localized_role_label(auth.staff_role, "en")
             if auth.staff_role == StaffRole.SECURITY:
-                persona_title_ar = f"مساعد أمن البوابة والتحقق الصوتي — {venue_ar}"
-                persona_title_en = f"Security Gate Clearance & Voice Officer — {venue_en}"
-                greeting_ar = f"أهلاً {auth.user.full_name}، أنا مرافقك الأمني في بوابة {venue_ar} لفحص تصاريح QR والتحقق الصوتي من دخول الضيوف."
-                greeting_en = f"Hello {auth.user.full_name}. Active Security Gate Coworker for {venue_en} for QR pass verification and spoken entry clearance."
+                persona_title_ar = f"مساعد القاعة الذكي — {venue_ar} (بوابة الأمن)"
+                persona_title_en = f"Smart Hall Assistant — {venue_en} (Security Gate)"
+                greeting_ar = (
+                    f"أهلاً {auth.user.full_name}، أنا مساعد القاعة الذكي لبوابة {venue_ar}. "
+                    f"يمكنك مسح تصاريح QR مباشرة بالكاميرا للتحقق الفوري والنطق الصوتي."
+                )
+                greeting_en = (
+                    f"Hello {auth.user.full_name}, I am your Smart Hall Assistant at {venue_en} Security Gate. "
+                    f"Scan guest QR passes with the live camera for instant verification and spoken clearance."
+                )
             else:
-                persona_title_ar = f"المساعد التشغيلي للقاعة — {venue_ar} ({role_label})"
-                persona_title_en = f"Venue Operations Coworker — {venue_en} ({role_label})"
-                greeting_ar = f"أهلاً {auth.user.full_name}، أنا زميلك التشغيلي في {venue_ar}؛ جاهز لمتابعة القاعات والحجوزات المؤقتة والمالية ضمن صلاحياتك."
-                greeting_en = f"Hello {auth.user.full_name}. Active coworker for {venue_en} ({role_label}), scoped strictly to your workspace permissions."
+                persona_title_ar = f"مساعد القاعة الذكي — {venue_ar} ({role_ar})"
+                persona_title_en = f"Smart Hall Assistant — {venue_en} ({role_en})"
+                greeting_ar = (
+                    f"أهلاً {auth.user.full_name}، أنا مساعد القاعة الذكي في {venue_ar} ({role_ar}). "
+                    f"يسعدني مساعدتك في متابعة القاعات والحجوزات والتشغيل أو قراءة الإيصالات والملفات ضمن صلاحياتك."
+                )
+                greeting_en = (
+                    f"Hello {auth.user.full_name}, I am your Smart Hall Assistant for {venue_en} ({role_en}). "
+                    f"Ask me about halls, provisional holds, operations, or upload receipts and files within your role permissions."
+                )
         else:
-            persona_title_ar = f"مرافق الضيافة والفعاليات — {venue_ar}"
-            persona_title_en = f"Client Hospitality Concierge — {venue_en}"
-            greeting_ar = f"مرحباً بك {auth.user.full_name} في {venue_ar}، يسعدني مساعدتك في متابعة فعاليتك والدفعات وموقع القاعة."
-            greeting_en = f"Welcome {auth.user.full_name} to {venue_en}. I am your Event Concierge for milestones, schedules, and venue guidance."
+            persona_title_ar = f"مساعد القاعة الذكي — {venue_ar} (بوابة العميل)"
+            persona_title_en = f"Smart Hall Assistant — {venue_en} (Client Concierge)"
+            greeting_ar = (
+                f"مرحباً بك {auth.user.full_name} في {venue_ar}! أنا مساعد القاعة الذكي لمتابعة فعاليتك، "
+                f"مواعيد الدفعات، خريطة القاعات GPS، وقوائم الضيوف."
+            )
+            greeting_en = (
+                f"Welcome {auth.user.full_name} to {venue_en}! I am your Smart Hall Assistant for tracking your event, "
+                f"payment milestones, GPS hall directions, and guest coordination."
+            )
 
         return {
             "portal_realm": realm,
@@ -593,6 +812,7 @@ class AgentService:
             "greeting_ar": greeting_ar,
             "greeting_en": greeting_en,
             "allowed_tools": _allowed_tools_for_auth(auth),
+            "suggested_prompts": _build_suggested_prompts(auth, realm),
             "preferences": _serialize_pref(pref),
         }
 
@@ -753,7 +973,7 @@ class AgentService:
     ) -> AgentConversation:
         realm, identity_mode = _identity_for_auth(auth)
         default_title = (
-            "جلسة عمل المساعد الذكي" if locale == "ar" else "AI Coworker Session"
+            "محادثة مع مساعد القاعة الذكي" if locale == "ar" else "Smart Hall Assistant Chat"
         )
         clean_title = redact_agent_text((title or default_title).strip())[:255] or default_title
         conv = AgentConversation(
@@ -2236,65 +2456,429 @@ class AgentService:
     # -----------------------------------------------------------------------
 
     @staticmethod
+    def _classify_conversational_intent(sanitized_text: str) -> Optional[str]:
+        norm = _normalize_intent_text(sanitized_text)
+        if not norm:
+            return "GENERAL_ASSIST"
+        overview_markers = (
+            "تحدثني",
+            "حدثني",
+            "اخبرني عن",
+            "عرفني عن",
+            "عن هذا النظام",
+            "عن النظام",
+            "عن المنصه",
+            "عن البرنامج",
+            "ما هو النظام",
+            "ما هو هذا النظام",
+            "ما هي المنصه",
+            "ما هي هذه المنصه",
+            "ايش هذا النظام",
+            "شو هذا النظام",
+            "كيف يعمل",
+            "شرح النظام",
+            "نبذه عن",
+            "فكره عن",
+            "ما الذي يمكنك",
+            "ماذا يمكنك",
+            "ما هي قدراتك",
+            "ما هي مهامك",
+            "ايش تقدر",
+            "بماذا تساعدني",
+            "كيف تساعدني",
+            "من انت",
+            "عرف بنفسك",
+            "ما اسمك",
+            "tell me about",
+            "about this system",
+            "about the system",
+            "about eventledger",
+            "what is this system",
+            "what is eventledger",
+            "how does this system work",
+            "explain this system",
+            "system overview",
+            "what can you do",
+            "how can you help",
+            "who are you",
+            "what is your name",
+            "your capabilities",
+        )
+        if any(m in norm for m in overview_markers):
+            return "SYSTEM_OVERVIEW"
+
+        howto_media_markers = (
+            "كيف ارفع",
+            "كيف استخدم الكاميرا",
+            "قراءه ايصال",
+            "رفع ايصال",
+            "ملف ضيوف",
+            "ملف اكسل",
+            "how can i scan",
+            "how do i upload",
+            "upload a receipt",
+            "scan a payment receipt",
+            "import a file",
+        )
+        if any(m in norm for m in howto_media_markers):
+            return "HOWTO_MEDIA"
+
+        return None
+
+    @staticmethod
+    def _plan_intent(
+        realm: str,
+        sanitized_text: str,
+        requested_tool: Optional[str],
+    ) -> tuple[Optional[str], bool, str]:
+        """Return (tool_name, is_explicit_request, conversational_intent)."""
+        if requested_tool and requested_tool.strip():
+            return requested_tool.strip(), True, "TOOL"
+
+        low = (sanitized_text or "").lower()
+        norm = _normalize_intent_text(sanitized_text)
+
+        if realm == "STAFF" and _QR_PREF_TOKEN_RE.search(sanitized_text or ""):
+            return "verify_gate_pass_clearance", False, "TOOL"
+
+        conv_intent = AgentService._classify_conversational_intent(sanitized_text)
+        if conv_intent is not None:
+            return None, False, conv_intent
+
+        def _has_any(*terms: str) -> bool:
+            return any((t in low) or (t in norm) for t in terms)
+
+        if realm == "PLATFORM":
+            if _has_any("backup now", "run backup", "نسخه احتياطيه الان", "انشاء نسخه"):
+                return "propose_platform_backup_run", False, "TOOL"
+            if _has_any("override", "quota", "تجاوز", "حصه القاعات"):
+                return "propose_tenant_quota_override", False, "TOOL"
+            if _has_any("backup", "purge", "النسخ الاحتياطي", "7 ايام"):
+                return "platform_backup_status", False, "TOOL"
+            if _has_any("tier", "pricing", "plan", "باقه", "الباقات", "اسعار"):
+                return "platform_tier_catalog_lookup", False, "TOOL"
+            if _has_any("health", "tenant", "tenants", "summary", "status", "governance", "subscription", "منشاه", "منشات", "صحه", "الاشتراكات", "الحوكمه", "ملخص", "احصائيات"):
+                return "platform_tenant_health_summary", False, "TOOL"
+
+        elif realm == "STAFF":
+            if _has_any("confirm checkin", "confirm check-in", "log gate entry", "تاكيد الدخول", "تسجيل دخول الضيف"):
+                return "confirm_gate_pass_checkin", False, "TOOL"
+            if (
+                "qr-" in low
+                or _has_any("gate pass", "clearance", "verify pass", "scan qr", "check-in", "تصريح البوابه", "فحص تصريح", "فحص التصريح", "التصريح", "بوابه الامن")
+            ):
+                return "verify_gate_pass_clearance", False, "TOOL"
+            if _has_any("release hold", "cancel hold", "تحرير الحجز", "الغاء الحجز المؤقت"):
+                return "release_provisional_hold", False, "TOOL"
+            if _has_any("extend hold", "تمديد الحجز", "تمديد المهله"):
+                return "extend_provisional_hold", False, "TOOL"
+            if _has_any("beo", "امر التشغيل", "ملاحظه تشغيل", "تحديث التشغيل"):
+                return "update_event_beo_note", False, "TOOL"
+            if _has_any("send reminder", "ارسل تذكير", "واتساب للعميل"):
+                return "send_client_followup_reminder", False, "TOOL"
+            if _has_any("p&l", "pnl", "revenue", "finance", "financial", "deposit", "deposits", "ارباح", "الماليه", "المالي", "الفواتير", "التامين", "التامينات", "عربون"):
+                return "financial_pnl_and_deposit_summary", False, "TOOL"
+            if _has_any("hall", "halls", "availability", "pair", "pairing", "قاعه", "قاعات", "القاعات", "مقيل", "عصر", "زفه", "سهره", "القاعتين"):
+                return "check_hall_availability_and_pairing", False, "TOOL"
+            if _has_any("briefing", "daily", "ops", "hold", "holds", "upcoming", "confirmed", "bookings", "summary", "ايجاز", "التشغيل اليومي", "الحجوزات", "حجز مؤقت", "المؤقته", "الفعاليات", "جدول اليوم", "مواعيد", "ملخص اليوم"):
+                return "daily_ops_and_hold_briefing", False, "TOOL"
+
+        else:
+            # CLIENT realm
+            if _has_any("agenda", "الاجنده العامه", "اظهار فعاليتي"):
+                return "update_my_event_public_agenda_opt_in", False, "TOOL"
+            if _has_any("request note", "send note", "ملاحظه للاداره", "اطلب من الاداره"):
+                return "submit_client_event_request_note", False, "TOOL"
+            if _has_any("gps", "map", "directions", "location", "موقع", "خريطه", "عنوان", "قاعه", "قاعات", "القاعات"):
+                return "venue_halls_and_gps_guide", False, "TOOL"
+            if _has_any("event", "events", "milestone", "milestones", "payment", "payments", "invoice", "contract", "booking", "schedule", "فعاليتي", "فعالياتي", "حجزي", "دفعات", "الدفعات", "المواعيد", "الفاتوره", "العقد", "ملخص"):
+                return "my_events_and_milestones_summary", False, "TOOL"
+
+        greeting_markers = (
+            "مرحبا",
+            "اهلا",
+            "يا هلا",
+            "هلا",
+            "حياك",
+            "السلام عليكم",
+            "سلام عليكم",
+            "سلام",
+            "صباح الخير",
+            "صباح النور",
+            "مساء الخير",
+            "مساء النور",
+            "كيف حالك",
+            "كيفك",
+            "اخبارك",
+            "شلونك",
+            "hi",
+            "hello",
+            "hey",
+            "good morning",
+            "good afternoon",
+            "good evening",
+            "how are you",
+            "salam",
+        )
+        if _has_any(*greeting_markers):
+            return None, False, "GREETING"
+
+        gratitude_markers = (
+            "شكرا",
+            "مشكور",
+            "يعطيك العافيه",
+            "تسلم",
+            "ما قصرت",
+            "جزاك الله",
+            "ممتاز",
+            "احسنت",
+            "thanks",
+            "thank you",
+            "thx",
+            "appreciated",
+        )
+        if _has_any(*gratitude_markers):
+            return None, False, "GRATITUDE"
+
+        return None, False, "GENERAL_ASSIST"
+
+    @staticmethod
     def _infer_tool_from_text(
         realm: str,
         sanitized_text: str,
         requested_tool: Optional[str],
     ) -> tuple[Optional[str], bool]:
         """Return (tool_name, is_explicit_request)."""
-        if requested_tool and requested_tool.strip():
-            return requested_tool.strip(), True
-        low = sanitized_text.lower()
-        if realm == "PLATFORM":
-            if any(k in low for k in ("backup now", "run backup", "نسخة احتياطية الآن", "إنشاء نسخة")):
-                return "propose_platform_backup_run", False
-            if any(k in low for k in ("override", "quota", "تجاوز", "حصة القاعات")):
-                return "propose_tenant_quota_override", False
-            if any(k in low for k in ("backup", "purge", "النسخ الاحتياطي", "7 أيام")):
-                return "platform_backup_status", False
-            if any(k in low for k in ("tier", "pricing", "plan", "باقة", "الباقات", "أسعار")):
-                return "platform_tier_catalog_lookup", False
-            return "platform_tenant_health_summary", False
+        tool_name, is_explicit, _ = AgentService._plan_intent(realm, sanitized_text, requested_tool)
+        return tool_name, is_explicit
 
-        if realm == "STAFF":
-            if any(k in low for k in ("confirm checkin", "confirm check-in", "log gate entry", "تأكيد الدخول", "تسجيل دخول الضيف")):
-                return "confirm_gate_pass_checkin", False
-            if (
-                "qr-" in low
-                or any(k in low for k in ("gate pass", "clearance", "verify pass", "scan qr", "check-in", "تصريح البوابة", "فحص تصريح", "فحص التصريح", "التصريح", "بوابة الأمن"))
-            ):
-                return "verify_gate_pass_clearance", False
-            if any(k in low for k in ("release hold", "cancel hold", "تحرير الحجز", "إلغاء الحجز المؤقت")):
-                return "release_provisional_hold", False
-            if any(k in low for k in ("extend hold", "تمديد الحجز", "تمديد المهلة")):
-                return "extend_provisional_hold", False
-            if any(k in low for k in ("beo", "تشغيل", "أمر التشغيل")):
-                return "update_event_beo_note", False
-            if any(k in low for k in ("send reminder", "أرسل تذكير", "واتساب للعميل")):
-                return "send_client_followup_reminder", False
-            if any(k in low for k in ("p&l", "pnl", "revenue", "finance", "deposit", "أرباح", "المالية", "الفواتير", "التأمين", "عربون")):
-                return "financial_pnl_and_deposit_summary", False
-            if any(k in low for k in ("hall", "availability", "pair", "قاعة", "قاعات", "مقيل", "عصر", "زفة", "سهرة", "القاعتين")):
-                return "check_hall_availability_and_pairing", False
-            return "daily_ops_and_hold_briefing", False
+    @staticmethod
+    def _compose_conversational_reply(
+        *,
+        intent: str,
+        locale: str,
+        realm: str,
+        venue_ar: str,
+        venue_en: str,
+        user_name: str,
+        role_label: str,
+        allowed_tool_names: set[str],
+        turn_index: int,
+        prefix: str,
+    ) -> tuple[str, str]:
+        is_ar = locale == "ar"
+        name_suffix_ar = f" {user_name}" if user_name else ""
+        name_suffix_en = f" {user_name}" if user_name else ""
+        assistant_ar = _assistant_display_name("ar")
+        assistant_en = _assistant_display_name("en")
+        variant = turn_index % 2
 
-        # CLIENT realm
-        if any(k in low for k in ("agenda", "الأجندة العامة", "إظهار فعاليتي")):
-            return "update_my_event_public_agenda_opt_in", False
-        if any(k in low for k in ("note", "request", "ملاحظة للإدارة", "اطلب من الإدارة")):
-            return "submit_client_event_request_note", False
-        if any(k in low for k in ("gps", "map", "directions", "location", "موقع", "خريطة", "عنوان", "قاعة")):
-            return "venue_halls_and_gps_guide", False
-        return "my_events_and_milestones_summary", False
+        if intent == "GREETING":
+            if realm == "PLATFORM":
+                screen_ar = (
+                    f"{prefix}أهلاً بك{name_suffix_ar}! أنا {assistant_ar} على مستوى منصة إيفنت ليدجر. "
+                    f"كيف أساعدك اليوم في متابعة المنشآت، باقات الاشتراك، أو حالة النسخ الاحتياطي؟"
+                    if variant == 0
+                    else f"{prefix}مرحباً مجدداً{name_suffix_ar}! أنا معك في {assistant_ar}؛ اختر أحد الإجراءات بالأسفل أو اكتب طلبك حول المنشآت والحوكمة."
+                )
+                spoken_ar = f"أهلاً بك{name_suffix_ar}، أنا {assistant_ar}. كيف يمكنني خدمتك اليوم؟"
+                screen_en = (
+                    f"{prefix}Hello{name_suffix_en}! I am your {assistant_en} for EventLedger platform governance. "
+                    f"How can I help with tenant health, tier quotas, or backup readiness today?"
+                    if variant == 0
+                    else f"{prefix}Welcome back{name_suffix_en}! Pick a quick action below or ask me about platform health and backups."
+                )
+                spoken_en = f"Hello{name_suffix_en}, I am your {assistant_en}. How can I help you today?"
+            elif realm == "CLIENT":
+                screen_ar = (
+                    f"{prefix}أهلاً وسهلاً بك{name_suffix_ar} في {venue_ar}! أنا {assistant_ar}. "
+                    f"يسعدني مساعدتك في متابعة تفاصيل فعاليتك ومواعيد الدفعات، معرفة موقع القاعات GPS، أو رفع إيصال دفع وقائمة الضيوف."
+                    if variant == 0
+                    else f"{prefix}مرحباً بك من جديد{name_suffix_ar} في {venue_ar}! كيف أستطيع خدمتك الآن بخصوص فعاليتك أو قاعاتنا؟"
+                )
+                spoken_ar = f"أهلاً بك{name_suffix_ar} في {venue_ar}، أنا {assistant_ar}. كيف أساعدك اليوم في فعاليتك؟"
+                screen_en = (
+                    f"{prefix}Hello{name_suffix_en} and welcome to {venue_en}! I am your {assistant_en}. "
+                    f"I can help you review your event milestones, find hall GPS directions, or upload a receipt or guest list."
+                    if variant == 0
+                    else f"{prefix}Welcome back{name_suffix_en} to {venue_en}! How can I assist with your event or halls right now?"
+                )
+                spoken_en = f"Welcome{name_suffix_en} to {venue_en}. I am your {assistant_en}; how can I assist today?"
+            else:
+                if "verify_gate_pass_clearance" in allowed_tool_names and "financial_pnl_and_deposit_summary" not in allowed_tool_names:
+                    cap_ar = "فحص تصاريح QR بكاميرا البوابة المباشرة والنطق الصوتي الفوري، أو متابعة الإيجاز اليومي"
+                    cap_en = "scanning guest QR passes with the live gate camera and checking daily gate schedules"
+                elif "financial_pnl_and_deposit_summary" in allowed_tool_names:
+                    cap_ar = "فحص القاعات لفترات المقيل والزفة، إيجاز الحجوزات المؤقتة، الملخص المالي، فحص تصاريح البوابة، وقراءة الإيصالات والملفات"
+                    cap_en = "checking hall Maqil/Zaffa availability, provisional holds, financial summaries, gate QR clearance, and reading receipts or spreadsheets"
+                else:
+                    cap_ar = "فحص القاعات وأسعار المقيل والزفة، متابعة إيجاز اليوم والحجوزات المؤقتة، وقراءة الإيصالات والملفات"
+                    cap_en = "checking hall Maqil/Zaffa availability, daily holds briefings, and reading receipts or guest spreadsheets"
+                screen_ar = (
+                    f"{prefix}أهلاً بك{name_suffix_ar} في {venue_ar}! أنا {assistant_ar} وأعمل معك بصفتك ({role_label}).\n"
+                    f"يمكنني مساعدتك الآن في: {cap_ar}. ماذا تود أن نبدأ به؟"
+                    if variant == 0
+                    else f"{prefix}حياك الله{name_suffix_ar} في {venue_ar}! أنا جاهز في {assistant_ar} ({role_label}) — اختر إحدى البطاقات بالأسفل أو اكتب سؤالك مباشرة."
+                )
+                spoken_ar = f"أهلاً بك{name_suffix_ar} في {venue_ar}، أنا {assistant_ar}. أخبرني بما تحتاج البدء به."
+                screen_en = (
+                    f"{prefix}Hello{name_suffix_en}! Welcome to {venue_en}. I am your {assistant_en} ({role_label}).\n"
+                    f"I can help you with {cap_en}. What would you like to check first?"
+                    if variant == 0
+                    else f"{prefix}Welcome back{name_suffix_en} to {venue_en}! Tap one of the quick suggestions below or tell me what you need."
+                )
+                spoken_en = f"Hello{name_suffix_en}, I am your {assistant_en} at {venue_en}. What would you like to check first?"
+            return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
+
+        if intent == "SYSTEM_OVERVIEW":
+            if variant == 1:
+                screen_ar = (
+                    f"{prefix}تذكير سريع بنظام EventLedger ودور {assistant_ar} معك في {venue_ar}:\n"
+                    f"• يجمع النظام حجز القاعات (فترات المقيل والزفة وحماية الحجوزات المؤقتة)، المالية والمحاسبة بالقيود المزدوجة وإثباتات الدفع المحلية، وأوامر التشغيل BEO وبوابة الأمن QR.\n"
+                    f"• كل عملية هنا معزولة بنطاق منشأتك وصلاحياتك ({role_label})، وأي تعديل مهم يتطلب موافقتك الواضحة أولاً."
+                )
+                spoken_ar = f"يجمع نظام إيفنت ليدجر إدارة القاعات والمالية وأوامر التشغيل وبوابة الأمن، مع الالتزام الكامل بصلاحياتك في {venue_ar}."
+                screen_en = (
+                    f"{prefix}Quick recap of EventLedger and how {assistant_en} works for you at {venue_en}:\n"
+                    f"• Unifies hall scheduling (Maqil/Zaffa sessions & provisional holds), double-entry accounting with local payment proof review, and BEO operations plus live QR gate clearance.\n"
+                    f"• Every answer and action is strictly scoped to your tenant and role ({role_label}), with explicit confirmation before mutating records."
+                )
+                spoken_en = f"EventLedger unifies hall bookings, double-entry finance, operations, and live QR gate verification, strictly scoped to your role."
+                return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
+
+            if realm == "CLIENT":
+                screen_ar = (
+                    f"{prefix}يسعدني تعريفك بالنظام! منصة **EventLedger (إيفنت ليدجر)** مصممة لتسهيل تجربة ضيوف {venue_ar} وإدارة مناسباتهم بشفافية:\n"
+                    f"• متابعة حالة حجزك وجدول دفعاتك وتأكيد الإيصالات (الكريمي، جيب، جوالي، ون كاش).\n"
+                    f"• استعراض القاعات وموقع الخرائط GPS، وإرسال ملاحظاتك أو قوائم الضيوف لإدارة القاعة.\n"
+                    f"وبصفتي **{assistant_ar}**، أساعدك كتابةً وصوتياً في استعراض بيانات فعاليتك ومرفقاتك بأمان وخصوصية تامة."
+                )
+                spoken_ar = (
+                    f"منصة إيفنت ليدجر تمنحك متابعة واضحة لفعاليتك في {venue_ar} من جدول الدفعات حتى موقع القاعات، وأنا {assistant_ar} لمساعدتك صوتياً وكتابياً."
+                )
+                screen_en = (
+                    f"{prefix}Happy to introduce the platform! **EventLedger** helps guests at {venue_en} manage every stage of their event clearly:\n"
+                    f"• Track your booking status, payment milestones, and deposit receipt reviews.\n"
+                    f"• View hall details and GPS directions, upload guest lists, and send requests to the venue team.\n"
+                    f"As your **{assistant_en}**, I help you check schedules, read attachments, and stay informed via text or voice."
+                )
+                spoken_en = (
+                    f"EventLedger gives you clear tracking for your event, payments, and venue directions at {venue_en}. I am your {assistant_en} to help anytime."
+                )
+                return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
+
+            role_caps_ar: list[str] = []
+            role_caps_en: list[str] = []
+            if "daily_ops_and_hold_briefing" in allowed_tool_names:
+                role_caps_ar.append("إيجاز التشغيل اليومي والحجوزات المؤقتة")
+                role_caps_en.append("daily operations & provisional holds briefings")
+            if "check_hall_availability_and_pairing" in allowed_tool_names:
+                role_caps_ar.append("فحص توفر القاعات لفترات المقيل والزفة ودمج القاعات")
+                role_caps_en.append("hall Maqil/Zaffa availability & multi-hall pairing")
+            if "financial_pnl_and_deposit_summary" in allowed_tool_names:
+                role_caps_ar.append("الملخص المالي والفواتير والتأمينات")
+                role_caps_en.append("financial P&L, collections, and security deposits")
+            if "verify_gate_pass_clearance" in allowed_tool_names:
+                role_caps_ar.append("فحص تصاريح البوابة بالكاميرا المباشرة مع النطق الصوتي")
+                role_caps_en.append("live camera QR gate pass verification & spoken entry clearance")
+            if "platform_tenant_health_summary" in allowed_tool_names:
+                role_caps_ar.append("مراقبة صحة المنشآت والباقات والنسخ الاحتياطي")
+                role_caps_en.append("tenant health analytics, SaaS plans, and backups")
+
+            caps_line_ar = "، ".join(role_caps_ar) if role_caps_ar else "استعراض البيانات المعتمدة لحسابك"
+            caps_line_en = ", ".join(role_caps_en) if role_caps_en else "reviewing workspace information within your role"
+
+            venue_scope_ar = venue_ar if realm != "PLATFORM" else "منصة إيفنت ليدجر"
+            venue_scope_en = venue_en if realm != "PLATFORM" else "EventLedger Platform"
+            screen_ar = (
+                f"{prefix}أهلاً بك! أنا **{assistant_ar}** داخل منصة **EventLedger (إيفنت ليدجر)** — نظام متكامل لإدارة قاعات الأفراح والمؤتمرات والفعاليات.\n"
+                f"• **إدارة القاعات والحجوزات:** تنظيم التقويم، فترات المقيل والزفة، دمج القاعات المتجاورة، وحماية الحجوزات المؤقتة من التعارض.\n"
+                f"• **المالية والمدفوعات المحلية:** دفتر يومية مزدوج القيد، ومراجعة حزم وإيصالات التحويل (الكريمي، جيب، جوالي، ون كاش) بعملات YER / SAR / USD.\n"
+                f"• **التشغيل وبوابة الأمن:** أوامر التشغيل (BEO)، وبوابة فحص QR بالكاميرا المباشرة مع النطق الصوتي والعمل دون اتصال.\n"
+                f"• **دوري معك ({role_label} في {venue_scope_ar}):** {caps_line_ar}، بالإضافة إلى قراءة الإيصالات والملفات (OCR/Excel) بشرط تأكيدك قبل أي تعديل."
+            )
+            spoken_ar = (
+                f"أنا {assistant_ar} في منصة إيفنت ليدجر لإدارة القاعات والفعاليات، من الحجوزات والمالية حتى التشغيل وبوابة الأمن. "
+                f"ضمن صلاحياتك الحالية كـ {role_label} أستطيع مساعدتك في {caps_line_ar}."
+            )
+            screen_en = (
+                f"{prefix}Hello! I am the **{assistant_en}** in **EventLedger**, a complete operating system for event venues and hospitality halls.\n"
+                f"• **Halls & Bookings:** Manages schedules, afternoon Maqil & evening Zaffa sessions, adjacent hall pairing, and provisional hold expiration.\n"
+                f"• **Accounting & Local Payments:** Double-entry ledger and payment proof workflows (Kuraimi, Jaib, Jawali, OneCash) across YER, SAR, and USD.\n"
+                f"• **Operations & Security Gate:** Event BEO coordination plus live camera QR clearance with spoken entry verification and offline support.\n"
+                f"• **Your Scope ({role_label} at {venue_scope_en}):** {caps_line_en}, plus OCR receipt & spreadsheet extraction with manual confirmation before any change."
+            )
+            spoken_en = (
+                f"I am the {assistant_en} on EventLedger, an end-to-end platform for venue bookings, double-entry accounting, BEO operations, and live QR security clearance. "
+                f"Within your {role_label} role, I can assist with {caps_line_en}."
+            )
+            return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
+
+        if intent == "HOWTO_MEDIA":
+            screen_ar = (
+                f"{prefix}بكل سهولة! من شريط الإدخال أسفل النافذة يمكنك:\n"
+                f"• الضغط على أيقونة **الكاميرا (OCR)** لالتقاط أو اختيار صورة إيصال (الكريمي/جيب/جوالي) لقراءة البيانات وتجهيز مسودة الاعتماد.\n"
+                f"• الضغط على أيقونة **المرفق (📎)** لرفع ملف PDF أو Excel أو CSV أو Word لقائمة ضيوف أو أصناف مخزون أو ملاحظات BEO.\n"
+                f"• أو **لصق لقطة شاشة** مباشرة داخل حقل الكتابة (Ctrl+V)، مع مراجعتك وتأكيدك قبل حفظ أي بيانات."
+            )
+            spoken_ar = "يمكنك استخدام زر الكاميرا لقراءة صورة الإيصال، أو زر المرفقات لرفع ملفات إكسل والبي دي إف، ولن يُعتمد أي تعديل إلا بعد تأكيدك."
+            screen_en = (
+                f"{prefix}You can process receipts and files right from the bottom composer bar:\n"
+                f"• Click **Camera (OCR)** to inspect a Kuraimi/Jaib/Jawali receipt image and extract its reference and amount.\n"
+                f"• Click **Attach** to upload PDF, Excel, CSV, Word, or JSON files for guest lists, inventory, or BEO notes.\n"
+                f"• You can also paste screenshots directly into the input box; everything stays preview-only until you confirm."
+            )
+            spoken_en = "Use the camera or attachment buttons in the composer bar to scan receipts or import spreadsheets, and confirm before saving changes."
+            return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
+
+        if intent == "GRATITUDE":
+            screen_ar = (
+                f"{prefix}العفو{name_suffix_ar}! يسعدني دائماً خدمتك في {assistant_ar}. هل هناك أي استفسار آخر أساعدك فيه؟"
+                if variant == 0
+                else f"{prefix}تحت أمرك دائماً{name_suffix_ar}! أخبرني متى ما احتجت أي فحص أو متابعة جديدة."
+            )
+            spoken_ar = f"العفو{name_suffix_ar}، يسعدني خدمتك دائماً."
+            screen_en = (
+                f"{prefix}You're very welcome{name_suffix_en}! Let me know anytime if you'd like to check anything else."
+                if variant == 0
+                else f"{prefix}Glad to help{name_suffix_en}! Pick a suggestion below or ask another question anytime."
+            )
+            spoken_en = f"You're welcome{name_suffix_en}. Let me know if you need anything else."
+            return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
+
+        # GENERAL_ASSIST fallback without running heavy tools needlessly
+        screen_ar = (
+            f"{prefix}أنا هنا لمساعدتك بصفتي **{assistant_ar}** ({role_label}).\n"
+            f"تحدث معي بشكل طبيعي عما تحتاج متابعته الآن — مثلاً عن القاعات، الحجوزات المؤقتة، الملخص المالي حسب صلاحياتك، فحص تصريح QR، أو اسألني عن النظام وسأوجهك فوراً."
+            if variant == 0
+            else f"{prefix}لم أحدد طلباً تشغيلياً مباشراً من رسالتك الأخيرة، لكن يمكنك اختيار أحد الاقتراحات بالأسفل أو كتابة ما تبحث عنه بدقة وسأنفذه لك وفق صلاحياتك."
+        )
+        spoken_ar = f"أنا {assistant_ar} جاهز لمساعدتك؛ يمكنك اختيار أحد الاقتراحات أو كتابة طلبك وسأتابع معك فوراً."
+        screen_en = (
+            f"{prefix}I'm here as your **{assistant_en}** ({role_label}).\n"
+            f"Ask naturally about what you'd like to review — halls, provisional holds, authorized financial summaries, live QR gate checks, or system capabilities — or pick a suggestion below."
+            if variant == 0
+            else f"{prefix}Could you clarify what you'd like to check next? You can also tap any of the suggested actions below."
+        )
+        spoken_en = f"I am your {assistant_en}. Tell me what you would like to review, or tap a suggested action below."
+        return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
 
     @staticmethod
     def _compose_response_text(
         *,
         locale: str,
+        realm: str,
         identity_mode: str,
         lexicon: dict[str, Any],
         injection_detected: bool,
         permission_denied: bool,
+        conv_intent: str,
+        venue_ar: str,
+        venue_en: str,
+        user_name: str,
+        role_label: str,
+        allowed_tool_names: set[str],
+        prior_assistant_contents: list[str],
         tool_name: Optional[str],
         readonly_result: Optional[dict[str, Any]],
         pending_action: Optional[AgentActionAudit],
@@ -2302,9 +2886,9 @@ class AgentService:
         is_ar = locale == "ar"
         if permission_denied:
             msg = (
-                f"عذراً، هويتك النشطة ({identity_mode}) لا تملك الصلاحية لتنفيذ الأداة المطلوبة ({tool_name}). يمكنك التحدث مع المالك أو المشرف المخول."
+                f"عذراً، حسابك بصفته ({role_label}) لا يملك الصلاحية لتنفيذ الأداة المطلوبة ({tool_name}). يمكنك مراجعة المالك أو مدير النظام المخول."
                 if is_ar
-                else f"Access denied: your active identity ({identity_mode}) is not authorized to invoke tool '{tool_name}'."
+                else f"Access denied: your active role ({role_label}) is not authorized to invoke tool '{tool_name}'."
             )
             return msg, msg
 
@@ -2323,60 +2907,78 @@ class AgentService:
                 else TOOL_METADATA[pending_action.tool_name]["title_en"]
             )
             screen = (
-                f"{prefix}تم تجهيز إجراء تنفيذي بانتظار تأكيدك: {title}.\n"
-                f"يرجى مراجعة بطاقة التأكيد والضغط على (أكّد التنفيذ) لإتمام العملية بأمان."
+                f"{prefix}جهزت لك إجراء **{title}** وهو بانتظار تأكيدك.\n"
+                f"راجع التفاصيل في بطاقة المعاينة بالأسفل ثم اضغط (تأكيد وتنفيذ الإجراء) لإتمامه بأمان."
                 if is_ar
-                else f"{prefix}Prepared confirmation-gated action: {title}.\nReview the preview card and click Confirm to execute safely."
+                else f"{prefix}Prepared confirmation-gated action: **{title}**.\nReview the preview card below and click Confirm & Execute to proceed safely."
             )
             spoken = (
-                f"جهزت لك إجراء {title}، يرجى الضغط على أكّد التنفيذ لإتمامه."
+                f"جهزت لك إجراء {title}، يرجى مراجعة البطاقة والضغط على تأكيد وتنفيذ الإجراء."
                 if is_ar
-                else f"Prepared {title}. Please confirm execution to proceed."
+                else f"Prepared {title}. Please review and confirm execution to proceed."
             )
             return screen, spoken
 
         if tool_name and readonly_result is not None:
             terms_note = ""
             if lexicon["matched_terms"]:
-                labels = ", ".join(t["label_ar"] for t in lexicon["matched_terms"][:4])
-                terms_note = f"\nالمصطلحات المفهومة: {labels}" if is_ar else f"\nMatched Yemeni domain terms: {labels}"
+                labels = "، ".join(t["label_ar"] for t in lexicon["matched_terms"][:4])
+                terms_note = f"\nالمصطلحات المتعرّف عليها: {labels}" if is_ar else f"\nMatched Yemeni domain terms: {labels}"
 
             if tool_name == "daily_ops_and_hold_briefing":
-                summary = (
-                    f"{prefix}إيجاز التشغيل اليومي: لديك {readonly_result['active_holds_count']} حجز مؤقت قيد الانتظار و {len(readonly_result['upcoming_confirmed_14d'])} فعالية مؤكدة خلال 14 يوماً."
-                    if is_ar
-                    else f"{prefix}Daily Ops Briefing: {readonly_result['active_holds_count']} active provisional holds and {len(readonly_result['upcoming_confirmed_14d'])} confirmed events in the next 14 days."
-                )
+                holds_count = int(readonly_result.get("active_holds_count") or 0)
+                upcoming_count = len(readonly_result.get("upcoming_confirmed_14d") or [])
+                if holds_count == 0 and upcoming_count == 0:
+                    spoken = (
+                        f"إيجاز التشغيل اليومي في {venue_ar}: لا توجد حجوزات مؤقتة قيد الانتظار ولا فعاليات مؤكدة خلال الأربعة عشر يوماً القادمة."
+                        if is_ar
+                        else f"Daily briefing for {venue_en}: there are currently no active provisional holds or confirmed events in the next 14 days."
+                    )
+                    screen = f"{prefix}{spoken}"
+                else:
+                    spoken = (
+                        f"إيجاز التشغيل اليومي: لديك {holds_count} حجز مؤقت قيد الانتظار و {upcoming_count} فعالية مؤكدة خلال 14 يوماً."
+                        if is_ar
+                        else f"Daily Operations Briefing: {holds_count} active provisional hold(s) and {upcoming_count} confirmed event(s) in the next 14 days."
+                    )
+                    screen = f"{prefix}{spoken}{terms_note}"
             elif tool_name == "check_hall_availability_and_pairing":
-                summary = (
-                    f"{prefix}تم فحص القاعات المتاحة: يوجد {readonly_result['halls_count']} قاعة نشطة مع دعم فترات المقيل والزفة ودمج القاعات المتجاورة.{terms_note}"
+                halls_count = int(readonly_result.get("halls_count") or 0)
+                spoken = (
+                    f"تم فحص القاعات المتاحة: يوجد {halls_count} قاعة نشطة تدعم فترات المقيل والزفة ودمج القاعات المتجاورة."
                     if is_ar
-                    else f"{prefix}Hall Catalog & Pairing Check: {readonly_result['halls_count']} active halls loaded including afternoon Maqil and evening Zaffa pricing.{terms_note}"
+                    else f"Hall catalog check complete: {halls_count} active hall(s) loaded with Maqil, Zaffa, and adjacent hall pairing support."
                 )
+                screen = f"{prefix}{spoken}{terms_note}"
             elif tool_name == "financial_pnl_and_deposit_summary":
-                summary = (
-                    f"{prefix}الملخص المالي: إجمالي الفواتير {readonly_result['total_billed']:,.2f}، المحصّل {readonly_result['total_collected']:,.2f}، المتبقي {readonly_result['outstanding_balance']:,.2f}."
+                spoken = (
+                    f"الملخص المالي: إجمالي الفواتير {readonly_result['total_billed']:,.2f}، المحصّل {readonly_result['total_collected']:,.2f}، والمتبقي {readonly_result['outstanding_balance']:,.2f}."
                     if is_ar
-                    else f"{prefix}Financial Summary: Total billed {readonly_result['total_billed']:,.2f}, collected {readonly_result['total_collected']:,.2f}, outstanding {readonly_result['outstanding_balance']:,.2f}."
+                    else f"Financial summary: total billed {readonly_result['total_billed']:,.2f}, collected {readonly_result['total_collected']:,.2f}, outstanding {readonly_result['outstanding_balance']:,.2f}."
                 )
+                screen = f"{prefix}{spoken}"
             elif tool_name == "my_events_and_milestones_summary":
-                summary = (
-                    f"{prefix}أهلاً بك! لديك {readonly_result['events_count']} فعالية مرتبطة بحسابك، يمكنك مراجعة الدفعات والمواعيد في البطاقة المرفقة.{terms_note}"
+                ev_count = int(readonly_result.get("events_count") or 0)
+                spoken = (
+                    f"لديك {ev_count} فعالية مرتبطة بحسابك، ويمكنك مراجعة تفاصيل الدفعات والمواعيد في البطاقة المرفقة."
                     if is_ar
-                    else f"{prefix}Hello! You have {readonly_result['events_count']} authorized event(s) with full milestone status in the attached summary.{terms_note}"
+                    else f"You have {ev_count} authorized event(s); payment milestones and schedule details appear in the card below."
                 )
+                screen = f"{prefix}{spoken}{terms_note}"
             elif tool_name == "venue_halls_and_gps_guide":
-                summary = (
-                    f"{prefix}تم تجهيز دليل القاعات وروابط الموقع والخرائط GPS لتسهيل الوصول.{terms_note}"
+                spoken = (
+                    f"جهزت لك دليل القاعات في {venue_ar} مع روابط الخرائط والموقع GPS."
                     if is_ar
-                    else f"{prefix}Venue halls overview and GPS map directions are ready below.{terms_note}"
+                    else f"Venue halls guide and GPS map links for {venue_en} are ready below."
                 )
+                screen = f"{prefix}{spoken}{terms_note}"
             elif tool_name == "platform_tenant_health_summary":
-                summary = (
-                    f"{prefix}ملخص صحة المنصة: {readonly_result['active_tenants']} منشأة نشطة من أصل {readonly_result['total_tenants']}، و {readonly_result['total_events']} فعالية مسجلة."
+                spoken = (
+                    f"ملخص صحة المنصة: {readonly_result['active_tenants']} منشأة نشطة من أصل {readonly_result['total_tenants']}، و {readonly_result['total_events']} فعالية مسجلة."
                     if is_ar
-                    else f"{prefix}Platform Health: {readonly_result['active_tenants']}/{readonly_result['total_tenants']} active tenants across {readonly_result['total_events']} events."
+                    else f"Platform health: {readonly_result['active_tenants']} of {readonly_result['total_tenants']} tenants active across {readonly_result['total_events']} events."
                 )
+                screen = f"{prefix}{spoken}"
             elif tool_name == "verify_gate_pass_clearance":
                 verdict = str(readonly_result.get("verdict") or "INVALID_OR_NOT_FOUND")
                 spoken_ann = str(
@@ -2406,23 +3008,41 @@ class AgentService:
                     screen = f"{prefix}{spoken_ann}"
                 return screen, spoken_ann
             elif tool_name == "platform_tier_catalog_lookup":
-                summary = (
-                    f"{prefix}تم تحميل باقات إيفنت ليدجر الرسمية (Basic / Pro / Enterprise) بعملات USD و SAR و YER."
+                spoken = (
+                    "تم تحميل باقات إيفنت ليدجر الرسمية بعملات الدولار والريال السعودي واليمني."
                     if is_ar
-                    else f"{prefix}Loaded official EventLedger SaaS plans (Basic $79, Pro $199, Enterprise $499)."
+                    else "Loaded official EventLedger SaaS plans (Basic $79, Pro $199, Enterprise $499)."
                 )
+                screen = f"{prefix}{spoken}"
             else:
-                summary = (
-                    f"{prefix}تم فحص حالة النسخ الاحتياطي للمنصة وسياسة الحذف التلقائي بعد 7 أيام."
+                spoken = (
+                    "تم فحص حالة النسخ الاحتياطي للمنصة وسياسة الحذف التلقائي بعد 7 أيام."
                     if is_ar
-                    else f"{prefix}Platform backup schedule, off-site download status, and 7-day purge summary retrieved."
+                    else "Platform backup schedule and 7-day automatic purge status retrieved."
                 )
-            return summary, summary
+                screen = f"{prefix}{spoken}"
 
-        fallback = (
-            f"{prefix}أنا جاهز لمساعدتك ضمن هويتك الحالية." if is_ar else f"{prefix}Ready to assist within your active identity."
+            if screen in prior_assistant_contents:
+                refresh_prefix = (
+                    "تحديث مباشر — البيانات الحالية مطابقة لآخر فحص:\n"
+                    if is_ar
+                    else "Live refresh — current figures remain unchanged since the last check:\n"
+                )
+                screen = f"{refresh_prefix}{screen}"
+            return screen, spoken
+
+        return AgentService._compose_conversational_reply(
+            intent=conv_intent,
+            locale=locale,
+            realm=realm,
+            venue_ar=venue_ar,
+            venue_en=venue_en,
+            user_name=user_name,
+            role_label=role_label,
+            allowed_tool_names=allowed_tool_names,
+            turn_index=len(prior_assistant_contents),
+            prefix=prefix,
         )
-        return fallback, fallback
 
     @staticmethod
     async def process_chat_turn(
@@ -2457,6 +3077,22 @@ class AgentService:
             db.add(conv)
             await db.flush()
 
+        prior_assistant_contents = list(
+            (
+                await db.execute(
+                    select(AgentMessage.content)
+                    .where(
+                        AgentMessage.conversation_id == conv.id,
+                        AgentMessage.role == AgentMessageRole.ASSISTANT.value,
+                    )
+                    .order_by(AgentMessage.created_at.desc())
+                    .limit(4)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
         user_msg = AgentMessage(
             conversation_id=conv.id,
             role=AgentMessageRole.USER.value,
@@ -2467,8 +3103,16 @@ class AgentService:
         conv.last_message_at = utcnow()
         await db.flush()
 
+        tenant: Optional[Tenant] = None
+        if realm != "PLATFORM" and auth.tenant_id:
+            tenant = (await db.execute(select(Tenant).where(Tenant.id == auth.tenant_id))).scalar_one_or_none()
+        venue_ar = _localized_tenant_name(tenant.name, "ar") if tenant else "إيفنت ليدجر"
+        venue_en = _localized_tenant_name(tenant.name, "en") if tenant else "EventLedger"
+
         lexicon = normalize_yemeni_venue_query(clean_user_text)
-        tool_name, is_explicit = AgentService._infer_tool_from_text(realm, clean_user_text, requested_tool)
+        tool_name, is_explicit, conv_intent = AgentService._plan_intent(
+            realm, clean_user_text, requested_tool
+        )
 
         readonly_result: Optional[dict[str, Any]] = None
         pending_action: Optional[AgentActionAudit] = None
@@ -2554,12 +3198,26 @@ class AgentService:
                         }
                     )
 
+        allowed_tool_names = {t["tool_name"] for t in _allowed_tools_for_auth(auth)}
+        role_label = (
+            ("مدير المنصة" if locale == "ar" else "Platform Strategist")
+            if realm == "PLATFORM"
+            else (("العميل" if locale == "ar" else "Client") if realm == "CLIENT" else _localized_role_label(auth.staff_role, locale))
+        )
         screen_text, spoken_text = AgentService._compose_response_text(
             locale=locale,
+            realm=realm,
             identity_mode=identity_mode,
             lexicon=lexicon,
             injection_detected=sanitized["injection_detected"],
             permission_denied=permission_denied,
+            conv_intent=conv_intent,
+            venue_ar=venue_ar,
+            venue_en=venue_en,
+            user_name=_first_name(auth.user.full_name),
+            role_label=role_label,
+            allowed_tool_names=allowed_tool_names,
+            prior_assistant_contents=prior_assistant_contents,
             tool_name=tool_name,
             readonly_result=readonly_result,
             pending_action=pending_action,
@@ -2592,6 +3250,12 @@ class AgentService:
             await db.refresh(pending_action)
 
         clauses = split_into_speech_clauses(spoken_text)
+        suggested_prompts = _build_suggested_prompts(
+            auth,
+            realm,
+            context_intent=conv_intent,
+            active_tool=tool_name,
+        )
         return {
             "portal_realm": realm,
             "identity_mode": identity_mode,
@@ -2604,6 +3268,7 @@ class AgentService:
             "clauses": clauses,
             "screen_data": redact_agent_payload(readonly_result) if readonly_result is not None else None,
             "pending_action": _serialize_action_audit(pending_action) if pending_action is not None else None,
+            "suggested_prompts": suggested_prompts,
         }
 
     @staticmethod
@@ -2628,7 +3293,13 @@ class AgentService:
             yield _fmt("screen_block", {"data": turn_result["screen_data"]})
         if turn_result.get("pending_action") is not None:
             yield _fmt("action_proposal", {"action": turn_result["pending_action"]})
-        yield _fmt("done", {"assistant_message": turn_result["assistant_message"]})
+        yield _fmt(
+            "done",
+            {
+                "assistant_message": turn_result["assistant_message"],
+                "suggested_prompts": turn_result.get("suggested_prompts") or [],
+            },
+        )
 
     # -----------------------------------------------------------------------
     # Redacted Bilingual Conversation PDF Export
@@ -2660,15 +3331,15 @@ class AgentService:
         is_platform_scope = conv.get("portal_realm") == "PLATFORM" or tenant is None
         brand_title = _localized_tenant_name(tenant.name if tenant else "EventLedger", locale)
         header_title = (
-            f"سجل محادثة المساعد الذكي — {brand_title}"
+            f"سجل محادثة مساعد القاعة الذكي — {brand_title}"
             if is_rtl
-            else f"AI Coworker Conversation Transcript — {brand_title}"
+            else f"Smart Hall Assistant Transcript — {brand_title}"
         )
         header_html, footer_html, fallback_base = ImportExportService.build_brand_letterhead(
             scope="PLATFORM" if is_platform_scope else "TENANT",
             locale=locale,
             doc_title=header_title,
-            ascii_doc_title=f"AI Coworker Conversation Transcript ({conv['portal_realm']})",
+            ascii_doc_title=f"Smart Hall Assistant Transcript ({conv['portal_realm']})",
             reference_id=str(conversation_id),
             status_badge=f"{conv['identity_mode']} · {conv['portal_realm']}",
             tenant=None if is_platform_scope else tenant,

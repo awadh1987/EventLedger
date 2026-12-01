@@ -15,12 +15,14 @@ import {
   Search,
   ShieldCheck,
   Square,
+  Upload,
   Volume2,
   VolumeX,
   X,
   XCircle,
 } from 'lucide-react';
 import { useAgentDock } from '@/components/agent/AgentDockProvider';
+import { LiveQrCameraScanner } from '@/components/agent/LiveQrCameraScanner';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
 import { useActionLock } from '@/hooks/useActionLock';
@@ -32,6 +34,7 @@ import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { ApiError, apiFetch, getAccessToken, getExplicitTenantSlugFromLocation, tenantPath } from '@/lib/api';
 import { parseUtcTimestamp } from '@/lib/hold-policy';
+import { decodeQrFromImageFile, tryNativeCapacitorQrScan } from '@/lib/qr-decoder';
 import type {
   AgentActionAuditItem,
   AgentGateVerdict,
@@ -74,15 +77,6 @@ interface ManifestPassRow {
   valid_until?: string;
   is_checked_in: boolean;
   checked_in_at?: string | null;
-}
-
-interface CapacitorBarcodeScannerPlugin {
-  checkPermissions?: () => Promise<{ camera?: string }>;
-  requestPermissions?: () => Promise<{ camera?: string }>;
-  isSupported?: () => Promise<{ supported?: boolean }>;
-  isGoogleBarcodeScannerModuleAvailable?: () => Promise<{ available?: boolean }>;
-  installGoogleBarcodeScannerModule?: () => Promise<void>;
-  scan?: (options?: { formats?: string[] }) => Promise<{ barcodes?: { rawValue?: string; displayValue?: string }[] }>;
 }
 
 const queueStorageKey = (slug: string) => `el_gate_offline_queue:${slug || 'default'}`;
@@ -132,12 +126,7 @@ export default function SecurityGatePage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [passFilter, setPassFilter] = useState<'ALL' | 'VIP_PASS' | 'GUEST_PASS' | 'VENDOR_PASS'>('ALL');
   const [showCameraModal, setShowCameraModal] = useState(false);
-  const [cameraStatus, setCameraStatus] = useState<string>('');
-  const [detectorSupported, setDetectorSupported] = useState(true);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const scanTimerRef = useRef<number | null>(null);
   const { busy, isBusy, runLocked } = useActionLock();
   const { voice, sessionProfile, updatePreferences } = useAgentDock();
   const voiceEnabled = Boolean(sessionProfile?.preferences?.voice_enabled ?? true);
@@ -154,23 +143,6 @@ export default function SecurityGatePage() {
     const nextUrl = encodeURIComponent(pathname || tenantPath(locale, effectiveSlug, '/gate'));
     router.replace(`${tenantPath(locale, effectiveSlug, '/staff-login')}?next=${nextUrl}`);
   }, [authLoading, authorized, effectiveSlug, locale, pathname, router]);
-
-  const stopWebRtcScanner = useCallback(() => {
-    if (scanTimerRef.current !== null) {
-      window.clearInterval(scanTimerRef.current);
-      scanTimerRef.current = null;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-    setShowCameraModal(false);
-  }, []);
-
-  useEffect(() => () => stopWebRtcScanner(), [stopWebRtcScanner]);
 
   const syncManifest = useCallback(async (silent = false) => {
     if (!authorized || !getAccessToken(effectiveSlug, 'STAFF')) return;
@@ -602,24 +574,9 @@ export default function SecurityGatePage() {
     (file: File) => {
       return runLocked(`photo:${file.name}`, async () => {
         try {
-          let qrHint = '';
-          if (typeof window !== 'undefined' && typeof createImageBitmap === 'function') {
-            const win = window as unknown as {
-              BarcodeDetector?: new (opts: { formats: string[] }) => {
-                detect: (src: ImageBitmap) => Promise<{ rawValue?: string }[]>;
-              };
-            };
-            if (win.BarcodeDetector) {
-              try {
-                const bmp = await createImageBitmap(file);
-                const detector = new win.BarcodeDetector({ formats: ['qr_code'] });
-                const hits = await detector.detect(bmp);
-                qrHint = hits?.[0]?.rawValue?.trim() || '';
-                bmp.close?.();
-              } catch {
-                qrHint = '';
-              }
-            }
+          const qrHint = await decodeQrFromImageFile(file);
+          if (qrHint) {
+            setQrToken(qrHint);
           }
           const fd = new FormData();
           fd.append('file', file);
@@ -646,149 +603,33 @@ export default function SecurityGatePage() {
     [effectiveSlug, isRtl, locale, processGateVerificationResponse, runLocked, selectedEventId, voiceEnabled]
   );
 
-  const startWebRtcScanner = useCallback(async () => {
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setValidationState({
-        tone: 'AMBER',
-        title: isRtl ? 'الكاميرا غير مدعومة في هذا المتصفح' : 'Camera Unavailable',
-        detail: isRtl
-          ? 'يرجى استخدام تطبيق الأندرويد (.apk) أو إدخال رمز QR يدوياً.'
-          : 'Use the Android .apk app or enter the QR token manually.',
-      });
-      return;
-    }
-
-    stopWebRtcScanner();
-    setShowCameraModal(true);
-    setCameraStatus(isRtl ? 'جارٍ تشغيل الكاميرا...' : 'Starting camera preview...');
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      window.setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          void videoRef.current.play().catch(() => undefined);
-        }
-      }, 40);
-
-      const win = window as unknown as {
-        BarcodeDetector?: new (opts: { formats: string[] }) => {
-          detect: (source: HTMLVideoElement) => Promise<{ rawValue?: string }[]>;
-        };
-      };
-      const DetectorCtor = win.BarcodeDetector;
-      if (!DetectorCtor) {
-        setDetectorSupported(false);
-        setCameraStatus(
-          isRtl
-            ? 'المتصفح يعرض الكاميرا ولكن لا يدعم القراءة التلقائية (BarcodeDetector). الصق الرمز أدناه أو استخدم تطبيق الأندرويد.'
-            : 'Camera preview is active, but BarcodeDetector is unavailable in this browser. Enter QR manually or use the Android .apk.'
-        );
-        return;
-      }
-
-      setDetectorSupported(true);
-      const detector = new DetectorCtor({ formats: ['qr_code'] });
-      setCameraStatus(isRtl ? 'وجّه الكاميرا نحو رمز QR...' : 'Point camera at QR code...');
-      scanTimerRef.current = window.setInterval(async () => {
-        const videoEl = videoRef.current;
-        if (!videoEl || videoEl.readyState < 2) return;
-        try {
-          const hits = await detector.detect(videoEl);
-          const raw = hits?.[0]?.rawValue?.trim();
-          if (raw) {
-            stopWebRtcScanner();
-            setQrToken(raw);
-            await verifyToken(raw);
-          }
-        } catch {
-          // ignore transient detection frame errors
-        }
-      }, 220);
-    } catch (err) {
-      stopWebRtcScanner();
-      setValidationState({
-        tone: 'AMBER',
-        title: isRtl ? 'تعذر تشغيل الكاميرا' : 'Camera Access Denied',
-        detail: err instanceof Error ? err.message : isRtl ? 'تحقق من أذونات الكاميرا.' : 'Check camera permissions.',
-      });
-    }
-  }, [isRtl, stopWebRtcScanner, verifyToken]);
-
   const scanWithCapacitor = async () => {
-    const w = window as unknown as {
-      Capacitor?: {
-        isNativePlatform?: () => boolean;
-        Plugins?: {
-          BarcodeScanner?: CapacitorBarcodeScannerPlugin;
-          BarcodeScanning?: CapacitorBarcodeScannerPlugin;
-        };
-      };
-    };
+    const capRes = await tryNativeCapacitorQrScan(locale, (notice) => {
+      setValidationState({
+        tone: 'AMBER',
+        title: notice.title,
+        detail: notice.detail,
+      });
+    });
 
-    const isNative = Boolean(w.Capacitor?.isNativePlatform?.() ?? w.Capacitor);
-    const scanner = w.Capacitor?.Plugins?.BarcodeScanner ?? w.Capacitor?.Plugins?.BarcodeScanning;
-
-    if (!isNative || !scanner?.scan) {
-      await startWebRtcScanner();
+    if (capRes.status === 'SCANNED') {
+      setQrToken(capRes.raw);
+      await verifyToken(capRes.raw);
+      return;
+    }
+    if (capRes.status === 'CANCELLED') {
+      return;
+    }
+    if (capRes.status === 'PERMISSION_DENIED') {
+      setValidationState({
+        tone: 'AMBER',
+        title: isRtl ? 'إذن الكاميرا مطلوب' : 'Camera Permission Required',
+        detail: isRtl ? 'يرجى السماح بالوصول إلى الكاميرا لمسح رمز QR' : 'Please allow camera access to scan QR codes',
+      });
       return;
     }
 
-    try {
-      if (scanner.isSupported) {
-        const sup = await scanner.isSupported();
-        if (sup?.supported === false) {
-          await startWebRtcScanner();
-          return;
-        }
-      }
-
-      if (scanner.checkPermissions) {
-        const perm = await scanner.checkPermissions();
-        if (perm?.camera !== 'granted' && scanner.requestPermissions) {
-          const req = await scanner.requestPermissions();
-          if (req?.camera !== 'granted') {
-            setValidationState({
-              tone: 'AMBER',
-              title: isRtl ? 'إذن الكاميرا مطلوب' : 'Camera Permission Required',
-              detail: isRtl ? 'يرجى السماح بالوصول إلى الكاميرا لمسح رمز QR' : 'Please allow camera access to scan QR codes',
-            });
-            return;
-          }
-        }
-      }
-
-      if (scanner.isGoogleBarcodeScannerModuleAvailable && scanner.installGoogleBarcodeScannerModule) {
-        const avail = await scanner.isGoogleBarcodeScannerModuleAvailable();
-        if (avail?.available === false) {
-          setValidationState({
-            tone: 'AMBER',
-            title: isRtl ? 'جارٍ تهيئة ماسح Google...' : 'Preparing Google Barcode Scanner...',
-            detail: isRtl
-              ? 'يتم تنزيل وحدة القراءة الضوئية لأول مرة على هذا الجهاز.'
-              : 'Downloading Google Barcode Scanner module for first-time use.',
-          });
-          await scanner.installGoogleBarcodeScannerModule();
-        }
-      }
-
-      const result = await scanner.scan({ formats: ['QR_CODE'] });
-      const raw = result?.barcodes?.[0]?.rawValue || result?.barcodes?.[0]?.displayValue;
-      if (raw) {
-        setQrToken(raw);
-        await verifyToken(raw);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err || '');
-      if (msg.toLowerCase().includes('cancel')) {
-        return;
-      }
-      await startWebRtcScanner();
-    }
+    setShowCameraModal(true);
   };
 
   const filteredPasses = useMemo(() => {
@@ -925,7 +766,6 @@ export default function SecurityGatePage() {
               ref={photoInputRef}
               type="file"
               accept="image/png,image/jpeg,image/webp"
-              capture="environment"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -952,19 +792,19 @@ export default function SecurityGatePage() {
             <button
               type="button"
               onClick={scanWithCapacitor}
-              className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 px-3 text-xs font-semibold dark:border-slate-700 sm:col-span-2"
+              className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-[var(--brand-primary,#D4AF37)]/60 bg-[var(--brand-primary,#D4AF37)]/10 px-3 text-xs font-bold text-amber-800 hover:bg-[var(--brand-primary,#D4AF37)] hover:text-slate-950 dark:text-[#D4AF37] sm:col-span-2"
             >
               <ScanLine className="h-4 w-4" />
-              <span>{isRtl ? 'ماسح QR' : 'QR Scan'}</span>
+              <span>{isRtl ? 'مسح بالكاميرا' : 'Live Camera'}</span>
             </button>
             <button
               type="button"
               disabled={busy}
               onClick={() => photoInputRef.current?.click()}
-              className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 px-3 text-xs font-semibold dark:border-slate-700 sm:col-span-2"
+              className="flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-slate-300 px-3 text-xs font-semibold hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 sm:col-span-2"
             >
-              <Camera className="h-4 w-4" />
-              <span>{isRtl ? 'صورة كاميرا' : 'Pass Photo'}</span>
+              <Upload className="h-4 w-4" />
+              <span>{isRtl ? 'رفع صورة / ملف' : 'Upload Image'}</span>
             </button>
           </div>
 
@@ -1264,50 +1104,47 @@ export default function SecurityGatePage() {
 
       <ModalOverlay
         open={showCameraModal}
-        onClose={stopWebRtcScanner}
+        onClose={() => setShowCameraModal(false)}
         maxWidthClass="max-w-md"
         title={
           <span className="inline-flex items-center gap-2">
             <Camera className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
-            <span>{isRtl ? 'مسح رمز QR بالكاميرا' : 'WebRTC QR Camera Scanner'}</span>
+            <span>{isRtl ? 'مسح رمز QR بالكاميرا المباشرة' : 'Live QR Camera Scanner'}</span>
           </span>
         }
       >
         <div className="space-y-3 text-xs">
-          <div className="relative overflow-hidden rounded-xl border border-slate-300 bg-black dark:border-slate-700">
-            <video ref={videoRef} playsInline autoPlay muted className="aspect-video w-full object-cover" />
-            <div className="pointer-events-none absolute inset-4 rounded-xl border-2 border-dashed border-amber-400/70" />
+          <LiveQrCameraScanner
+            locale={locale}
+            active={showCameraModal}
+            onDecoded={(raw) => {
+              setShowCameraModal(false);
+              setQrToken(raw);
+              void verifyToken(raw);
+            }}
+            onClose={() => setShowCameraModal(false)}
+            onRequestFileUpload={() => photoInputRef.current?.click()}
+          />
+          <div className="flex gap-2">
+            <input
+              dir="ltr"
+              value={qrToken}
+              onChange={(e) => setQrToken(e.target.value)}
+              placeholder="QR-EVT-..."
+              className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+            <button
+              type="button"
+              disabled={!qrToken.trim()}
+              onClick={() => {
+                setShowCameraModal(false);
+                void verifyToken(qrToken);
+              }}
+              className="min-h-[38px] rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 font-bold text-slate-950 disabled:opacity-50"
+            >
+              {isRtl ? 'تحقق يدوياً' : 'Verify Manually'}
+            </button>
           </div>
-          <p className="text-slate-600 dark:text-slate-300">{cameraStatus}</p>
-          {!detectorSupported && (
-            <div className="flex gap-2">
-              <input
-                dir="ltr"
-                value={qrToken}
-                onChange={(e) => setQrToken(e.target.value)}
-                placeholder="QR-EVT-..."
-                className="min-h-[38px] flex-1 rounded-lg border border-slate-300 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  stopWebRtcScanner();
-                  void verifyToken(qrToken);
-                }}
-                className="min-h-[38px] rounded-lg bg-[var(--brand-primary,#D4AF37)] px-3 font-bold text-slate-950"
-              >
-                {isRtl ? 'تحقق' : 'Verify'}
-              </button>
-            </div>
-          )}
-          <button
-            type="button"
-            onClick={stopWebRtcScanner}
-            className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 font-semibold dark:border-slate-700"
-          >
-            <X className="h-4 w-4" />
-            <span>{isRtl ? 'إغلاق الكاميرا' : 'Close Camera'}</span>
-          </button>
         </div>
       </ModalOverlay>
     </div>

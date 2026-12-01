@@ -38,16 +38,148 @@ import type {
   AgentConversationDetailResponse,
   AgentConversationItem,
   AgentMessageItem,
+  AgentSuggestedPrompt,
   AgentVoiceClausePacket,
 } from '@/lib/types';
 
 type DrawerTab = 'CHAT' | 'ARCHIVE' | 'SETTINGS';
 
-function formatScreenValue(val: unknown): string {
+const HIDDEN_SCREEN_KEYS = new Set([
+  'security_scan',
+  'security_flags',
+  'injection_detected',
+  'action_title_ar',
+  'action_title_en',
+  'spoken_announcement',
+  'spoken_announcement_ar',
+  'spoken_announcement_en',
+  'id',
+  'event_id',
+  'pass_id',
+  'hall_id',
+  'tenant_id',
+  'combinable_partner_ids',
+  'event_start_time',
+  'event_end_time',
+]);
+
+const SCREEN_FIELD_LABELS: Record<string, { ar: string; en: string }> = {
+  holds_enabled: { ar: 'الحجوزات المؤقتة', en: 'Holds Enabled' },
+  hold_window_hours: { ar: 'مهلة الحجز (ساعة)', en: 'Hold Window (Hours)' },
+  active_holds_count: { ar: 'الحجوزات المؤقتة النشطة', en: 'Active Holds' },
+  upcoming_confirmed_14d: { ar: 'الفعاليات المؤكدة (14 يوماً)', en: 'Confirmed Events (14d)' },
+  holds: { ar: 'قائمة الحجوزات المؤقتة', en: 'Provisional Holds' },
+  halls_count: { ar: 'القاعات النشطة', en: 'Active Halls' },
+  halls: { ar: 'القاعات المتاحة', en: 'Available Halls' },
+  invoices_count: { ar: 'عدد الفواتير', en: 'Invoices Count' },
+  total_billed: { ar: 'إجمالي الفواتير', en: 'Total Billed' },
+  total_collected: { ar: 'إجمالي المحصّل', en: 'Total Collected' },
+  outstanding_balance: { ar: 'الرصيد المتبقي', en: 'Outstanding Balance' },
+  security_deposits_total: { ar: 'مجموع التأمينات', en: 'Security Deposits' },
+  events_count: { ar: 'عدد الفعاليات', en: 'Events Count' },
+  events: { ar: 'الفعاليات', en: 'Events' },
+  milestones: { ar: 'دفعات السداد', en: 'Payment Milestones' },
+  total_tenants: { ar: 'إجمالي المنشآت', en: 'Total Tenants' },
+  active_tenants: { ar: 'المنشآت النشطة', en: 'Active Tenants' },
+  suspended_or_inactive: { ar: 'منشآت موقوفة', en: 'Suspended / Inactive' },
+  total_events: { ar: 'إجمالي الفعاليات', en: 'Total Events' },
+  pending_governance_requests: { ar: 'طلبات حوكمة معلقة', en: 'Pending Governance' },
+  top_tenants: { ar: 'المنشآت', en: 'Tenants' },
+  tiers: { ar: 'باقات الاشتراك', en: 'SaaS Tiers' },
+  schedule: { ar: 'جدول النسخ الاحتياطي', en: 'Backup Schedule' },
+  offsite_reminder: { ar: 'تنبيه النسخة الخارجية', en: 'Off-Site Reminder' },
+  disk_usage: { ar: 'مساحة التخزين', en: 'Disk Usage' },
+  verdict: { ar: 'نتيجة الفحص', en: 'Verdict' },
+  reason_code: { ar: 'رمز الحالة', en: 'Status Code' },
+  can_enter: { ar: 'مسموح بالدخول', en: 'Entry Allowed' },
+  qr_masked: { ar: 'رمز QR المقنّع', en: 'Masked QR' },
+  pass_details: { ar: 'تفاصيل التصريح', en: 'Pass Details' },
+  guest_display_name: { ar: 'اسم الضيف', en: 'Guest Name' },
+  party_count: { ar: 'عدد الأشخاص', en: 'Party Size' },
+  vip_tier: { ar: 'الفئة', en: 'Tier' },
+  pass_type: { ar: 'نوع التصريح', en: 'Pass Type' },
+  clearance_category: { ar: 'التصنيف الأمني', en: 'Clearance Category' },
+  clearance_status: { ar: 'حالة الاعتماد', en: 'Clearance Status' },
+  table_label: { ar: 'الطاولة', en: 'Table' },
+  event_code: { ar: 'رمز الفعالية', en: 'Event Code' },
+  event_title: { ar: 'عنوان الفعالية', en: 'Event Title' },
+  hall_name: { ar: 'القاعة', en: 'Hall' },
+  is_checked_in: { ar: 'تم تسجيل الدخول', en: 'Checked In' },
+  checked_in_at: { ar: 'وقت الدخول', en: 'Checked In At' },
+  valid_from: { ar: 'صالح من', en: 'Valid From' },
+  valid_until: { ar: 'صالح حتى', en: 'Valid Until' },
+  entry_allowance: { ar: 'سماحية الدخول', en: 'Entry Allowance' },
+  capacity_banquet: { ar: 'سعة الولائم', en: 'Banquet Capacity' },
+  capacity_theater: { ar: 'سعة المسرح', en: 'Theater Capacity' },
+  base_price: { ar: 'السعر الأساسي', en: 'Base Price' },
+  morning_price: { ar: 'سعر الصباح/المقيل', en: 'Maqil / Morning' },
+  evening_price: { ar: 'سعر المساء/الزفة', en: 'Zaffa / Evening' },
+  full_day_price: { ar: 'سعر اليوم الكامل', en: 'Full Day Price' },
+  hold_expires_at: { ar: 'انتهاء المهلة', en: 'Hold Expires' },
+  start_time: { ar: 'تاريخ البدء', en: 'Start Time' },
+  amount_due: { ar: 'المبلغ المستحق', en: 'Amount Due' },
+  paid_amount: { ar: 'المدفوع', en: 'Paid' },
+  due_date: { ar: 'تاريخ الاستحقاق', en: 'Due Date' },
+  status: { ar: 'الحالة', en: 'Status' },
+  current_status: { ar: 'الحالة الحالية', en: 'Current Status' },
+  note: { ar: 'الملاحظة', en: 'Note' },
+  slug: { ar: 'المعرّف', en: 'Slug' },
+  tenant_slug: { ar: 'معرّف المنشأة', en: 'Tenant Slug' },
+  tier: { ar: 'الباقة', en: 'Tier' },
+  price_monthly_usd: { ar: 'السعر الشهري ($)', en: 'Monthly ($)' },
+  max_halls: { ar: 'أقصى عدد قاعات', en: 'Max Halls' },
+  max_staff_users: { ar: 'أقصى عدد موظفين', en: 'Max Staff' },
+  max_monthly_bookings: { ar: 'حجوزات شهرية', en: 'Monthly Bookings' },
+  monthly_whatsapp_quota: { ar: 'حصّة واتساب الشهرية', en: 'WhatsApp Quota' },
+  trigger_type: { ar: 'نوع النسخة', en: 'Trigger Type' },
+  daily_enabled: { ar: 'النسخ اليومي', en: 'Daily Backup' },
+  weekly_enabled: { ar: 'النسخ الأسبوعي', en: 'Weekly Backup' },
+  retention_days: { ar: 'الاحتفاظ (أيام)', en: 'Retention (Days)' },
+  public_messages_count: { ar: 'الرسائل العامة', en: 'Public Messages' },
+  show_on_public_agenda: { ar: 'الأجندة العامة', en: 'Public Agenda' },
+  public_agenda_display_mode: { ar: 'وضع العرض العام', en: 'Display Mode' },
+  beo_version: { ar: 'نسخة BEO', en: 'BEO Version' },
+  imported_guests: { ar: 'ضيوف مستوردون', en: 'Imported Guests' },
+  imported_items: { ar: 'أصناف مستوردة', en: 'Imported Items' },
+  latitude: { ar: 'خط العرض', en: 'Latitude' },
+  longitude: { ar: 'خط الطول', en: 'Longitude' },
+  address: { ar: 'العنوان', en: 'Address' },
+  city: { ar: 'المدينة', en: 'City' },
+  country: { ar: 'الدولة', en: 'Country' },
+};
+
+function localizeScreenField(key: string, locale: 'ar' | 'en'): string {
+  const hit = SCREEN_FIELD_LABELS[key];
+  if (hit) return locale === 'ar' ? hit.ar : hit.en;
+  return key.replace(/_/g, ' ');
+}
+
+function isLtrScreenValue(val: unknown): boolean {
+  if (typeof val === 'number') return true;
+  if (typeof val !== 'string') return false;
+  const s = val.trim();
+  if (!s) return false;
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return true;
+  if (/^[\d.,:+/-]+(\s*(YER|SAR|USD|UTC))?$/i.test(s)) return true;
+  if (/^[A-Za-z0-9_.:-]+$/.test(s)) return true;
+  return false;
+}
+
+function formatScreenValue(val: unknown, locale: 'ar' | 'en' = 'ar'): string {
   if (val === null || val === undefined) return '-';
-  if (typeof val === 'boolean') return val ? '✓' : '✗';
-  if (typeof val === 'number') return String(val);
-  if (typeof val === 'string') return val;
+  if (typeof val === 'boolean') {
+    if (locale === 'ar') return val ? '✓ نعم' : '✗ لا';
+    return val ? '✓ Yes' : '✗ No';
+  }
+  if (typeof val === 'number') {
+    return Number.isInteger(val) ? String(val) : val.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  }
+  if (typeof val === 'string') {
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(val)) {
+      return val.slice(0, 16).replace('T', ' ');
+    }
+    return val;
+  }
   try {
     return JSON.stringify(val);
   } catch {
@@ -66,11 +198,15 @@ function ScreenDataBlock({
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
 
   const scalarEntries = Object.entries(data).filter(
-    ([, v]) => v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
+    ([k, v]) =>
+      !HIDDEN_SCREEN_KEYS.has(k) &&
+      (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')
   );
-  const arrayEntries = Object.entries(data).filter(([, v]) => Array.isArray(v) && v.length > 0);
+  const arrayEntries = Object.entries(data).filter(
+    ([k, v]) => !HIDDEN_SCREEN_KEYS.has(k) && Array.isArray(v) && v.length > 0
+  );
   const objectEntries = Object.entries(data).filter(
-    ([k, v]) => v && typeof v === 'object' && !Array.isArray(v) && k !== 'security_scan'
+    ([k, v]) => v && typeof v === 'object' && !Array.isArray(v) && !HIDDEN_SCREEN_KEYS.has(k)
   );
 
   if (scalarEntries.length === 0 && arrayEntries.length === 0 && objectEntries.length === 0) {
@@ -81,14 +217,23 @@ function ScreenDataBlock({
     <div className="mt-2 space-y-2 rounded-xl border border-slate-200/80 bg-slate-50/90 p-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-950/70">
       {scalarEntries.length > 0 && (
         <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-          {scalarEntries.slice(0, 9).map(([k, v]) => (
-            <div key={k} className="rounded-lg border border-slate-200/70 bg-white px-2 py-1 dark:border-slate-800 dark:bg-slate-900">
-              <div className="truncate text-[10px] text-slate-400">{k.replace(/_/g, ' ')}</div>
-              <div dir="ltr" className="truncate font-mono text-[11px] font-bold text-slate-900 dark:text-white">
-                {formatScreenValue(v)}
+          {scalarEntries.slice(0, 9).map(([k, v]) => {
+            const formatted = formatScreenValue(v, locale);
+            const ltrVal = isLtrScreenValue(v);
+            return (
+              <div key={k} className="rounded-lg border border-slate-200/70 bg-white px-2 py-1 dark:border-slate-800 dark:bg-slate-900">
+                <div className="truncate text-[10px] text-slate-500 dark:text-slate-400">
+                  {localizeScreenField(k, locale)}
+                </div>
+                <div
+                  dir={ltrVal ? 'ltr' : undefined}
+                  className={`truncate text-[11px] font-bold text-slate-900 dark:text-white ${ltrVal ? 'font-mono' : ''}`}
+                >
+                  {formatted}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -96,18 +241,28 @@ function ScreenDataBlock({
         const obj = v as Record<string, unknown>;
         return (
           <div key={k} className="rounded-lg border border-slate-200/70 bg-white p-2 dark:border-slate-800 dark:bg-slate-900">
-            <div className="mb-1 text-[10px] font-bold uppercase text-slate-400">{k.replace(/_/g, ' ')}</div>
+            <div className="mb-1 text-[10px] font-bold text-slate-500 dark:text-slate-400">
+              {localizeScreenField(k, locale)}
+            </div>
             <div className="grid grid-cols-2 gap-1.5">
               {Object.entries(obj)
+                .filter(([subK]) => !HIDDEN_SCREEN_KEYS.has(subK))
                 .slice(0, 6)
-                .map(([subK, subV]) => (
-                  <div key={subK} className="min-w-0">
-                    <span className="text-[10px] text-slate-400">{subK}: </span>
-                    <span dir="ltr" className="break-all font-mono text-[10px] font-semibold text-slate-800 dark:text-slate-200">
-                      {formatScreenValue(subV)}
-                    </span>
-                  </div>
-                ))}
+                .map(([subK, subV]) => {
+                  const formatted = formatScreenValue(subV, locale);
+                  const ltrVal = isLtrScreenValue(subV);
+                  return (
+                    <div key={subK} className="min-w-0">
+                      <span className="text-[10px] text-slate-400">{localizeScreenField(subK, locale)}: </span>
+                      <span
+                        dir={ltrVal ? 'ltr' : undefined}
+                        className={`break-all text-[10px] font-semibold text-slate-800 dark:text-slate-200 ${ltrVal ? 'font-mono' : ''}`}
+                      >
+                        {formatted}
+                      </span>
+                    </div>
+                  );
+                })}
             </div>
           </div>
         );
@@ -117,8 +272,8 @@ function ScreenDataBlock({
         const rows = (arr as unknown[]).slice(0, 5);
         return (
           <div key={k} className="space-y-1">
-            <div className="text-[10px] font-bold uppercase tracking-wide text-[var(--brand-primary,#D4AF37)]">
-              {k.replace(/_/g, ' ')} ({(arr as unknown[]).length})
+            <div className="text-[10px] font-bold tracking-wide text-[var(--brand-primary,#D4AF37)]">
+              {localizeScreenField(k, locale)} (<span dir="ltr">{(arr as unknown[]).length}</span>)
             </div>
             <div className="space-y-1">
               {rows.map((row, i) => {
@@ -140,15 +295,22 @@ function ScreenDataBlock({
                       <div className="truncate font-bold text-slate-800 dark:text-slate-100">
                         {String(obj.name || obj.title || obj.event_code || obj.code || obj.slug || `#${i + 1}`)}
                       </div>
-                      <div dir="ltr" className="flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-[10px] text-slate-500">
+                      <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] text-slate-500">
                         {Object.entries(obj)
-                          .filter(([fk]) => !['id', 'maps_url', 'name', 'title'].includes(fk))
+                          .filter(([fk]) => !HIDDEN_SCREEN_KEYS.has(fk) && !['maps_url', 'name', 'title'].includes(fk))
                           .slice(0, 4)
-                          .map(([fk, fv]) => (
-                            <span key={fk}>
-                              {fk}:{formatScreenValue(fv)}
-                            </span>
-                          ))}
+                          .map(([fk, fv]) => {
+                            const formatted = formatScreenValue(fv, locale);
+                            const ltrVal = isLtrScreenValue(fv);
+                            return (
+                              <span key={fk}>
+                                {localizeScreenField(fk, locale)}:{' '}
+                                <span dir={ltrVal ? 'ltr' : undefined} className={ltrVal ? 'font-mono font-semibold' : 'font-semibold'}>
+                                  {formatted}
+                                </span>
+                              </span>
+                            );
+                          })}
                       </div>
                     </div>
                     {mapsUrl && (
@@ -208,6 +370,8 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
   const [error, setError] = useState<string | null>(null);
   const [hideDropdownOpen, setHideDropdownOpen] = useState(false);
   const [gateScannerOpen, setGateScannerOpen] = useState(false);
+  const [openLiveCameraSignal, setOpenLiveCameraSignal] = useState(0);
+  const [suggestedPrompts, setSuggestedPrompts] = useState<AgentSuggestedPrompt[]>([]);
 
   const hasGateClearanceTool = Boolean(
     sessionProfile?.allowed_tools?.some((t) => t.tool_name === 'verify_gate_pass_clearance')
@@ -218,6 +382,12 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
       setGateScannerOpen(true);
     }
   }, [sessionProfile?.staff_role]);
+
+  useEffect(() => {
+    if (Array.isArray(sessionProfile?.suggested_prompts)) {
+      setSuggestedPrompts(sessionProfile.suggested_prompts);
+    }
+  }, [sessionProfile?.suggested_prompts]);
 
   // Archive state
   const [archivedFilter, setArchivedFilter] = useState(false);
@@ -326,6 +496,7 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
     setStreamingDraft('');
     setStreamingScreenData(null);
     setActiveAttachment(null);
+    setSuggestedPrompts(sessionProfile?.suggested_prompts || []);
     setError(null);
     setTab('CHAT');
   };
@@ -451,6 +622,10 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
               }
             } else if (eventName === 'done') {
               const assistantMsg = payload.assistant_message as AgentMessageItem | undefined;
+              const nextSuggestions = payload.suggested_prompts as AgentSuggestedPrompt[] | undefined;
+              if (Array.isArray(nextSuggestions)) {
+                setSuggestedPrompts(nextSuggestions);
+              }
               if (assistantMsg?.id) {
                 if (assistantMsg.conversation_id) {
                   resolvedConvId = assistantMsg.conversation_id;
@@ -638,6 +813,55 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
 
   const quickTools = useMemo(() => (sessionProfile?.allowed_tools || []).slice(0, 4), [sessionProfile?.allowed_tools]);
 
+  const activeFollowUpPrompts = useMemo<AgentSuggestedPrompt[]>(() => {
+    if (suggestedPrompts.length > 0) return suggestedPrompts;
+    if (Array.isArray(sessionProfile?.suggested_prompts) && sessionProfile.suggested_prompts.length > 0) {
+      return sessionProfile.suggested_prompts;
+    }
+    const base: AgentSuggestedPrompt[] = [
+      {
+        label_ar: 'نبذة عن النظام',
+        label_en: 'About EventLedger',
+        prompt_ar: 'تحدثني قليلاً عن هذا النظام وما يمكنك فعله',
+        prompt_en: 'Tell me about this system and what you can do',
+        tool_name: null,
+        mutating: false,
+      },
+      ...quickTools.map((t) => ({
+        label_ar: t.title_ar,
+        label_en: t.title_en,
+        prompt_ar: t.title_ar,
+        prompt_en: t.title_en,
+        tool_name: t.tool_name,
+        mutating: t.mutating,
+      })),
+    ];
+    return base.slice(0, 4);
+  }, [quickTools, sessionProfile?.suggested_prompts, suggestedPrompts]);
+
+  const handleSelectSuggestedPrompt = useCallback(
+    (prompt: AgentSuggestedPrompt) => {
+      if (sending) return;
+      if (prompt.tool_name === 'verify_gate_pass_clearance') {
+        setTab('CHAT');
+        setGateScannerOpen(true);
+        setOpenLiveCameraSignal((n) => n + 1);
+        return;
+      }
+      const promptText = isRtl ? prompt.prompt_ar : prompt.prompt_en;
+      if (prompt.mutating) {
+        setInputValue(promptText);
+        return;
+      }
+      void executeAgentTurn({
+        text: promptText,
+        requestedTool: prompt.tool_name || undefined,
+        inputMode: 'text',
+      });
+    },
+    [executeAgentTurn, isRtl, sending]
+  );
+
   const latestScreenData = useMemo(() => {
     if (streamingScreenData) return streamingScreenData;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -656,17 +880,17 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
 
   const realmBadge =
     effectiveRealm === 'PLATFORM'
-      ? { label: tr('مستشار المنصة السيادي', 'PLATFORM STRATEGIST'), cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' }
+      ? { label: tr('مستشار المنصة الذكي', 'PLATFORM STRATEGIST'), cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' }
       : effectiveRealm === 'CLIENT'
-        ? { label: tr('مرافق الضيافة', 'CLIENT CONCIERGE'), cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' }
-        : { label: tr('زميل التشغيل', 'TENANT COWORKER'), cls: 'bg-sky-500/20 text-sky-300 border-sky-500/40' };
+        ? { label: tr('مرافق الضيافة الذكي', 'CLIENT CONCIERGE'), cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' }
+        : { label: tr('مساعد القاعة الذكي', 'SMART HALL ASSISTANT'), cls: 'bg-sky-500/20 text-sky-300 border-sky-500/40' };
 
   return (
     <div
       dir={isRtl ? 'rtl' : 'ltr'}
       role="dialog"
       aria-modal="true"
-      aria-label={sessionProfile?.persona_title || tr('المساعد الذكي والزميل الصوتي', 'Multi-Identity AI Coworker')}
+      aria-label={sessionProfile?.persona_title || tr('مساعد القاعة الذكي', 'Smart Hall Assistant')}
       onClick={(e) => {
         if (e.target === e.currentTarget) {
           setDrawerOpen(false);
@@ -697,7 +921,7 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                 )}
               </div>
               <h2 className="mt-1.5 truncate text-sm font-bold text-white">
-                {sessionProfile?.persona_title || tr('المساعد الذكي متعدد الهويات', 'Multi-Identity AI Coworker')}
+                {sessionProfile?.persona_title || tr('مساعد القاعة الذكي', 'Smart Hall Assistant')}
               </h2>
             </div>
 
@@ -963,6 +1187,7 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                         effectiveRealm={effectiveRealm}
                         effectiveSlug={effectiveSlug}
                         conversationId={activeConversationId}
+                        openLiveCameraSignal={openLiveCameraSignal}
                         onError={setError}
                       />
                     )}
@@ -972,39 +1197,28 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                 {messages.length === 0 && !streamingDraft && (
                   <div className="space-y-3 rounded-2xl border border-[var(--brand-primary,#D4AF37)]/40 bg-white p-4 shadow-sm dark:bg-slate-900/70">
                     <div className="text-xs font-bold text-[var(--brand-primary,#D4AF37)]">
-                      {sessionProfile?.persona_title}
+                      {sessionProfile?.persona_title || tr('مساعد القاعة الذكي', 'Smart Hall Assistant')}
                     </div>
                     <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-200">
                       {sessionProfile?.greeting ||
                         tr(
-                          'مرحباً بك! اسألني صوتياً أو نصياً، أو التقط صورة لإيصال كريمي/جيب أو قائمة ضيوف وسأقرؤها لك بأمان.',
-                          'Welcome! Ask via text or voice, or paste/upload a receipt, guest list, or BEO file.'
+                          'مرحباً بك! أنا مساعد القاعة الذكي — تحدث معي صوتياً أو نصياً، أو التقط صورة لإيصال أو ملف ضيوف وسأساعدك فوراً.',
+                          'Welcome! I am your Smart Hall Assistant — ask via text or voice, or upload a receipt, guest list, or BEO file.'
                         )}
                     </p>
 
-                    {quickTools.length > 0 && (
+                    {activeFollowUpPrompts.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 pt-1">
-                        {quickTools.map((tool) => (
+                        {activeFollowUpPrompts.map((chip, idx) => (
                           <button
-                            key={tool.tool_name}
+                            key={`${chip.tool_name || 'conv'}-${idx}`}
                             type="button"
                             disabled={sending}
-                            onClick={() => {
-                              const promptText = isRtl ? tool.title_ar : tool.title_en;
-                              if (tool.mutating) {
-                                setInputValue(promptText);
-                              } else {
-                                void executeAgentTurn({
-                                  text: promptText,
-                                  requestedTool: tool.tool_name,
-                                  inputMode: 'text',
-                                });
-                              }
-                            }}
+                            onClick={() => handleSelectSuggestedPrompt(chip)}
                             className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-semibold text-slate-700 transition hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-950 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:text-white"
                           >
-                            {tool.mutating ? '⚡ ' : ''}
-                            {isRtl ? tool.title_ar : tool.title_en}
+                            {chip.tool_name === 'verify_gate_pass_clearance' ? '📷 ' : chip.mutating ? '⚡ ' : '✦ '}
+                            {isRtl ? chip.label_ar : chip.label_en}
                           </button>
                         ))}
                       </div>
@@ -1153,6 +1367,23 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                   />
                 )}
 
+                {messages.length > 0 && !sending && !streamingDraft && activeFollowUpPrompts.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {activeFollowUpPrompts.map((chip, idx) => (
+                      <button
+                        key={`followup-${chip.tool_name || 'conv'}-${idx}`}
+                        type="button"
+                        disabled={sending}
+                        onClick={() => handleSelectSuggestedPrompt(chip)}
+                        className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 shadow-sm transition hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-950 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:text-white"
+                      >
+                        {chip.tool_name === 'verify_gate_pass_clearance' ? '📷 ' : chip.mutating ? '⚡ ' : '✦ '}
+                        {isRtl ? chip.label_ar : chip.label_en}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 <div ref={scrollEndRef} />
               </div>
 
@@ -1180,7 +1411,7 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                   <input
                     ref={cameraInputRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/*"
                     capture="environment"
                     className="hidden"
                     onChange={(e) => {

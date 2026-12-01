@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Check,
@@ -9,12 +9,15 @@ import {
   QrCode,
   ShieldAlert,
   Square,
+  Upload,
   Volume2,
   X,
   XCircle,
 } from 'lucide-react';
 import { useAgentDock } from '@/components/agent/AgentDockProvider';
+import { LiveQrCameraScanner } from '@/components/agent/LiveQrCameraScanner';
 import { apiFetch } from '@/lib/api';
+import { decodeQrFromImageFile, tryNativeCapacitorQrScan } from '@/lib/qr-decoder';
 import type {
   AgentActionAuditItem,
   AgentGatePassDetails,
@@ -28,6 +31,7 @@ export function GateClearanceScannerPanel({
   effectiveSlug,
   conversationId,
   eventIdFilter,
+  openLiveCameraSignal,
   onActionConfirmed,
   onStagedProposal,
   onError,
@@ -37,115 +41,165 @@ export function GateClearanceScannerPanel({
   effectiveSlug: string;
   conversationId?: string | null;
   eventIdFilter?: string;
+  openLiveCameraSignal?: number;
   onActionConfirmed?: (resultSummary: Record<string, unknown>, passDetails: AgentGatePassDetails | null) => void;
   onStagedProposal?: (action: AgentActionAuditItem) => void;
   onError?: (msg: string) => void;
 }) {
   const { voice, isOnline } = useAgentDock();
   const isRtl = locale === 'ar';
-  const tr = (ar: string, en: string) => (isRtl ? ar : en);
+  const tr = useCallback((ar: string, en: string) => (isRtl ? ar : en), [isRtl]);
 
   const [qrInput, setQrInput] = useState('');
+  const [liveCameraOpen, setLiveCameraOpen] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [result, setResult] = useState<AgentGateVerifyResponse | null>(null);
   const [pendingAction, setPendingAction] = useState<AgentActionAuditItem | null>(null);
 
-  const cameraFileRef = useRef<HTMLInputElement>(null);
+  const uploadFileRef = useRef<HTMLInputElement>(null);
 
-  const speakClauses = (res: AgentGateVerifyResponse) => {
-    voice.prepareNewVoiceTurn(conversationId ?? null);
-    const clauses = Array.isArray(res.voice_clauses) ? res.voice_clauses : [];
-    if (clauses.length > 0) {
-      clauses.forEach((pkt) => voice.enqueueClause(pkt, { conversationId: conversationId ?? null }));
-    } else if (res.spoken_announcement) {
-      voice.enqueueClause({
-        index: 0,
-        text: res.spoken_announcement,
-        char_start: 0,
-        char_end: res.spoken_announcement.length,
-        estimated_duration_ms: 2200,
-        lang_tag: locale === 'ar' ? 'ar-YE' : 'en-US',
-        voice_gender: 'FEMALE',
-        voice_tone: 'FORMAL',
-        speaking_rate: 1.0,
-      });
-    }
-  };
+  const speakClauses = useCallback(
+    (res: AgentGateVerifyResponse) => {
+      voice.prepareNewVoiceTurn(conversationId ?? null);
+      const clauses = Array.isArray(res.voice_clauses) ? res.voice_clauses : [];
+      if (clauses.length > 0) {
+        clauses.forEach((pkt) => voice.enqueueClause(pkt, { conversationId: conversationId ?? null }));
+      } else if (res.spoken_announcement) {
+        voice.enqueueClause({
+          index: 0,
+          text: res.spoken_announcement,
+          char_start: 0,
+          char_end: res.spoken_announcement.length,
+          estimated_duration_ms: 2200,
+          lang_tag: locale === 'ar' ? 'ar-YE' : 'en-US',
+          voice_gender: 'FEMALE',
+          voice_tone: 'FORMAL',
+          speaking_rate: 1.0,
+        });
+      }
+    },
+    [conversationId, locale, voice]
+  );
 
-  const applyVerifyResult = (res: AgentGateVerifyResponse) => {
-    setResult(res);
-    setPendingAction(res.pending_action ?? null);
-    if (res.pending_action) {
-      onStagedProposal?.(res.pending_action);
-    }
-    speakClauses(res);
-  };
+  const applyVerifyResult = useCallback(
+    (res: AgentGateVerifyResponse) => {
+      setResult(res);
+      setPendingAction(res.pending_action ?? null);
+      if (res.pending_action) {
+        onStagedProposal?.(res.pending_action);
+      }
+      speakClauses(res);
+    },
+    [onStagedProposal, speakClauses]
+  );
+
+  const verifyQrPayload = useCallback(
+    async (rawPayload: string) => {
+      const clean = rawPayload.trim();
+      if (!clean || !effectiveRealm || verifying) return;
+      if (!isOnline) {
+        onError?.(
+          tr(
+            'فحص البوابة بالذكاء الاصطناعي يتطلب اتصالاً؛ استخدم صفحة البوابة /gate للتحقق المحلي.',
+            'Online connection required here; use /gate Offline Manifest mode when disconnected.'
+          )
+        );
+        return;
+      }
+
+      setVerifying(true);
+      try {
+        const res = await apiFetch<AgentGateVerifyResponse>(
+          '/api/v1/agent/gate/verify',
+          {
+            method: 'POST',
+            silentProgress: true,
+            realmOverride: effectiveRealm,
+            slugOverride: effectiveSlug || undefined,
+            body: {
+              qr_payload: clean,
+              event_id: eventIdFilter || undefined,
+              locale,
+              stage_checkin_proposal: true,
+              synthesize_audio: true,
+              conversation_id: conversationId || undefined,
+            },
+          },
+          effectiveSlug || undefined
+        );
+        applyVerifyResult(res);
+      } catch (err) {
+        onError?.(err instanceof Error ? err.message : tr('تعذر فحص التصريح.', 'Failed to verify gate clearance.'));
+      } finally {
+        setVerifying(false);
+      }
+    },
+    [
+      applyVerifyResult,
+      conversationId,
+      effectiveRealm,
+      effectiveSlug,
+      eventIdFilter,
+      isOnline,
+      locale,
+      onError,
+      tr,
+      verifying,
+    ]
+  );
 
   const handleVerifyQr = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const clean = qrInput.trim();
-    if (!clean || !effectiveRealm || verifying) return;
+    await verifyQrPayload(qrInput);
+  };
+
+  const handleStartLiveCamera = useCallback(async () => {
+    if (verifying) return;
+    if (liveCameraOpen) {
+      setLiveCameraOpen(false);
+      return;
+    }
+
+    const capRes = await tryNativeCapacitorQrScan(locale);
+    if (capRes.status === 'SCANNED') {
+      setQrInput(capRes.raw);
+      await verifyQrPayload(capRes.raw);
+      return;
+    }
+    if (capRes.status === 'CANCELLED') {
+      return;
+    }
+    if (capRes.status === 'PERMISSION_DENIED') {
+      onError?.(tr('يرجى السماح بالوصول إلى الكاميرا لمسح رمز QR.', 'Please allow camera permission to scan QR codes.'));
+      return;
+    }
+
+    setLiveCameraOpen(true);
+  }, [liveCameraOpen, locale, onError, tr, verifying, verifyQrPayload]);
+
+  useEffect(() => {
+    if (openLiveCameraSignal && openLiveCameraSignal > 0) {
+      setLiveCameraOpen(true);
+    }
+  }, [openLiveCameraSignal]);
+
+  const handleUploadedImage = async (file: File) => {
+    if (!effectiveRealm || verifying) return;
     if (!isOnline) {
       onError?.(
         tr(
-          'فحص البوابة بالذكاء الاصطناعي يتطلب اتصالاً؛ استخدم صفحة البوابة /gate للتحقق المحلي.',
-          'Online connection required here; use /gate Offline Manifest mode when disconnected.'
+          'فحص صورة التصريح يتطلب اتصالاً؛ استخدم صفحة البوابة /gate للتحقق المحلي.',
+          'Online connection required; use /gate Offline Manifest mode when disconnected.'
         )
       );
       return;
     }
-
     setVerifying(true);
     try {
-      const res = await apiFetch<AgentGateVerifyResponse>(
-        '/api/v1/agent/gate/verify',
-        {
-          method: 'POST',
-          silentProgress: true,
-          realmOverride: effectiveRealm,
-          slugOverride: effectiveSlug || undefined,
-          body: {
-            qr_payload: clean,
-            event_id: eventIdFilter || undefined,
-            locale,
-            stage_checkin_proposal: true,
-            synthesize_audio: true,
-            conversation_id: conversationId || undefined,
-          },
-        },
-        effectiveSlug || undefined
-      );
-      applyVerifyResult(res);
-    } catch (err) {
-      onError?.(err instanceof Error ? err.message : tr('تعذر فحص التصريح.', 'Failed to verify gate clearance.'));
-    } finally {
-      setVerifying(false);
-    }
-  };
-
-  const handleCameraImage = async (file: File) => {
-    if (!effectiveRealm || verifying) return;
-    setVerifying(true);
-    try {
-      let qrHint = '';
-      if (typeof window !== 'undefined' && typeof createImageBitmap === 'function') {
-        const win = window as unknown as {
-          BarcodeDetector?: new (opts: { formats: string[] }) => {
-            detect: (src: ImageBitmap) => Promise<{ rawValue?: string }[]>;
-          };
-        };
-        if (win.BarcodeDetector) {
-          try {
-            const bmp = await createImageBitmap(file);
-            const detector = new win.BarcodeDetector({ formats: ['qr_code'] });
-            const hits = await detector.detect(bmp);
-            qrHint = hits?.[0]?.rawValue?.trim() || '';
-            bmp.close?.();
-          } catch {
-            qrHint = '';
-          }
-        }
+      const qrHint = await decodeQrFromImageFile(file);
+      if (qrHint) {
+        setQrInput(qrHint);
       }
 
       const fd = new FormData();
@@ -258,21 +312,20 @@ export function GateClearanceScannerPanel({
           <span>{tr('فحص تصريح البوابة والتحقق الصوتي', 'Gate QR Clearance & Spoken Check')}</span>
         </div>
         <span className="rounded bg-[var(--brand-primary,#D4AF37)]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#D4AF37]">
-          SECURITY
+          {tr('البوابة الأمنية', 'SECURITY GATE')}
         </span>
       </div>
 
       <form onSubmit={(e) => void handleVerifyQr(e)} className="flex flex-wrap gap-1.5">
         <input
-          ref={cameraFileRef}
+          ref={uploadFileRef}
           type="file"
           accept="image/png,image/jpeg,image/webp"
-          capture="environment"
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
             e.target.value = '';
-            if (f) void handleCameraImage(f);
+            if (f) void handleUploadedImage(f);
           }}
         />
         <input
@@ -280,7 +333,7 @@ export function GateClearanceScannerPanel({
           value={qrInput}
           onChange={(e) => setQrInput(e.target.value)}
           placeholder="QR-EVT-..."
-          className="min-h-[36px] min-w-[140px] flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 font-mono text-xs outline-none focus:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-950"
+          className="min-h-[36px] min-w-[130px] flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 font-mono text-xs outline-none focus:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-950"
         />
         <button
           type="submit"
@@ -293,14 +346,41 @@ export function GateClearanceScannerPanel({
         <button
           type="button"
           disabled={verifying}
-          onClick={() => cameraFileRef.current?.click()}
-          title={tr('فحص صورة الكود بالكاميرا', 'Camera Pass Check')}
-          className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 font-semibold text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] disabled:opacity-50 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200"
+          onClick={() => void handleStartLiveCamera()}
+          title={tr('تشغيل الكاميرا المباشرة لمسح QR', 'Open live camera QR scanner')}
+          className={`inline-flex min-h-[36px] items-center gap-1 rounded-lg border px-2.5 font-bold transition disabled:opacity-50 ${
+            liveCameraOpen
+              ? 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+              : 'border-[var(--brand-primary,#D4AF37)]/60 bg-[var(--brand-primary,#D4AF37)]/10 text-amber-800 hover:bg-[var(--brand-primary,#D4AF37)] hover:text-slate-950 dark:text-[#D4AF37]'
+          }`}
         >
           <Camera className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">{tr('كاميرا', 'Camera')}</span>
+          <span>{liveCameraOpen ? tr('إيقاف الكاميرا', 'Stop Cam') : tr('مسح بالكاميرا', 'Scan Camera')}</span>
+        </button>
+        <button
+          type="button"
+          disabled={verifying}
+          onClick={() => uploadFileRef.current?.click()}
+          title={tr('رفع صورة أو ملف للتصريح كخيار بديل', 'Upload pass image as secondary option')}
+          className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 font-semibold text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] disabled:opacity-50 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200"
+        >
+          <Upload className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">{tr('رفع صورة / ملف', 'Upload Image')}</span>
         </button>
       </form>
+
+      <LiveQrCameraScanner
+        locale={locale}
+        active={liveCameraOpen}
+        compact
+        onDecoded={(decoded) => {
+          setLiveCameraOpen(false);
+          setQrInput(decoded);
+          void verifyQrPayload(decoded);
+        }}
+        onClose={() => setLiveCameraOpen(false)}
+        onRequestFileUpload={() => uploadFileRef.current?.click()}
+      />
 
       {result && (
         <div className={`space-y-2 rounded-xl border p-2.5 ${verdictStyle}`}>
@@ -344,15 +424,18 @@ export function GateClearanceScannerPanel({
                 <span className="text-slate-400">{tr('الضيف: ', 'Guest: ')}</span>
                 <span className="font-bold">{result.pass_details.guest_display_name}</span>
               </div>
-              <div dir="ltr" className="font-mono">
-                <span className="text-slate-400">Tier: </span>
-                <span className="font-bold">{result.pass_details.vip_tier}</span>
-                <span> · x{result.pass_details.party_count}</span>
+              <div>
+                <span className="text-slate-400">{tr('الفئة والعدد: ', 'Tier & Count: ')}</span>
+                <span dir="ltr" className="font-mono font-bold">
+                  {result.pass_details.vip_tier} · x{result.pass_details.party_count}
+                </span>
               </div>
               {result.pass_details.event_code && (
-                <div dir="ltr" className="font-mono">
-                  <span className="text-slate-400">Event: </span>
-                  <span className="font-bold">{result.pass_details.event_code}</span>
+                <div>
+                  <span className="text-slate-400">{tr('الفعالية: ', 'Event: ')}</span>
+                  <span dir="ltr" className="font-mono font-bold">
+                    {result.pass_details.event_code}
+                  </span>
                 </div>
               )}
               {result.pass_details.hall_name && (

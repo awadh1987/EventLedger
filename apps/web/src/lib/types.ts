@@ -558,6 +558,15 @@ export interface AgentAllowedTool {
   title_en: string;
 }
 
+export interface AgentSuggestedPrompt {
+  label_ar: string;
+  label_en: string;
+  prompt_ar: string;
+  prompt_en: string;
+  tool_name?: string | null;
+  mutating?: boolean;
+}
+
 export interface AgentSessionProfile {
   portal_realm: AgentPortalRealm;
   identity_mode: AgentIdentityMode;
@@ -576,6 +585,7 @@ export interface AgentSessionProfile {
   greeting_ar: string;
   greeting_en: string;
   allowed_tools: AgentAllowedTool[];
+  suggested_prompts?: AgentSuggestedPrompt[];
   preferences: AgentUserPreferences;
 }
 

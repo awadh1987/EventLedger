@@ -268,11 +268,11 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
     if (mounted && user) {
       list.push({
         labelAr: isLauncherHidden
-          ? 'إظهار وفتح المساعد الذكي (Ctrl+Shift+A)'
-          : 'فتح المساعد الذكي والزميل الصوتي (Ctrl+Shift+A)',
+          ? 'إظهار وفتح مساعد القاعة الذكي (Ctrl+Shift+A)'
+          : 'فتح مساعد القاعة الذكي (Ctrl+Shift+A)',
         labelEn: isLauncherHidden
-          ? 'Show & Open AI Assistant (Ctrl+Shift+A)'
-          : 'Open AI Assistant & Voice Coworker (Ctrl+Shift+A)',
+          ? 'Show & Open Smart Hall Assistant (Ctrl+Shift+A)'
+          : 'Open Smart Hall Assistant (Ctrl+Shift+A)',
         href: '#ai-assistant',
         action: () => {
           void restoreLauncherAndOpen();
@@ -683,8 +683,8 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
               <Sparkles className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
               <span>
                 {isLauncherHidden
-                  ? tr('إظهار المساعد الذكي', 'Show AI Assistant')
-                  : tr('فتح المساعد الذكي (Ctrl+Shift+A)', 'Open AI Assistant (Ctrl+Shift+A)')}
+                  ? tr('إظهار مساعد القاعة الذكي', 'Show Smart Hall Assistant')
+                  : tr('فتح مساعد القاعة الذكي (Ctrl+Shift+A)', 'Open Smart Hall Assistant (Ctrl+Shift+A)')}
               </span>
             </span>
             {isLauncherHidden && (

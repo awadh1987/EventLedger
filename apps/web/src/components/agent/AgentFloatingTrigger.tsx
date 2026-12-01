@@ -41,10 +41,10 @@ export function AgentFloatingTrigger({ locale }: { locale: 'ar' | 'en' }) {
 
   const shortPersona =
     effectiveRealm === 'PLATFORM'
-      ? tr('مستشار المنصة', 'Platform AI')
+      ? tr('مساعد القاعة الذكي — المنصة', 'Smart Hall AI — Platform')
       : effectiveRealm === 'CLIENT'
-        ? tr('مرافق الفعالية', 'Event Concierge')
-        : tr('زميل القاعة الذكي', 'Venue Coworker');
+        ? tr('مساعد القاعة الذكي — الضيافة', 'Smart Hall AI — Concierge')
+        : tr('مساعد القاعة الذكي', 'Smart Hall Assistant');
 
   return (
     <div
@@ -99,7 +99,7 @@ export function AgentFloatingTrigger({ locale }: { locale: 'ar' | 'en' }) {
             setHideMenuOpen(false);
             setDrawerOpen(true);
           }}
-          aria-label={tr('فتح المساعد والزميل الذكي', 'Open Smart AI Assistant')}
+          aria-label={tr('فتح مساعد القاعة الذكي', 'Open Smart Hall Assistant')}
           title={`${sessionProfile?.persona_title || shortPersona} (Ctrl+Shift+A)`}
           className="flex items-center gap-2 px-3.5 py-2.5 text-xs font-bold transition motion-reduce:transition-none hover:bg-white/5"
         >
