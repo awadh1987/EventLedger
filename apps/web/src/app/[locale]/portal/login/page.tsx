@@ -3,7 +3,7 @@
 import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { Building2, CheckCircle2, KeyRound, Loader2, MapPin, MessageSquare, RefreshCw, Search, Server, UserRound, X } from 'lucide-react';
+import { Building2, CheckCircle2, Eye, EyeOff, KeyRound, Loader2, MapPin, MessageSquare, RefreshCw, Search, Server, UserRound, X } from 'lucide-react';
 import {
   apiFetch,
   createIdempotencyKey,
@@ -154,6 +154,7 @@ function ClientPortalLoginInner() {
   const [newPassword, setNewPassword] = useState('');
   const [devOtp, setDevOtp] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [bookingCode, setBookingCode] = useState<string | null>(null);
@@ -477,7 +478,12 @@ function ClientPortalLoginInner() {
     return (
       <WorkspaceConnectScreen
         locale={locale}
-        onConnected={() => setShowConnect(false)}
+        onConnected={(cfg) => {
+          setSelectedSlug(cfg.slug || '');
+          setWorkspaceChoices([]);
+          setError(null);
+          setShowConnect(false);
+        }}
         onCancel={() => setShowConnect(false)}
       />
     );
@@ -616,13 +622,48 @@ function ClientPortalLoginInner() {
                 <label className={labelCls} htmlFor="cp-id">
                   {tr('البريد الإلكتروني أو رقم الجوال', 'Email or Phone')}
                 </label>
-                <input id="cp-id" dir="ltr" disabled={isSubmitting} required value={identifier} onChange={(e) => setIdentifier(e.target.value)} className={inputCls} />
+                <input
+                  id="cp-id"
+                  dir="ltr"
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={isSubmitting}
+                  required
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  className={inputCls}
+                />
               </div>
               <div>
                 <label className={labelCls} htmlFor="cp-pw">
                   {tr('كلمة المرور', 'Password')}
                 </label>
-                <input id="cp-pw" type="password" disabled={isSubmitting} required value={password} onChange={(e) => setPassword(e.target.value)} className={inputCls} />
+                <div dir="ltr" className="relative">
+                  <input
+                    id="cp-pw"
+                    dir="ltr"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    disabled={isSubmitting}
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className={`${inputCls} pl-3 pr-10`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? tr('إخفاء كلمة المرور', 'Hide password') : tr('إظهار كلمة المرور', 'Show password')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
               <button type="submit" disabled={isSubmitting} className={`${btnCls} inline-flex items-center justify-center gap-1.5`}>
                 {isSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}

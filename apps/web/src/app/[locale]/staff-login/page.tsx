@@ -3,11 +3,12 @@
 import React, { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useParams, usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { KeyRound, Loader2, MessageSquare, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, Loader2, MessageSquare, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
 import {
   apiFetch,
   createIdempotencyKey,
   getActiveTenantSlug,
+  getApiOrigin,
   getExplicitTenantSlugFromLocation,
   isNativeRuntime,
   localizedVenueName,
@@ -63,6 +64,7 @@ function StaffLoginInner() {
   const [devOtpHint, setDevOtpHint] = useState<string | null>(null);
   const [otpNotice, setOtpNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loginTenantSlug, setLoginTenantSlug] = useState<string>(explicitSlug || '');
   const [workspaceChoices, setWorkspaceChoices] = useState<
@@ -86,7 +88,12 @@ function StaffLoginInner() {
     return (
       <WorkspaceConnectScreen
         locale={locale}
-        onConnected={() => setShowConnect(false)}
+        onConnected={(cfg) => {
+          setLoginTenantSlug(cfg.slug || '');
+          setWorkspaceChoices([]);
+          setError(null);
+          setShowConnect(false);
+        }}
         onCancel={() => setShowConnect(false)}
       />
     );
@@ -344,8 +351,8 @@ function StaffLoginInner() {
           {
             method: 'POST',
             body: {
-              identifier,
-              otp_code: otpCode,
+              identifier: identifier.trim(),
+              otp_code: otpCode.trim(),
               ...(targetSlug ? { tenant_slug: targetSlug } : {}),
             },
             skipAuth: true,
@@ -552,6 +559,11 @@ function StaffLoginInner() {
                   {isRtl ? 'البريد الإلكتروني أو رقم الجوال' : 'Email or Phone'}
                 </label>
                 <input
+                  dir="ltr"
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
                   disabled={isSubmitting}
@@ -564,14 +576,29 @@ function StaffLoginInner() {
                 <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
                   {isRtl ? 'كلمة المرور' : 'Password'}
                 </label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  disabled={isSubmitting}
-                  required
-                  className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
-                />
+                <div dir="ltr" className="relative">
+                  <input
+                    dir="ltr"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    disabled={isSubmitting}
+                    required
+                    className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white py-2 pl-3 pr-10 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? (isRtl ? 'إخفاء كلمة المرور' : 'Hide password') : isRtl ? 'إظهار كلمة المرور' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
               {error && (
                 <div role="alert" className="flex items-start justify-between gap-2 rounded-lg bg-red-500/10 p-2.5 text-xs text-red-500">
@@ -732,14 +759,20 @@ function StaffLoginInner() {
               {isRtl ? 'هل أنت عميل؟ سجّل الدخول من بوابة العميل ›' : 'Are you a client? Go to the Client Portal sign-in ›'}
             </Link>
             {nativeApp && (
-              <button
-                type="button"
-                onClick={() => setShowConnect(true)}
-                className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-[11px] font-medium text-slate-500 transition hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-800 dark:border-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-              >
-                <Server className="h-3.5 w-3.5" />
-                <span>{isRtl ? 'إعدادات الخادم / الشبكة المحلية (LAN)' : 'Server & LAN Connection Settings'}</span>
-              </button>
+              <div className="mt-3 space-y-1.5">
+                <div dir="ltr" className="truncate rounded-md bg-slate-100 px-2.5 py-1 text-center font-mono text-[10px] text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+                  {getApiOrigin()}
+                  {loginTenantSlug ? ` · /${loginTenantSlug}` : ''}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowConnect(true)}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-[11px] font-medium text-slate-500 transition hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-800 dark:border-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                >
+                  <Server className="h-3.5 w-3.5" />
+                  <span>{isRtl ? 'إعدادات الخادم / الشبكة المحلية (LAN)' : 'Server & LAN Connection Settings'}</span>
+                </button>
+              </div>
             )}
           </div>
         </SpotlightCard>

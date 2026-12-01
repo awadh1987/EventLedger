@@ -6,7 +6,7 @@ import uuid as _uuid
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -207,7 +207,7 @@ def _build_ident_filter(identifier: str):
             phone_candidates.add(f"0{norm_digits[3:]}")
             phone_candidates.add(norm_digits[3:])
             phone_candidates.add(f"00{norm_digits}")
-    return or_(User.phone.in_(list(phone_candidates)), User.email == clean.lower())
+    return or_(User.phone.in_(list(phone_candidates)), func.lower(User.email) == clean.lower())
 
 
 async def _find_root_tenant_users(db: AsyncSession, identifier: str) -> list[tuple[User, Tenant]]:
@@ -234,7 +234,7 @@ async def _list_user_workspaces(db: AsyncSession, identifier: str) -> list[dict]
             select(User, Tenant)
             .join(Tenant, User.tenant_id == Tenant.id)
             .where(
-                or_(User.phone == clean, User.email == clean.lower()),
+                or_(User.phone == clean, func.lower(User.email) == clean.lower()),
                 User.is_active == True,  # noqa: E712
                 Tenant.is_active == True,  # noqa: E712
             )
