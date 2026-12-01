@@ -54,17 +54,17 @@ public class MainActivity extends BridgeActivity {
   }
 
   private String resolveAndConfigureLanguage(String langTag) {
-    String cleanTag = langTag == null ? "" : langTag.trim();
+    String cleanTag = langTag == null ? "" : langTag.trim().replace('_', '-');
     boolean isEnglish = cleanTag.toLowerCase(Locale.ROOT).startsWith("en");
     Locale[] candidates =
       isEnglish
         ? new Locale[] { Locale.US, Locale.ENGLISH }
         : new Locale[] {
-            !cleanTag.isEmpty() ? Locale.forLanguageTag(cleanTag) : new Locale("ar", "YE"),
-            new Locale("ar", "YE"),
-            new Locale("ar", "SA"),
-            new Locale("ar", "EG"),
-            new Locale("ar")
+            !cleanTag.isEmpty() ? Locale.forLanguageTag(cleanTag) : Locale.forLanguageTag("ar-YE"),
+            Locale.forLanguageTag("ar-YE"),
+            Locale.forLanguageTag("ar-SA"),
+            Locale.forLanguageTag("ar-EG"),
+            Locale.forLanguageTag("ar")
           };
 
     for (Locale candidate : candidates) {
