@@ -351,6 +351,8 @@ async def test_humanized_assistant_persona_routing_suggestions_and_gate_guards()
         assert "مساعد القاعة الذكي" in dov1["assistant_message"]["content"]
         assert "EventLedger" in dov1["assistant_message"]["content"]
         assert "•" not in (dov1["assistant_message"]["spoken_content"] or "")
+        assert "**" not in (dov1["assistant_message"]["spoken_content"] or "")
+        assert all("**" not in c and "•" not in c for c in (dov1.get("clauses") or []))
         assert "إيفنت ليدجر" in (dov1["assistant_message"]["spoken_content"] or "")
 
         ov2 = await client.post(
@@ -362,6 +364,7 @@ async def test_humanized_assistant_persona_routing_suggestions_and_gate_guards()
         dov2 = ov2.json()
         assert dov2["screen_data"] is None
         assert "Smart Hall Assistant" in dov2["assistant_message"]["content"]
+        assert "**" not in (dov2["assistant_message"]["spoken_content"] or "")
         assert dov2["assistant_message"]["content"] != dov1["assistant_message"]["content"]
 
         # 4. Daily ops briefing keyword fix ("التشغيل" no longer hijacked by BEO note) + SSE suggested_prompts

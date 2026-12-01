@@ -239,7 +239,7 @@ export function AgentSettingsTab({
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
             <Volume2 className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
-            <span>{tr('الصوت البشري واللهجة اليمنية', 'Voice Coworker & Yemeni Dialect')}</span>
+            <span>{tr('صوت مساعد القاعة الذكي واللهجة اليمنية', 'Smart Hall Assistant Voice & Dialect')}</span>
           </div>
           <label className="flex cursor-pointer items-center gap-1.5 font-semibold">
             <input

@@ -34,7 +34,7 @@ import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { ApiError, apiFetch, getAccessToken, getExplicitTenantSlugFromLocation, tenantPath } from '@/lib/api';
 import { parseUtcTimestamp } from '@/lib/hold-policy';
-import { decodeQrFromImageFile, tryNativeCapacitorQrScan } from '@/lib/qr-decoder';
+import { decodeQrFromImageFile, ensureCapacitorCameraPermission } from '@/lib/qr-decoder';
 import type {
   AgentActionAuditItem,
   AgentGateVerdict,
@@ -604,23 +604,8 @@ export default function SecurityGatePage() {
   );
 
   const scanWithCapacitor = async () => {
-    const capRes = await tryNativeCapacitorQrScan(locale, (notice) => {
-      setValidationState({
-        tone: 'AMBER',
-        title: notice.title,
-        detail: notice.detail,
-      });
-    });
-
-    if (capRes.status === 'SCANNED') {
-      setQrToken(capRes.raw);
-      await verifyToken(capRes.raw);
-      return;
-    }
-    if (capRes.status === 'CANCELLED') {
-      return;
-    }
-    if (capRes.status === 'PERMISSION_DENIED') {
+    const perm = await ensureCapacitorCameraPermission();
+    if (perm === 'DENIED') {
       setValidationState({
         tone: 'AMBER',
         title: isRtl ? 'إذن الكاميرا مطلوب' : 'Camera Permission Required',

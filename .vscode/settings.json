@@ -11,5 +11,13 @@
     "workbench.editor.decorations.colors": false,
     "css.customData": [
         ".vscode/tailwind.css-data.json"
+    ],
+    "java.errors.incompleteClasspath.severity": "ignore",
+    "java.import.exclusions": [
+        "**/node_modules/**",
+        "**/.metadata/**",
+        "**/archetype-resources/**",
+        "**/META-INF/maven/**",
+        "**/apps/mobile/android/**"
     ]
 }

@@ -142,6 +142,37 @@ export async function decodeQrFromImageFile(file: File): Promise<string> {
   });
 }
 
+export async function ensureCapacitorCameraPermission(): Promise<'GRANTED' | 'DENIED' | 'UNAVAILABLE'> {
+  if (typeof window === 'undefined') return 'UNAVAILABLE';
+  const w = window as unknown as {
+    Capacitor?: {
+      isNativePlatform?: () => boolean;
+      Plugins?: {
+        BarcodeScanner?: CapacitorBarcodeScannerPlugin;
+        BarcodeScanning?: CapacitorBarcodeScannerPlugin;
+      };
+    };
+  };
+  const cap = w.Capacitor;
+  const isNative = Boolean(cap?.isNativePlatform ? cap.isNativePlatform() : cap);
+  if (!isNative) return 'UNAVAILABLE';
+
+  const scanner = cap?.Plugins?.BarcodeScanner ?? cap?.Plugins?.BarcodeScanning;
+  if (!scanner?.checkPermissions) return 'GRANTED';
+
+  try {
+    const perm = await scanner.checkPermissions();
+    if (perm?.camera === 'granted') return 'GRANTED';
+    if (scanner.requestPermissions) {
+      const req = await scanner.requestPermissions();
+      return req?.camera === 'granted' ? 'GRANTED' : 'DENIED';
+    }
+  } catch {
+    // Allow getUserMedia WebView permission handler to prompt directly
+  }
+  return 'GRANTED';
+}
+
 export async function tryNativeCapacitorQrScan(
   locale: 'ar' | 'en',
   onNotice?: (notice: { title: string; detail: string }) => void

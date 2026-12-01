@@ -3,11 +3,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
-  Camera,
   Check,
   CheckCircle2,
   EyeOff,
   FileDown,
+  ImagePlus,
   Loader2,
   MapPin,
   MessageSquarePlus,
@@ -163,6 +163,44 @@ function isLtrScreenValue(val: unknown): boolean {
   if (/^[\d.,:+/-]+(\s*(YER|SAR|USD|UTC))?$/i.test(s)) return true;
   if (/^[A-Za-z0-9_.:-]+$/.test(s)) return true;
   return false;
+}
+
+function renderInlineBold(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={idx} className="font-extrabold text-slate-950 dark:text-white">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
+function FormattedAssistantText({ content }: { content: string }) {
+  const lines = (content || '').split('\n');
+  return (
+    <div className="space-y-1.5 break-words leading-relaxed">
+      {lines.map((rawLine, idx) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+          return <div key={idx} className="h-1" />;
+        }
+        if (trimmed.startsWith('• ') || trimmed.startsWith('- ')) {
+          const itemText = trimmed.slice(2).trim();
+          return (
+            <div key={idx} className="flex items-start gap-2">
+              <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--brand-primary,#D4AF37)]" />
+              <span className="min-w-0 flex-1">{renderInlineBold(itemText)}</span>
+            </div>
+          );
+        }
+        return <p key={idx}>{renderInlineBold(trimmed)}</p>;
+      })}
+    </div>
+  );
 }
 
 function formatScreenValue(val: unknown, locale: 'ar' | 'en' = 'ar'): string {
@@ -559,6 +597,7 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
 
       const useVoiceStream = Boolean(params.audioBase64) || params.inputMode === 'voice' || voiceEnabled;
       if (useVoiceStream) {
+        voice.unlockAudio();
         voice.prepareNewVoiceTurn(activeConversationId);
       } else {
         voice.stopPlaybackSilent();
@@ -571,22 +610,22 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
         const endpoint = useVoiceStream ? '/api/v1/agent/voice/stream' : '/api/v1/agent/chat/stream';
         const bodyPayload = useVoiceStream
           ? {
-              transcript: cleanText || undefined,
-              audio_base64: params.audioBase64 || undefined,
-              conversation_id: activeConversationId || undefined,
-              locale,
-              requested_tool: params.requestedTool || undefined,
-              tool_arguments: params.toolArguments || undefined,
-              synthesize_audio: true,
-            }
+            transcript: cleanText || undefined,
+            audio_base64: params.audioBase64 || undefined,
+            conversation_id: activeConversationId || undefined,
+            locale,
+            requested_tool: params.requestedTool || undefined,
+            tool_arguments: params.toolArguments || undefined,
+            synthesize_audio: true,
+          }
           : {
-              message: cleanText,
-              conversation_id: activeConversationId || undefined,
-              locale,
-              input_mode: params.inputMode || 'text',
-              requested_tool: params.requestedTool || undefined,
-              tool_arguments: params.toolArguments || undefined,
-            };
+            message: cleanText,
+            conversation_id: activeConversationId || undefined,
+            locale,
+            input_mode: params.inputMode || 'text',
+            requested_tool: params.requestedTool || undefined,
+            tool_arguments: params.toolArguments || undefined,
+          };
 
         await agentStreamEvents(
           endpoint,
@@ -953,6 +992,7 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                 type="button"
                 onClick={() => {
                   if (voice.isSpeaking) void voice.bargeIn();
+                  if (!voiceEnabled) voice.unlockAudio();
                   void updatePreferences({ voice_enabled: !voiceEnabled });
                 }}
                 title={voiceEnabled ? tr('كتم النطق الصوتي', 'Mute voice replies') : tr('تفعيل النطق الصوتي', 'Enable voice replies')}
@@ -1015,25 +1055,23 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
               role="tab"
               aria-selected={tab === 'CHAT'}
               onClick={() => setTab('CHAT')}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${
-                tab === 'CHAT'
-                  ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
-                  : 'text-slate-300 hover:bg-slate-900 hover:text-white'
-              }`}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${tab === 'CHAT'
+                ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+                }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>{tr('المحادثة والتنفيذ', 'Chat & Coworker')}</span>
+              <span>{tr('مساعد القاعة الذكي', 'Smart Assistant')}</span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={tab === 'ARCHIVE'}
               onClick={() => setTab('ARCHIVE')}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${
-                tab === 'ARCHIVE'
-                  ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
-                  : 'text-slate-300 hover:bg-slate-900 hover:text-white'
-              }`}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${tab === 'ARCHIVE'
+                ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+                }`}
             >
               <Archive className="h-3.5 w-3.5" />
               <span>{tr('الأرشيف والـ PDF', 'Archive & PDF')}</span>
@@ -1043,11 +1081,10 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
               role="tab"
               aria-selected={tab === 'SETTINGS'}
               onClick={() => setTab('SETTINGS')}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${
-                tab === 'SETTINGS'
-                  ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
-                  : 'text-slate-300 hover:bg-slate-900 hover:text-white'
-              }`}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${tab === 'SETTINGS'
+                ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+                }`}
             >
               <Settings className="h-3.5 w-3.5" />
               <span>{tr('الصوت والذاكرة', 'Voice & Memory')}</span>
@@ -1167,11 +1204,10 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                       <button
                         type="button"
                         onClick={() => setGateScannerOpen((prev) => !prev)}
-                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold transition motion-reduce:transition-none ${
-                          gateScannerOpen
-                            ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)] text-slate-950'
-                            : 'border-slate-300 bg-white text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
-                        }`}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold transition motion-reduce:transition-none ${gateScannerOpen
+                          ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)] text-slate-950'
+                          : 'border-slate-300 bg-white text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                          }`}
                       >
                         <QrCode className="h-3.5 w-3.5" />
                         <span>
@@ -1236,17 +1272,51 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                   return (
                     <div key={msg.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
                       <div
-                        className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed shadow-sm ${
-                          isUser
-                            ? 'bg-slate-900 text-white dark:bg-[var(--brand-primary,#D4AF37)] dark:text-slate-950'
-                            : 'border border-slate-200 bg-white text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100'
-                        }`}
+                        className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed shadow-sm ${isUser
+                          ? 'bg-slate-900 text-white dark:bg-[var(--brand-primary,#D4AF37)] dark:text-slate-950'
+                          : 'border border-slate-200 bg-white text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100'
+                          }`}
                       >
-                        <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                        {isUser ? (
+                          <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                        ) : (
+                          <FormattedAssistantText content={msg.content} />
+                        )}
                         {toolRes && <ScreenDataBlock data={toolRes} locale={locale} />}
-                        <div dir="ltr" className="mt-1 flex items-center justify-between gap-2 font-mono text-[9px] opacity-60">
-                          <span>{msg.input_mode}</span>
-                          <span>{msg.created_at.slice(11, 16)}</span>
+                        <div className="mt-1.5 flex items-center justify-between gap-2 text-[9px]">
+                          <div dir="ltr" className="flex items-center gap-2 font-mono opacity-60">
+                            <span>{msg.input_mode}</span>
+                            <span>{msg.created_at.slice(11, 16)}</span>
+                          </div>
+                          {!isUser && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (voice.isSpeaking) {
+                                  void voice.bargeIn();
+                                } else {
+                                  voice.speakText(msg.spoken_content || msg.content, {
+                                    langTag: locale === 'en' ? 'en-US' : 'ar-YE',
+                                    conversationId: activeConversationId,
+                                    messageId: msg.id,
+                                  });
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-bold text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-950 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                            >
+                              {voice.isSpeaking ? (
+                                <>
+                                  <Square className="h-2.5 w-2.5 fill-current text-rose-500" />
+                                  <span>{tr('إيقاف', 'Stop')}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Volume2 className="h-3 w-3 text-[var(--brand-primary,#D4AF37)]" />
+                                  <span>{tr('استماع', 'Listen')}</span>
+                                </>
+                              )}
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1256,7 +1326,7 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                 {streamingDraft && (
                   <div className="flex flex-col items-start">
                     <div className="max-w-[90%] rounded-2xl border border-[var(--brand-primary,#D4AF37)]/50 bg-white px-3.5 py-2.5 text-xs leading-relaxed text-slate-800 shadow-sm dark:bg-slate-900 dark:text-slate-100">
-                      <div className="whitespace-pre-wrap break-words">{streamingDraft}</div>
+                      <FormattedAssistantText content={streamingDraft} />
                       {latestScreenData && streamingScreenData && (
                         <ScreenDataBlock data={latestScreenData} locale={locale} />
                       )}
@@ -1275,19 +1345,18 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                       (isRtl
                         ? act.preview_summary?.action_title_ar
                         : act.preview_summary?.action_title_en) ||
-                        act.tool_name.replace(/_/g, ' ')
+                      act.tool_name.replace(/_/g, ' ')
                     );
 
                     return (
                       <div
                         key={act.action_id}
-                        className={`space-y-2 rounded-xl border p-3 text-xs ${
-                          isPending
-                            ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/10'
-                            : isExecuted
-                              ? 'border-emerald-500/40 bg-emerald-500/10'
-                              : 'border-slate-300 bg-slate-100/70 dark:border-slate-800 dark:bg-slate-900/60'
-                        }`}
+                        className={`space-y-2 rounded-xl border p-3 text-xs ${isPending
+                          ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/10'
+                          : isExecuted
+                            ? 'border-emerald-500/40 bg-emerald-500/10'
+                            : 'border-slate-300 bg-slate-100/70 dark:border-slate-800 dark:bg-slate-900/60'
+                          }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
@@ -1411,8 +1480,7 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                   <input
                     ref={cameraInputRef}
                     type="file"
-                    accept="image/*"
-                    capture="environment"
+                    accept="image/png,image/jpeg,image/webp,image/*"
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
@@ -1432,18 +1500,34 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                     }}
                   />
 
+                  {hasGateClearanceTool && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab('CHAT');
+                        setGateScannerOpen(true);
+                        setOpenLiveCameraSignal((n) => n + 1);
+                      }}
+                      title={tr('تشغيل كاميرا مسح تصريح QR المباشرة', 'Open Live Gate QR Camera')}
+                      aria-label={tr('كاميرا QR المباشرة', 'Open Live QR Camera')}
+                      className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--brand-primary,#D4AF37)]/60 bg-[var(--brand-primary,#D4AF37)]/10 text-amber-700 hover:bg-[var(--brand-primary,#D4AF37)] hover:text-slate-950 dark:text-[#D4AF37]"
+                    >
+                      <QrCode className="h-4 w-4" />
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     disabled={uploadingFile || sending}
                     onClick={() => cameraInputRef.current?.click()}
-                    title={tr('التقاط أو قراءة صورة إيصال (OCR)', 'Camera / Receipt OCR')}
-                    aria-label={tr('قراءة صورة OCR', 'OCR camera upload')}
+                    title={tr('قراءة صورة إيصال (OCR)', 'Receipt Image OCR')}
+                    aria-label={tr('قراءة صورة إيصال OCR', 'Receipt image OCR')}
                     className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-950 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300"
                   >
                     {uploadingFile ? (
                       <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
                     ) : (
-                      <Camera className="h-4 w-4" />
+                      <ImagePlus className="h-4 w-4" />
                     )}
                   </button>
 
@@ -1464,11 +1548,10 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                     onClick={handleToggleMic}
                     title={voice.isListening ? tr('إيقاف الميكروفون', 'Stop microphone') : tr('تحدث بالصوت', 'Voice input')}
                     aria-label={voice.isListening ? tr('إيقاف الميكروفون', 'Stop microphone') : tr('التحدث بالصوت', 'Start microphone')}
-                    className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition motion-reduce:transition-none ${
-                      voice.isListening
-                        ? 'border-rose-500 bg-rose-500 text-white'
-                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300'
-                    }`}
+                    className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition motion-reduce:transition-none ${voice.isListening
+                      ? 'border-rose-500 bg-rose-500 text-white'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300'
+                      }`}
                   >
                     {voice.isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
                   </button>

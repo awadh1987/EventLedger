@@ -98,22 +98,20 @@ export function AgentArchiveTab({
           <button
             type="button"
             onClick={() => onChangeArchivedFilter(false)}
-            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${
-              !archivedFilter
-                ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
-            }`}
+            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${!archivedFilter
+              ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950 shadow-sm'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+              }`}
           >
             {tr('النشطة', 'Active')}
           </button>
           <button
             type="button"
             onClick={() => onChangeArchivedFilter(true)}
-            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${
-              archivedFilter
-                ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
-            }`}
+            className={`rounded-lg px-3 py-1.5 text-xs font-bold transition motion-reduce:transition-none ${archivedFilter
+              ? 'bg-[var(--brand-primary,#D4AF37)] text-slate-950 shadow-sm'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+              }`}
           >
             {tr('المؤرشفة', 'Archived')}
           </button>
@@ -151,11 +149,10 @@ export function AgentArchiveTab({
             return (
               <div
                 key={conv.id}
-                className={`rounded-xl border p-3 transition motion-reduce:transition-none ${
-                  isSelected
-                    ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/[0.08]'
-                    : 'border-slate-200 bg-white hover:border-[var(--brand-primary,#D4AF37)]/50 dark:border-slate-800 dark:bg-slate-900/70'
-                }`}
+                className={`rounded-xl border p-3 transition motion-reduce:transition-none ${isSelected
+                  ? 'border-[var(--brand-primary,#D4AF37)] bg-[var(--brand-primary,#D4AF37)]/[0.08]'
+                  : 'border-slate-200 bg-white hover:border-[var(--brand-primary,#D4AF37)]/50 dark:border-slate-800 dark:bg-slate-900/70'
+                  }`}
               >
                 {isEditing ? (
                   <form
@@ -203,8 +200,18 @@ export function AgentArchiveTab({
                         {conv.is_pinned && <Pin className="h-3 w-3 shrink-0 text-[var(--brand-primary,#D4AF37)]" />}
                         <span className="truncate text-xs font-bold text-slate-900 dark:text-white">{conv.title}</span>
                       </div>
-                      <div dir="ltr" className="mt-1 font-mono text-[10px] text-slate-400">
-                        {conv.last_message_at.slice(0, 16).replace('T', ' ')} UTC · {conv.identity_mode}
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+                        <span dir="ltr" className="font-mono">
+                          {conv.last_message_at.slice(0, 16).replace('T', ' ')} UTC
+                        </span>
+                        <span>·</span>
+                        <span>
+                          {conv.identity_mode === 'PLATFORM_STRATEGIST'
+                            ? tr('مستشار المنصة الذكي', 'Platform Strategist')
+                            : conv.identity_mode === 'CLIENT_CONCIERGE'
+                              ? tr('مرافق الضيافة الذكي', 'Client Concierge')
+                              : tr('مساعد القاعة الذكي', 'Smart Hall Assistant')}
+                        </span>
                       </div>
                     </button>
 

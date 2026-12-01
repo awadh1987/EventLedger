@@ -484,6 +484,13 @@ def _first_name(full_name: Optional[str]) -> str:
 _ARABIC_INTENT_TRANS = str.maketrans("أإآٱىة", "اااايه")
 
 
+def _clean_speech_text(text: str) -> str:
+    """Strip Markdown styling/bullets before generating spoken TTS clauses."""
+    cleaned = re.sub(r"[*_`]+", "", text or "")
+    cleaned = re.sub(r"^\s*(?:[#•\-]+|\d+[.)])\s*", "", cleaned, flags=re.MULTILINE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _normalize_intent_text(text: str) -> str:
     no_tashkeel = re.sub(r"[\u064b-\u065f\u0670]", "", text or "")
     return re.sub(r"\s+", " ", no_tashkeel.translate(_ARABIC_INTENT_TRANS)).strip().lower()
@@ -3223,7 +3230,7 @@ class AgentService:
             pending_action=pending_action,
         )
         screen_text = redact_agent_text(screen_text)
-        spoken_text = redact_agent_text(spoken_text)
+        spoken_text = _clean_speech_text(redact_agent_text(spoken_text)) or redact_agent_text(screen_text)
 
         assistant_msg = AgentMessage(
             conversation_id=conv.id,

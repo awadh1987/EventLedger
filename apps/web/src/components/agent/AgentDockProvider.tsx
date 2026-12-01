@@ -49,6 +49,8 @@ const noopVoice: ReturnType<typeof useStreamingVoiceAgent> = {
   lastBargeInNotice: null,
   setVoiceError: () => undefined,
   setLastBargeInNotice: () => undefined,
+  unlockAudio: () => undefined,
+  speakText: () => undefined,
   enqueueClause: () => undefined,
   prepareNewVoiceTurn: () => undefined,
   bindActiveTurnIds: () => undefined,

@@ -17,7 +17,7 @@ import {
 import { useAgentDock } from '@/components/agent/AgentDockProvider';
 import { LiveQrCameraScanner } from '@/components/agent/LiveQrCameraScanner';
 import { apiFetch } from '@/lib/api';
-import { decodeQrFromImageFile, tryNativeCapacitorQrScan } from '@/lib/qr-decoder';
+import { decodeQrFromImageFile, ensureCapacitorCameraPermission } from '@/lib/qr-decoder';
 import type {
   AgentActionAuditItem,
   AgentGatePassDetails,
@@ -161,22 +161,14 @@ export function GateClearanceScannerPanel({
       return;
     }
 
-    const capRes = await tryNativeCapacitorQrScan(locale);
-    if (capRes.status === 'SCANNED') {
-      setQrInput(capRes.raw);
-      await verifyQrPayload(capRes.raw);
-      return;
-    }
-    if (capRes.status === 'CANCELLED') {
-      return;
-    }
-    if (capRes.status === 'PERMISSION_DENIED') {
+    const perm = await ensureCapacitorCameraPermission();
+    if (perm === 'DENIED') {
       onError?.(tr('يرجى السماح بالوصول إلى الكاميرا لمسح رمز QR.', 'Please allow camera permission to scan QR codes.'));
       return;
     }
 
     setLiveCameraOpen(true);
-  }, [liveCameraOpen, locale, onError, tr, verifying, verifyQrPayload]);
+  }, [liveCameraOpen, onError, tr, verifying]);
 
   useEffect(() => {
     if (openLiveCameraSignal && openLiveCameraSignal > 0) {
