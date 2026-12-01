@@ -163,6 +163,7 @@ export function AgentDockProvider({
     voiceGender: sessionProfile?.preferences?.voice_gender ?? 'FEMALE',
     voiceTone: sessionProfile?.preferences?.voice_tone ?? 'EXECUTIVE',
     speakingRate: Number(sessionProfile?.preferences?.speaking_rate ?? 1),
+    cloudTtsAvailable: Boolean(sessionProfile?.cloud_tts_available ?? sessionProfile?.llm_configured),
     realmOverride: effectiveRealm ?? undefined,
     slugOverride: effectiveSlug || undefined,
   });
@@ -297,32 +298,49 @@ export function AgentDockProvider({
   const updatePreferences = useCallback(
     async (patch: Partial<AgentUserPreferences>): Promise<AgentUserPreferences | null> => {
       if (!isAuthenticated || !user || !effectiveRealm) return null;
-      const updated = await apiFetch<AgentUserPreferences>(
-        '/api/v1/agent/preferences',
-        {
-          method: 'PUT',
-          silentProgress: true,
-          realmOverride: effectiveRealm,
-          slugOverride: effectiveSlug || undefined,
-          body: patch,
-        },
-        effectiveSlug || undefined
-      );
-      setSessionProfile((prev) => (prev ? { ...prev, preferences: updated } : prev));
-      if (updated.hide_mode === 'VISIBLE' || !updated.ui_icon_hidden) {
-        setSessionHiddenLocal(false);
-        if (typeof window !== 'undefined' && hiddenTokenKey) {
-          localStorage.removeItem(hiddenTokenKey);
-          try {
-            if (hiddenSessionKey) sessionStorage.removeItem(hiddenSessionKey);
-          } catch {
-            // ignore
+      if (patch.voice_gender !== undefined || patch.voice_enabled === false) {
+        stopPlaybackSilent();
+      }
+      let rollbackPrefs: AgentUserPreferences | null = null;
+      setSessionProfile((prev) => {
+        if (!prev) return prev;
+        rollbackPrefs = prev.preferences;
+        return { ...prev, preferences: { ...prev.preferences, ...patch } };
+      });
+      try {
+        const updated = await apiFetch<AgentUserPreferences>(
+          '/api/v1/agent/preferences',
+          {
+            method: 'PUT',
+            silentProgress: true,
+            realmOverride: effectiveRealm,
+            slugOverride: effectiveSlug || undefined,
+            body: patch,
+          },
+          effectiveSlug || undefined
+        );
+        setSessionProfile((prev) => (prev ? { ...prev, preferences: updated } : prev));
+        if (updated.hide_mode === 'VISIBLE' || !updated.ui_icon_hidden) {
+          setSessionHiddenLocal(false);
+          if (typeof window !== 'undefined' && hiddenTokenKey) {
+            localStorage.removeItem(hiddenTokenKey);
+            try {
+              if (hiddenSessionKey) sessionStorage.removeItem(hiddenSessionKey);
+            } catch {
+              // ignore
+            }
           }
         }
+        return updated;
+      } catch (err) {
+        if (rollbackPrefs) {
+          const prevSnapshot = rollbackPrefs;
+          setSessionProfile((prev) => (prev ? { ...prev, preferences: prevSnapshot } : prev));
+        }
+        throw err;
       }
-      return updated;
     },
-    [effectiveRealm, effectiveSlug, hiddenSessionKey, hiddenTokenKey, isAuthenticated, user]
+    [effectiveRealm, effectiveSlug, hiddenSessionKey, hiddenTokenKey, isAuthenticated, stopPlaybackSilent, user]
   );
 
   const hideLauncher = useCallback(

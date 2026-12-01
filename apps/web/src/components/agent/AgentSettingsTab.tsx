@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { useAgentDock } from '@/components/agent/AgentDockProvider';
 import { apiFetch } from '@/lib/api';
-import { pickBestVoice, voiceAvailabilityNotice } from '@/lib/voiceSelection';
+import { isNaturalSpeechVoice, pickBestVoice, voiceAvailabilityNotice } from '@/lib/voiceSelection';
 import type {
   AgentDialectCode,
   AgentMemoryItemRecord,
@@ -72,7 +72,8 @@ export function AgentSettingsTab({
   const diagRetryRef = useRef(0);
   const diagRetryTimerRef = useRef<number | null>(null);
 
-  const wantGender = prefs?.voice_gender || 'FEMALE';
+  const wantGender = (prefs?.voice_gender || 'FEMALE') as AgentVoiceGender;
+  const cloudTtsAvailable = Boolean(sessionProfile?.cloud_tts_available ?? sessionProfile?.llm_configured);
   const refreshVoiceDiagnostics = useCallback(() => {
     if (typeof window === 'undefined') return;
     try {
@@ -125,17 +126,29 @@ export function AgentSettingsTab({
       const voices = window.speechSynthesis?.getVoices?.() || [];
       const pick = pickBestVoice(voices, langTag, wantGender);
       const arPick = pickBestVoice(voices, 'ar-SA', wantGender);
+      const hasGenuineNativeMale = pick.genderMatched && isNaturalSpeechVoice(pick.voice);
+      const usingCloudMale = cloudTtsAvailable && wantGender === 'MALE' && !hasGenuineNativeMale;
+      const usingCloudFallback = cloudTtsAvailable && !arPick.languageMatched && wantGender !== 'MALE';
+      let diagVoiceName = pick.voice ? `${pick.voice.name} (${pick.voice.lang})` : '';
+      let diagNotice = voiceAvailabilityNotice(pick, { langTag, gender: wantGender, locale, platform: 'browser' });
+      if (usingCloudMale) {
+        diagVoiceName = 'Gemini Neural TTS — Orus (ar · Male)';
+        diagNotice = null;
+      } else if (usingCloudFallback) {
+        diagVoiceName = 'Gemini Neural TTS — Aoede (ar · Female)';
+        diagNotice = null;
+      }
       setVoiceDiag({
         platform: 'browser',
-        arabic: arPick.languageMatched,
-        male: arPick.maleAvailable,
-        voiceName: pick.voice ? `${pick.voice.name} (${pick.voice.lang})` : '',
-        notice: voiceAvailabilityNotice(pick, { langTag, gender: wantGender, locale, platform: 'browser' }),
+        arabic: arPick.languageMatched || cloudTtsAvailable,
+        male: (arPick.maleAvailable && isNaturalSpeechVoice(pickBestVoice(voices, 'ar-SA', 'MALE').voice)) || cloudTtsAvailable,
+        voiceName: diagVoiceName,
+        notice: diagNotice,
       });
     } catch {
       // Ignore WebView speechSynthesis / diagnostic errors on OEM Android builds
     }
-  }, [locale, prefs?.preferred_dialect, wantGender]);
+  }, [cloudTtsAvailable, locale, prefs?.preferred_dialect, wantGender]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -429,7 +442,8 @@ export function AgentSettingsTab({
                 voice.speakText(
                   isRtl
                     ? 'حيّاك الله، أنا مساعد القاعة الذكي. هذا اختبار لصوت القراءة وسرعتها.'
-                    : 'Welcome, I am the Smart Hall Assistant. This is a test of the reading voice and pace.'
+                    : 'Welcome, I am the Smart Hall Assistant. This is a test of the reading voice and pace.',
+                  { voiceGender: wantGender }
                 )
               }
               className="inline-flex items-center gap-1 rounded-md border border-[#D4AF37]/50 px-2 py-0.5 font-semibold text-[#B8941F] hover:bg-[#D4AF37]/10"

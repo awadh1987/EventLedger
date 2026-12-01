@@ -825,6 +825,7 @@ class AgentService:
             "suggested_prompts": _build_suggested_prompts(auth, realm),
             "preferences": _serialize_pref(pref),
             "llm_configured": AgentGeminiService.is_configured(),
+            "cloud_tts_available": AgentGeminiService.is_configured(),
             "llm_model": AgentGeminiService.get_configured_model(),
         }
 

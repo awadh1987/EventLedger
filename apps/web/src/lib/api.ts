@@ -302,22 +302,130 @@ export function setNativeWorkspace(cfg: NativeWorkspaceConfig | null): void {
   }
 }
 
+function isArabicUiContext(): boolean {
+  if (typeof window !== 'undefined') {
+    const p = (window.location.pathname || '').toLowerCase();
+    if (p.startsWith('/en')) return false;
+    if (p.startsWith('/ar')) return true;
+    const lang = (document.documentElement?.lang || '').toLowerCase();
+    if (lang.startsWith('en')) return false;
+  }
+  return true;
+}
+
+function looksLikeHtmlPayload(text: string, contentType: string): boolean {
+  const ct = (contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+    return true;
+  }
+  const trimmed = (text || '').trimStart();
+  return /^(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i.test(trimmed);
+}
+
+function htmlResponseErrorMessage(status: number): string {
+  const ar = isArabicUiContext();
+  if (status >= 500 || status === 0) {
+    return ar
+      ? 'الخدمة مشغولة أو يجري تحديث الخادم حالياً. أعد المحاولة بعد لحظات.'
+      : 'Service is temporarily unavailable or updating. Please try again in a moment.';
+  }
+  return ar
+    ? 'تعذر الاتصال بنقطة الخادم المطلوبة (استجابة غير متوقعة من الخادم).'
+    : 'Unexpected HTML response from server while calling API endpoint.';
+}
+
+async function parseErrorDetailFromResponse(res: Response, fallback: string): Promise<unknown> {
+  const ct = res.headers?.get?.('content-type') || '';
+  try {
+    const raw = await res.text();
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return fallback;
+    if (looksLikeHtmlPayload(trimmed, ct)) {
+      return htmlResponseErrorMessage(res.status);
+    }
+    try {
+      const json = JSON.parse(trimmed) as { detail?: unknown };
+      return json?.detail ?? json;
+    } catch {
+      return trimmed.length <= 280 ? trimmed : fallback;
+    }
+  } catch {
+    return fallback;
+  }
+}
+
+async function parseJsonResponseOrThrow<T>(res: Response): Promise<T> {
+  const ct = res.headers?.get?.('content-type') || '';
+  const raw = await res.text();
+  const trimmed = (raw || '').trim();
+  if (res.status === 204 || !trimmed) {
+    return {} as T;
+  }
+  if (looksLikeHtmlPayload(trimmed, ct)) {
+    throw new ApiError(res.status >= 400 ? res.status : 502, htmlResponseErrorMessage(res.status >= 400 ? res.status : 502));
+  }
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new ApiError(res.status >= 400 ? res.status : 502, htmlResponseErrorMessage(res.status >= 400 ? res.status : 502));
+  }
+}
+
+function isEmbeddedWebViewOrigin(): boolean {
+  if (isNativeRuntime()) return true;
+  if (typeof window === 'undefined') return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  const proto = (window.location.protocol || '').toLowerCase();
+  const port = window.location.port || '';
+  if (proto === 'capacitor:' || proto === 'tauri:' || proto === 'file:') {
+    return true;
+  }
+  if (host === 'tauri.localhost' || (isNativeBuild() && (host === 'localhost' || host === '127.0.0.1'))) {
+    return true;
+  }
+  return host === 'localhost' && (!port || port === '80' || port === '443');
+}
+
 export function getApiOrigin(): string {
   const native = getNativeWorkspace();
-  if (native?.apiOrigin) return native.apiOrigin.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
-  const custom = safeStorageGet('eventledger_api_base_url');
-  if (custom) return custom.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
-  const envOrigin = (process.env.NEXT_PUBLIC_API_URL || '').trim();
-  if (envOrigin) {
-    return envOrigin.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
+  if (native?.apiOrigin && /^https?:\/\//i.test(native.apiOrigin)) {
+    return native.apiOrigin.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
   }
-  if (isNativeRuntime()) {
-    const rootDomain = (process.env.NEXT_PUBLIC_ROOT_DOMAIN || 'events-ye.services')
+  const custom = safeStorageGet('eventledger_api_base_url');
+  const embedded = isEmbeddedWebViewOrigin();
+  if (custom && /^https?:\/\//i.test(custom)) {
+    const cleanCustom = custom.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
+    if (!embedded || !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::(?:80|443))?$/i.test(cleanCustom)) {
+      return cleanCustom;
+    }
+  }
+  const rootDomain =
+    (process.env.NEXT_PUBLIC_ROOT_DOMAIN || 'events-ye.services')
       .replace(/^https?:\/\//i, '')
       .split('/')[0]
       .split(':')[0]
       .trim() || 'events-ye.services';
+  const rawEnv = (process.env.NEXT_PUBLIC_API_URL || '').trim();
+  const strippedEnv = rawEnv.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
+  const hasAbsoluteEnv = /^https?:\/\//i.test(strippedEnv);
+
+  // In Capacitor/Tauri native runtimes, a relative NEXT_PUBLIC_API_URL (e.g. "/api/v1") must NEVER
+  // collapse to "" and hit https://localhost/api/v1/... (which serves index.html <!DOCTYPE>).
+  if (embedded) {
+    if (hasAbsoluteEnv && !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(strippedEnv)) {
+      return strippedEnv;
+    }
     return `https://${rootDomain}`;
+  }
+
+  if (rawEnv) {
+    return strippedEnv;
+  }
+  if (typeof window !== 'undefined' && window.location.hostname) {
+    const host = window.location.hostname.toLowerCase();
+    if (host !== 'localhost' && host !== '127.0.0.1') {
+      return window.location.origin.replace(/\/+$/, '');
+    }
   }
   return 'http://localhost:8000';
 }
@@ -767,16 +875,10 @@ export async function apiFetch<T = any>(
     ) {
       window.dispatchEvent(new CustomEvent('el:session-expired'));
     }
-    let detail: unknown = res.statusText;
-    try {
-      const json = await res.json();
-      detail = json?.detail ?? json;
-    } catch {
-      // ignore json parse failure
-    }
+    const detail = await parseErrorDetailFromResponse(res, res.statusText || `HTTP ${res.status}`);
     throw new ApiError(res.status, detail);
   }
-  return (await res.json()) as T;
+  return await parseJsonResponseOrThrow<T>(res);
 }
 
 export function localizedVenueName(rawName: string | null | undefined, locale: 'ar' | 'en'): string {
@@ -865,13 +967,7 @@ export async function downloadAuthorizedFile(
   }
   const res = await fetch(`${origin}${cleanPath}`, { headers });
   if (!res.ok) {
-    let detail: unknown = res.statusText || 'Download failed';
-    try {
-      const json = await res.json();
-      detail = json?.detail ?? json;
-    } catch {
-      // keep default error
-    }
+    const detail = await parseErrorDetailFromResponse(res, res.statusText || 'Download failed');
     throw new ApiError(res.status, detail);
   }
   const blob = await res.blob();
@@ -927,19 +1023,13 @@ export async function agentStreamEvents(
     if (res.status === 401 && session?.token && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('el:session-expired'));
     }
-    let detail: unknown = res.statusText;
-    try {
-      const json = await res.json();
-      detail = json?.detail ?? json;
-    } catch {
-      // ignore json parse failure
-    }
+    const detail = await parseErrorDetailFromResponse(res, res.statusText || `HTTP ${res.status}`);
     throw new ApiError(res.status, detail);
   }
 
   const ct = (res.headers.get('content-type') || '').toLowerCase();
   if (!ct.includes('text/event-stream') || !res.body) {
-    const json = (await res.json()) as Record<string, unknown>;
+    const json = await parseJsonResponseOrThrow<Record<string, unknown>>(res);
     if (json && typeof json === 'object') {
       if (json.voice_meta) {
         onEvent('voice_meta', json);

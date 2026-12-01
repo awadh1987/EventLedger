@@ -587,6 +587,8 @@ export interface AgentSessionProfile {
   allowed_tools: AgentAllowedTool[];
   suggested_prompts?: AgentSuggestedPrompt[];
   preferences: AgentUserPreferences;
+  llm_configured?: boolean;
+  cloud_tts_available?: boolean;
 }
 
 export interface AgentConversationItem {

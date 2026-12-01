@@ -4,28 +4,36 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import math
 import re
 import struct
+import time
 from typing import Any, AsyncGenerator, Optional
 import uuid
 import wave
 
 from fastapi import HTTPException
+import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.security import AuthContext
 from app.models.agent import AgentMessage, AgentMessageRole
+from app.services.agent_gemini_service import AgentGeminiService
 from app.services.agent_security_service import (
+    polish_spoken_text,
     redact_agent_text,
     sanitize_untrusted_input,
     split_into_speech_clauses,
 )
 from app.services.agent_service import AgentService, detect_dialect_hint, normalize_yemeni_venue_query
 
+logger = logging.getLogger(__name__)
 _ARABIC_DIGITS_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _MAX_VOICE_AUDIO_BYTES = 10 * 1024 * 1024
+_TTS_VOICE_BY_GENDER = {"MALE": "Orus", "FEMALE": "Aoede"}
 
 
 def normalize_voice_transcript(
@@ -167,6 +175,173 @@ def build_voice_clause_packets(
             )
         packets.append(packet)
     return packets
+
+
+def _pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1) -> bytes:
+    """Wrap raw 16-bit linear PCM frames into a standard RIFF WAVE container."""
+    safe_rate = max(8000, min(96000, int(sample_rate or 24000)))
+    safe_ch = 2 if int(channels or 1) == 2 else 1
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(safe_ch)
+        wf.setsampwidth(2)
+        wf.setframerate(safe_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def _wav_duration_ms(wav_bytes: bytes) -> int:
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate = wf.getframerate() or 24000
+            frames = wf.getnframes() or 0
+            return max(100, int(round((frames / rate) * 1000)))
+    except Exception:
+        return 1000
+
+
+def _tts_candidate_models() -> list[str]:
+    primary = (getattr(settings, "GEMINI_TTS_MODEL", "") or "gemini-3.8-flash-lite-tts").strip()
+    fallback_raw = getattr(
+        settings, "GEMINI_TTS_FALLBACK_MODELS", "gemini-3.8-flash-tts,gemini-2.5-flash-preview-tts"
+    )
+    out: list[str] = []
+    for item in [primary, *[m.strip() for m in str(fallback_raw or "").split(",")]]:
+        clean = item.strip()
+        if clean and clean not in out:
+            out.append(clean)
+    return out
+
+
+async def synthesize_cloud_speech_wav(
+    text: str,
+    *,
+    voice_gender: str = "FEMALE",
+    voice_tone: str = "EXECUTIVE",
+    locale: str = "ar",
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> dict[str, Any]:
+    """Synthesize genuine neural male/female speech WAV via Gemini TTS models."""
+    del voice_tone  # Reserved for future style prompting; prebuilt voice selection drives timbre.
+    safe_locale = "en" if str(locale or "ar").lower().startswith("en") else "ar"
+    redacted = redact_agent_text((text or "").strip())
+    cleaned = polish_spoken_text(redacted, locale=safe_locale)[:650].strip()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="Spoken text cannot be empty")
+
+    api_key = (getattr(settings, "GEMINI_API_KEY", "") or "").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="Cloud neural TTS is not configured")
+
+    norm_gender = "MALE" if str(voice_gender or "FEMALE").strip().upper() == "MALE" else "FEMALE"
+    voice_name = _TTS_VOICE_BY_GENDER[norm_gender]
+    base_url = (getattr(settings, "GEMINI_API_BASE_URL", "") or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    timeout_s = max(2.0, min(30.0, float(getattr(settings, "GEMINI_TTS_TIMEOUT_SECONDS", 9.0) or 9.0)))
+    eff_transport = transport if transport is not None else AgentGeminiService._default_transport
+
+    payload = {
+        "contents": [{"parts": [{"text": cleaned}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {"voiceName": voice_name},
+                }
+            },
+        },
+    }
+
+    async with httpx.AsyncClient(timeout=timeout_s, transport=eff_transport) as client:
+        for model in _tts_candidate_models():
+            started = time.monotonic()
+            url = f"{base_url}/models/{model}:generateContent"
+            try:
+                resp = await client.post(url, params={"key": api_key}, json=payload)
+                duration_ms = int((time.monotonic() - started) * 1000)
+                if resp.status_code != 200:
+                    logger.info(
+                        "Gemini TTS model=%s voice=%s gender=%s outcome=status status=%d duration_ms=%d",
+                        model,
+                        voice_name,
+                        norm_gender,
+                        resp.status_code,
+                        duration_ms,
+                    )
+                    continue
+                body = resp.json()
+                candidates = body.get("candidates") or []
+                parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+                inline: dict[str, Any] = {}
+                for part in parts:
+                    if isinstance(part, dict) and isinstance(part.get("inlineData"), dict):
+                        inline = part["inlineData"]
+                        break
+                b64_data = str(inline.get("data") or "").strip()
+                if not b64_data:
+                    logger.info(
+                        "Gemini TTS model=%s voice=%s gender=%s outcome=empty duration_ms=%d",
+                        model,
+                        voice_name,
+                        norm_gender,
+                        duration_ms,
+                    )
+                    continue
+                raw_audio = base64.b64decode(b64_data)
+                mime_type = str(inline.get("mimeType") or "audio/wav").lower()
+                if len(raw_audio) >= 12 and raw_audio[:4] == b"RIFF" and raw_audio[8:12] == b"WAVE":
+                    wav_bytes = raw_audio
+                elif mime_type.startswith("audio/l16") or mime_type.startswith("audio/pcm"):
+                    rate_match = re.search(r"rate=(\d+)", mime_type)
+                    ch_match = re.search(r"channels=(\d+)", mime_type)
+                    sample_rate = int(rate_match.group(1)) if rate_match else 24000
+                    channels = int(ch_match.group(1)) if ch_match else 1
+                    wav_bytes = _pcm16_to_wav_bytes(raw_audio, sample_rate=sample_rate, channels=channels)
+                else:
+                    logger.info(
+                        "Gemini TTS model=%s voice=%s gender=%s outcome=unsupported_mime duration_ms=%d",
+                        model,
+                        voice_name,
+                        norm_gender,
+                        duration_ms,
+                    )
+                    continue
+
+                logger.info(
+                    "Gemini TTS model=%s voice=%s gender=%s outcome=ok duration_ms=%d",
+                    model,
+                    voice_name,
+                    norm_gender,
+                    duration_ms,
+                )
+                return {
+                    "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+                    "audio_mime": "audio/wav",
+                    "voice_name": voice_name,
+                    "voice_gender": norm_gender,
+                    "duration_ms": _wav_duration_ms(wav_bytes),
+                    "model": model,
+                }
+            except httpx.TimeoutException:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                logger.info(
+                    "Gemini TTS model=%s voice=%s gender=%s outcome=timeout duration_ms=%d",
+                    model,
+                    voice_name,
+                    norm_gender,
+                    duration_ms,
+                )
+            except Exception as exc:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                logger.info(
+                    "Gemini TTS model=%s voice=%s gender=%s outcome=error type=%s duration_ms=%d",
+                    model,
+                    voice_name,
+                    norm_gender,
+                    type(exc).__name__,
+                    duration_ms,
+                )
+
+    raise HTTPException(status_code=503, detail="Cloud neural TTS temporarily unavailable")
 
 
 class AgentVoiceService:

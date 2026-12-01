@@ -81,8 +81,10 @@ export function NativeAppDownloadsSection({
   const andMeta = releases?.artifacts?.android;
   const version = releases?.version || winMeta?.version || andMeta?.version || '3.0.0';
 
-  const winHref = `${apiBase}/public/releases/download/windows${slugQuery}`;
-  const andHref = `${apiBase}/public/releases/download/android${slugQuery}`;
+  const winVer = winMeta?.sha256 ? `${slugQuery ? '&' : '?'}v=${winMeta.sha256.slice(0, 12)}` : '';
+  const andVer = andMeta?.sha256 ? `${slugQuery ? '&' : '?'}v=${andMeta.sha256.slice(0, 12)}` : '';
+  const winHref = `${apiBase}/public/releases/download/windows${slugQuery}${winVer}`;
+  const andHref = `${apiBase}/public/releases/download/android${slugQuery}${andVer}`;
 
   const copyChecksum = async (key: string, sha?: string) => {
     if (!sha) return;
@@ -148,6 +150,12 @@ export function NativeAppDownloadsSection({
             <span dir="ltr" className="font-mono text-[10px] text-slate-500">
               Capacitor 6 · Android 10+ {cleanSlug ? `· /t/${cleanSlug}` : ''}
             </span>
+            <p className="max-w-[230px] text-[10px] text-amber-600 dark:text-amber-300 sm:text-end">
+              {tr(
+                'ملاحظة: إذا ظهرت رسالة الحزمة غير صالحة بسبب نسخة تجريبية سابقة، احذف النسخة القديمة أولاً ثم ثبّت الجديدة.',
+                'Note: If Android reports an invalid package due to a previous preview build, uninstall the old APK once first.'
+              )}
+            </p>
           </div>
         </SpotlightCard>
       </section>
@@ -295,6 +303,12 @@ export function NativeAppDownloadsSection({
               Capacitor 6 · Android 10+ · v{version}
             </span>
           </div>
+          <p className="text-[10px] text-amber-600 dark:text-amber-300">
+            {tr(
+              'ملاحظة الترقية: إذا كانت لديك نسخة تجريبية سابقة وظهرت رسالة «الحزمة غير صالحة»، احذف النسخة القديمة أولاً مرة واحدة ثم ثبّت هذا الإصدار الموقّع.',
+              'Upgrade note: If a prior preview APK triggers "package appears to be invalid", uninstall the old APK once before installing this signed release.'
+            )}
+          </p>
         </SpotlightCard>
       </div>
     </section>

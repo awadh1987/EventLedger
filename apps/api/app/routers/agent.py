@@ -29,7 +29,11 @@ from app.services.agent_service import (
     _serialize_conversation,
     _serialize_pref,
 )
-from app.services.agent_voice_service import AgentVoiceService, build_voice_clause_packets
+from app.services.agent_voice_service import (
+    AgentVoiceService,
+    build_voice_clause_packets,
+    synthesize_cloud_speech_wav,
+)
 from app.services.entitlement_service import extract_client_ip
 
 router = APIRouter(prefix="/api/v1/agent", tags=["Phase 7 Multi-Identity AI Agent"])
@@ -96,6 +100,13 @@ class VoiceBargeInBody(BaseModel):
     message_id: uuid.UUID
     spoken_chars_count: int = Field(..., ge=0, le=200000)
     interrupted_at_clause_index: Optional[int] = Field(default=None, ge=0)
+
+
+class VoiceTtsBody(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1000)
+    voice_gender: Optional[Literal["FEMALE", "MALE"]] = None
+    voice_tone: Optional[Literal["FORMAL", "HOSPITABLE", "EXECUTIVE"]] = None
+    locale: Literal["ar", "en"] = "ar"
 
 
 class AdoptAttachmentBody(BaseModel):
@@ -375,6 +386,23 @@ async def voice_barge_in(
         message_id=body.message_id,
         spoken_chars_count=body.spoken_chars_count,
         interrupted_at_clause_index=body.interrupted_at_clause_index,
+    )
+
+
+@router.post("/voice/tts")
+async def synthesize_voice_tts(
+    body: VoiceTtsBody,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    pref = await AgentService.get_or_create_preferences(db, auth)
+    eff_gender = body.voice_gender or pref.voice_gender or "FEMALE"
+    eff_tone = body.voice_tone or pref.voice_tone or "EXECUTIVE"
+    return await synthesize_cloud_speech_wav(
+        body.text,
+        voice_gender=eff_gender,
+        voice_tone=eff_tone,
+        locale=body.locale,
     )
 
 

@@ -92,11 +92,16 @@ def test_gemini_config_defaults_and_model_selection():
     assert fresh.GEMINI_MODEL == "gemini-4-argon"
     assert fresh.AGENT_LLM_MODEL == "gemini-4-argon"
     assert fresh.GEMINI_FALLBACK_MODELS == "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
+    assert fresh.GEMINI_MAX_OUTPUT_TOKENS == 4096
+    assert fresh.GEMINI_TIMEOUT_SECONDS == 25.0
+    assert fresh.GEMINI_ATTEMPT_TIMEOUT_SECONDS == 16.0
+    assert fresh.GEMINI_HISTORY_LIMIT == 16
+    assert fresh.GEMINI_TTS_MODEL == "gemini-3.8-flash-lite-tts"
 
-    assert settings.GEMINI_MAX_OUTPUT_TOKENS == 4096
-    assert settings.GEMINI_TIMEOUT_SECONDS == 25.0
-    assert settings.GEMINI_ATTEMPT_TIMEOUT_SECONDS == 16.0
-    assert settings.GEMINI_HISTORY_LIMIT == 16
+    assert settings.GEMINI_MAX_OUTPUT_TOKENS >= 1024
+    assert settings.GEMINI_TIMEOUT_SECONDS >= 5.0
+    assert settings.GEMINI_ATTEMPT_TIMEOUT_SECONDS >= 5.0
+    assert settings.GEMINI_HISTORY_LIMIT >= 8
 
     orig_model = settings.GEMINI_MODEL
     orig_legacy = settings.AGENT_LLM_MODEL
@@ -1217,3 +1222,175 @@ async def test_gemini_spoken_text_is_polished_for_arabic_tts():
     for tok in ("YER", ":", "(", ")", "/", "👍", ","):
         assert tok not in spoken
     assert "أو تواصل معنا" in spoken
+
+
+@pytest.mark.asyncio
+async def test_cloud_neural_tts_endpoint_male_female_and_redaction(monkeypatch):
+    import base64
+    import io
+    import wave
+
+    from app.core.security import AuthContext
+
+    def _wav_bytes() -> bytes:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x01\x00" * 2400)
+        return buf.getvalue()
+
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        voice_name = (
+            body.get("generationConfig", {})
+            .get("speechConfig", {})
+            .get("voiceConfig", {})
+            .get("prebuiltVoiceConfig", {})
+            .get("voiceName")
+        )
+        prompt_text = body["contents"][0]["parts"][0]["text"]
+        captured.append({"url": str(request.url), "voice_name": voice_name, "text": prompt_text})
+
+        if "gemini-3.8-flash-lite-tts" in str(request.url) and voice_name == "Aoede":
+            # Force fallback to second candidate returning raw L16 PCM so PCM->WAV wrapper is exercised too
+            return httpx.Response(503, json={"error": {"message": "overloaded"}})
+
+        if voice_name == "Aoede":
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "inlineData": {
+                                            "mimeType": "audio/L16;codec=pcm;rate=24000",
+                                            "data": base64.b64encode(b"\x02\x00" * 4800).decode("ascii"),
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "audio/wav",
+                                        "data": base64.b64encode(_wav_bytes()).decode("ascii"),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    async with AsyncSessionLocal() as db:
+        tenant = Tenant(
+            name="قاعة الصوت الملكي | Royal Voice Hall",
+            slug=f"tts-{uuid.uuid4().hex[:6]}",
+            subscription_tier=SubscriptionTier.PRO,
+            subscription_status=SubscriptionStatus.ACTIVE,
+            max_halls=2,
+            max_staff_users=10,
+            currency="YER",
+            tax_rate=Decimal("0.00"),
+            is_active=True,
+        )
+        db.add(tenant)
+        await db.flush()
+        owner = User(
+            tenant_id=tenant.id,
+            user_type=UserType.INTERNAL_STAFF,
+            email=f"owner-tts-{uuid.uuid4().hex[:6]}@tts.test",
+            phone=f"+96777{uuid.uuid4().int % 10_000_000:07d}",
+            password_hash=hash_password("Pass1234!"),
+            full_name="TTS Owner",
+            phone_verified=True,
+        )
+        db.add(owner)
+        await db.flush()
+        db.add(StaffProfile(user_id=owner.id, role=StaffRole.OWNER, department="Management"))
+        await db.commit()
+
+    orig_key = settings.GEMINI_API_KEY
+    orig_transport = AgentGeminiService._default_transport
+    try:
+        AgentGeminiService._default_transport = httpx.MockTransport(handler)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Unauthenticated access rejected
+            unauth = await client.post("/api/v1/agent/voice/tts", json={"text": "مرحباً"})
+            assert unauth.status_code in (401, 403)
+
+            hdrs = _hdr(owner, "STAFF", tenant.slug, StaffRole.OWNER)
+
+            # 2. Missing GEMINI_API_KEY returns clean 503
+            monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
+            no_key = await client.post(
+                "/api/v1/agent/voice/tts",
+                json={"text": "مرحباً بكم", "voice_gender": "MALE"},
+                headers=hdrs,
+            )
+            assert no_key.status_code == 503
+
+            # 3. MALE request -> Orus neural WAV + secret redaction
+            monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-tts-key")
+            male_res = await client.post(
+                "/api/v1/agent/voice/tts",
+                json={
+                    "text": "المفتاح AQ.Ab8RN6SecretTtsLeak1234567890 — حيّاك الله 250,000 YER",
+                    "voice_gender": "MALE",
+                    "locale": "ar",
+                },
+                headers=hdrs,
+            )
+            assert male_res.status_code == 200, male_res.text
+            male_json = male_res.json()
+            assert male_json["voice_name"] == "Orus"
+            assert male_json["voice_gender"] == "MALE"
+            assert male_json["audio_mime"] == "audio/wav"
+            male_wav = base64.b64decode(male_json["audio_base64"])
+            assert male_wav[:4] == b"RIFF" and male_wav[8:12] == b"WAVE"
+            assert "AQ.Ab8RN6SecretTtsLeak1234567890" not in str(captured[-1]["text"])
+            assert "250000 ريال يمني" in str(captured[-1]["text"])
+
+            # 4. FEMALE fallback from 503 lite-tts -> flash-tts L16 PCM wrapped into RIFF WAVE
+            female_res = await client.post(
+                "/api/v1/agent/voice/tts",
+                json={"text": "أهلاً بك", "voice_gender": "FEMALE", "locale": "ar"},
+                headers=hdrs,
+            )
+            assert female_res.status_code == 200, female_res.text
+            female_json = female_res.json()
+            assert female_json["voice_name"] == "Aoede"
+            assert female_json["voice_gender"] == "FEMALE"
+            assert female_json["model"] == "gemini-3.8-flash-tts"
+            female_wav = base64.b64decode(female_json["audio_base64"])
+            assert female_wav[:4] == b"RIFF" and female_wav[8:12] == b"WAVE"
+            with wave.open(io.BytesIO(female_wav), "rb") as wf:
+                assert wf.getframerate() == 24000
+                assert wf.getnchannels() == 1
+                assert wf.getsampwidth() == 2
+
+            # 5. Session resolve exposes cloud_tts_available
+            sess_res = await client.post("/api/v1/agent/session/resolve?locale=ar", json={"locale": "ar"}, headers=hdrs)
+            assert sess_res.status_code == 200
+            assert sess_res.json()["cloud_tts_available"] is True
+    finally:
+        settings.GEMINI_API_KEY = orig_key
+        AgentGeminiService._default_transport = orig_transport

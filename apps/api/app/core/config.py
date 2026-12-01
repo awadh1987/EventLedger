@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     GEMINI_HEDGE_DELAY_SECONDS: float = 6.0
     # Successful replies slower than this are logged at WARNING so slow primaries are visible on qat.
     GEMINI_SLOW_REPLY_MS: int = 8000
+    # Cloud neural TTS models (used by web clients when browser has no native male/Arabic voice)
+    GEMINI_TTS_MODEL: str = "gemini-3.8-flash-lite-tts"
+    GEMINI_TTS_FALLBACK_MODELS: str = "gemini-3.8-flash-tts,gemini-2.5-flash-preview-tts"
+    GEMINI_TTS_TIMEOUT_SECONDS: float = 9.0
     OPENAI_API_KEY: str = ""
     AGENT_MAX_ATTACHMENT_MB: int = 15
     AGENT_ACTION_TTL_MINUTES: int = 30

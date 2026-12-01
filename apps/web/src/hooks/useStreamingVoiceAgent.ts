@@ -3,12 +3,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
 import type { AgentDialectCode, AgentVoiceClausePacket, PortalRealm } from '@/lib/types';
-import { computeSpeechProsody, pickBestVoice, voiceAvailabilityNotice } from '@/lib/voiceSelection';
+import { computeSpeechProsody, isNaturalSpeechVoice, pickBestVoice, voiceAvailabilityNotice } from '@/lib/voiceSelection';
 
 interface QueuedVoiceItem {
   packet: AgentVoiceClausePacket;
   conversationId: string | null;
   messageId: string | null;
+  forceGender?: 'FEMALE' | 'MALE';
+  forceTone?: 'FORMAL' | 'HOSPITABLE' | 'EXECUTIVE';
+  forceRate?: number;
 }
 
 interface NativeTtsBridge {
@@ -218,6 +221,7 @@ export interface UseStreamingVoiceAgentOptions {
   voiceGender?: 'FEMALE' | 'MALE';
   voiceTone?: 'FORMAL' | 'HOSPITABLE' | 'EXECUTIVE';
   speakingRate?: number;
+  cloudTtsAvailable?: boolean;
   realmOverride?: PortalRealm;
   slugOverride?: string;
 }
@@ -230,9 +234,25 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
     voiceGender = 'FEMALE',
     voiceTone = 'EXECUTIVE',
     speakingRate = 1,
+    cloudTtsAvailable = false,
     realmOverride,
     slugOverride,
   } = options;
+
+  const latestOptsRef = useRef({
+    voiceGender,
+    voiceTone,
+    speakingRate,
+    preferredDialect,
+    cloudTtsAvailable,
+  });
+  latestOptsRef.current = {
+    voiceGender,
+    voiceTone,
+    speakingRate,
+    preferredDialect,
+    cloudTtsAvailable,
+  };
 
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
@@ -262,6 +282,18 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
   const voicesCheckedOnceRef = useRef(false);
   const lastSpeechCancelAtRef = useRef(0);
   const fatalVoiceStopRef = useRef(false);
+  const cloudTtsCacheRef = useRef<Map<string, Promise<string | null>>>(new Map());
+
+  useEffect(() => {
+    genderNoticeShownRef.current = false;
+    setVoiceError((prev) => {
+      if (!prev) return prev;
+      if (/رجالي|male Arabic voice|deeper pitch|بنبرة أعمق|صوت عربي/i.test(prev)) {
+        return null;
+      }
+      return prev;
+    });
+  }, [voiceGender, preferredDialect]);
 
   const activeTurnIdsRef = useRef<{ conversationId: string | null; messageId: string | null }>({
     conversationId: null,
@@ -507,18 +539,198 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
         }
       }, 90);
 
-      const resolvedLang = resolveSpeechLangTag(cleanText, preferredDialect, locale);
+      const resolvedLang = resolveSpeechLangTag(cleanText, latestOptsRef.current.preferredDialect ?? preferredDialect, locale);
       const targetLang =
         packet.lang_tag && /[\u0600-\u06FF]/.test(cleanText) === packet.lang_tag.toLowerCase().startsWith('ar')
           ? packet.lang_tag
           : resolvedLang;
-      const requestedGender = String(packet.voice_gender || voiceGender || 'FEMALE');
-      const requestedTone = String(packet.voice_tone || voiceTone || 'EXECUTIVE');
-      const userRate = Math.min(1.6, Math.max(0.6, Number(packet.speaking_rate || speakingRate || 1)));
+      const requestedGender = String(
+        item.forceGender || latestOptsRef.current.voiceGender || packet.voice_gender || 'FEMALE'
+      );
+      const requestedTone = String(
+        item.forceTone || latestOptsRef.current.voiceTone || packet.voice_tone || 'EXECUTIVE'
+      );
+      const userRate = Math.min(
+        1.6,
+        Math.max(0.6, Number(item.forceRate ?? latestOptsRef.current.speakingRate ?? packet.speaking_rate ?? 1))
+      );
+      const hasCloudTts = Boolean(latestOptsRef.current.cloudTtsAvailable);
       const showGenderNoticeOnce = (msg: string | null) => {
         if (!msg || genderNoticeShownRef.current) return;
         genderNoticeShownRef.current = true;
         setVoiceError(msg);
+      };
+
+      const fetchCloudTtsAudio = (textVal: string, genderVal: string, toneVal: string): Promise<string | null> => {
+        if (!hasCloudTts || !textVal) return Promise.resolve(null);
+        const normGender = String(genderVal || 'FEMALE').toUpperCase() === 'MALE' ? 'MALE' : 'FEMALE';
+        const normTone = String(toneVal || 'EXECUTIVE').toUpperCase();
+        const cacheKey = `${normGender}|${locale}|${textVal}`;
+        const cached = cloudTtsCacheRef.current.get(cacheKey);
+        if (cached) return cached;
+
+        if (cloudTtsCacheRef.current.size >= 24) {
+          const oldest = cloudTtsCacheRef.current.keys().next().value;
+          if (oldest !== undefined) cloudTtsCacheRef.current.delete(oldest);
+        }
+
+        const pending = apiFetch<{ audio_base64?: string }>(
+          '/api/v1/agent/voice/tts',
+          {
+            method: 'POST',
+            silentProgress: true,
+            realmOverride,
+            slugOverride,
+            body: {
+              text: textVal,
+              voice_gender: normGender,
+              voice_tone: normTone === 'FORMAL' || normTone === 'HOSPITABLE' ? normTone : 'EXECUTIVE',
+              locale,
+            },
+          },
+          slugOverride
+        )
+          .then((res) => (res?.audio_base64 ? String(res.audio_base64) : null))
+          .catch(() => {
+            cloudTtsCacheRef.current.delete(cacheKey);
+            return null;
+          });
+
+        cloudTtsCacheRef.current.set(cacheKey, pending);
+        return pending;
+      };
+
+      const prefetchUpcomingCloudClauses = () => {
+        if (!hasCloudTts || queueRef.current.length === 0) return;
+        queueRef.current.slice(0, 2).forEach((upcoming) => {
+          const upcomingClean = stripMarkdownForSpeech(upcoming.packet.text);
+          if (!upcomingClean) return;
+          const upGender = String(upcoming.forceGender || requestedGender);
+          const upTone = String(upcoming.forceTone || requestedTone);
+          void fetchCloudTtsAudio(upcomingClean, upGender, upTone);
+        });
+      };
+
+      const playViaCloudNeuralTts = async (): Promise<boolean | null> => {
+        if (!hasCloudTts || typeof window === 'undefined') return null;
+        prefetchUpcomingCloudClauses();
+        const audioB64 = await fetchCloudTtsAudio(cleanText, requestedGender, requestedTone);
+        if (epoch !== playbackEpochRef.current) return false;
+        if (!audioB64) return null;
+
+        let rawBytes: Uint8Array;
+        try {
+          const bin = window.atob(audioB64);
+          rawBytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i += 1) {
+            rawBytes[i] = bin.charCodeAt(i);
+          }
+        } catch {
+          return null;
+        }
+
+        const cloudRate = computeSpeechProsody({
+          langTag: targetLang,
+          userRate,
+          tone: requestedTone,
+          gender: requestedGender,
+          genderMatched: true,
+        }).rate;
+
+        if (typeof Audio !== 'undefined' && typeof URL !== 'undefined') {
+          const blob = new Blob([rawBytes.slice().buffer], { type: 'audio/wav' });
+          const blobUrl = URL.createObjectURL(blob);
+          const playedViaEl = await new Promise<'ok' | 'blocked' | 'aborted' | 'error'>((resolve) => {
+            let settled = false;
+            const audioEl = new Audio(blobUrl);
+            activeAudioElRef.current = audioEl;
+            const cleanup = (outcome: 'ok' | 'blocked' | 'aborted' | 'error') => {
+              if (settled) return;
+              settled = true;
+              window.clearTimeout(tid);
+              audioEl.onended = null;
+              audioEl.onerror = null;
+              if (activeAudioElRef.current === audioEl) {
+                activeAudioElRef.current = null;
+              }
+              if (resolveClauseDoneRef.current === cancelClause) {
+                resolveClauseDoneRef.current = null;
+              }
+              try {
+                audioEl.pause();
+                audioEl.src = '';
+              } catch {
+                // ignore cleanup errors
+              }
+              URL.revokeObjectURL(blobUrl);
+              resolve(outcome);
+            };
+            const cancelClause = () => cleanup('aborted');
+            const tid = window.setTimeout(() => cleanup('ok'), Math.max(20000, Math.round(estMs * 4)));
+            resolveClauseDoneRef.current = cancelClause;
+
+            audioEl.playbackRate = cloudRate;
+            try {
+              (audioEl as unknown as { preservesPitch?: boolean }).preservesPitch = true;
+            } catch {
+              // ignore preservesPitch unsupported
+            }
+            audioEl.onended = () => cleanup(epoch === playbackEpochRef.current ? 'ok' : 'aborted');
+            audioEl.onerror = () => cleanup('error');
+            void audioEl.play().catch((err: unknown) => {
+              const name = (err as { name?: string })?.name || '';
+              if (name === 'NotAllowedError') {
+                cleanup('blocked');
+              } else {
+                cleanup('error');
+              }
+            });
+          });
+
+          if (playedViaEl === 'ok') return epoch === playbackEpochRef.current;
+          if (playedViaEl === 'aborted') return false;
+          if (playedViaEl === 'blocked' && audioCtxRef.current) {
+            try {
+              const decoded = await audioCtxRef.current.decodeAudioData(rawBytes.slice().buffer);
+              if (epoch !== playbackEpochRef.current) return false;
+              const ctx = audioCtxRef.current;
+              const src = ctx.createBufferSource();
+              src.buffer = decoded;
+              src.playbackRate.value = cloudRate;
+              src.connect(ctx.destination);
+              activeSourceRef.current = src;
+              return await new Promise<boolean>((resolve) => {
+                let settled = false;
+                const finish = (ok: boolean) => {
+                  if (settled) return;
+                  settled = true;
+                  window.clearTimeout(tid);
+                  src.onended = null;
+                  if (activeSourceRef.current === src) activeSourceRef.current = null;
+                  if (resolveClauseDoneRef.current === cancelClause) resolveClauseDoneRef.current = null;
+                  resolve(ok && epoch === playbackEpochRef.current);
+                };
+                const cancelClause = () => finish(false);
+                const tid = window.setTimeout(() => finish(true), Math.max(20000, Math.round(estMs * 4)));
+                resolveClauseDoneRef.current = cancelClause;
+                src.onended = () => finish(true);
+                src.start(0);
+              });
+            } catch {
+              // Fall through to autoplay notice
+            }
+          }
+          if (playedViaEl === 'blocked') {
+            fatalVoiceStopRef.current = true;
+            setVoiceError(
+              locale === 'ar'
+                ? 'المتصفح منع التشغيل التلقائي للصوت؛ اضغط زر «استماع» أسفل الرسالة لتشغيل النطق مباشرة.'
+                : 'Browser blocked autoplay speech; tap the "Listen" button below the message to play audio.'
+            );
+            return false;
+          }
+        }
+        return null;
       };
 
       const playViaNativeAndroidTts = async (): Promise<boolean | null> => {
@@ -550,6 +762,10 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
         }
 
         if (speakResult.startsWith('MISSING_LANG')) {
+          if (hasCloudTts) {
+            const cloudOk = await playViaCloudNeuralTts();
+            if (cloudOk !== null) return cloudOk;
+          }
           fatalVoiceStopRef.current = true;
           setVoiceError(
             locale === 'ar'
@@ -727,17 +943,70 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
       if (nativeResult !== null) {
         finishedCleanly = nativeResult;
       } else {
-        const webSpeechResult = await playViaSpeechSynthesis();
-        if (webSpeechResult !== null) {
-          finishedCleanly = webSpeechResult;
+        const synth =
+          typeof window !== 'undefined'
+            ? (window as unknown as { speechSynthesis?: SpeechSynthesis }).speechSynthesis
+            : undefined;
+        let preferCloudNeural = false;
+        if (hasCloudTts) {
+          const wantMale = requestedGender.toUpperCase() === 'MALE';
+          if (synth && typeof SpeechSynthesisUtterance !== 'undefined') {
+            const voiceWaitMs = voicesCheckedOnceRef.current ? 150 : 800;
+            const probeVoices = await waitForSpeechVoices(synth, voiceWaitMs);
+            voicesCheckedOnceRef.current = true;
+            if (epoch !== playbackEpochRef.current) return false;
+            const probePick = pickBestSpeechVoice(probeVoices, targetLang, requestedGender);
+            const hasGenuineNativeMale = probePick.genderMatched && isNaturalSpeechVoice(probePick.voice);
+            preferCloudNeural = !probePick.languageMatched || (wantMale && !hasGenuineNativeMale);
+          } else {
+            preferCloudNeural = true;
+          }
+        }
+
+        if (preferCloudNeural) {
+          const cloudResult = await playViaCloudNeuralTts();
+          if (cloudResult !== null) {
+            finishedCleanly = cloudResult;
+          } else {
+            const webSpeechResult = await playViaSpeechSynthesis();
+            if (webSpeechResult !== null) {
+              finishedCleanly = webSpeechResult;
+            } else {
+              fatalVoiceStopRef.current = true;
+              setVoiceError(
+                locale === 'ar'
+                  ? 'تعذر تشغيل النطق السحابي أو نطق المتصفح؛ تحقق من الاتصال بالإنترنت ثم أعد المحاولة.'
+                  : 'Cloud and browser speech synthesis unavailable; check connectivity and retry.'
+              );
+              finishedCleanly = false;
+            }
+          }
         } else {
-          fatalVoiceStopRef.current = true;
-          setVoiceError(
-            locale === 'ar'
-              ? 'محرك النطق الصوتي غير متاح في هذا المتصفح أو التطبيق؛ تأكد من تفعيل Google Speech Services أو استخدام متصفح يدعم Web Speech.'
-              : 'Speech synthesis is unavailable in this browser or WebView; enable system TTS (Google Speech Services) or use a Web Speech browser.'
-          );
-          finishedCleanly = false;
+          const webSpeechResult = await playViaSpeechSynthesis();
+          if (webSpeechResult !== null) {
+            finishedCleanly = webSpeechResult;
+          } else if (hasCloudTts) {
+            const cloudResult = await playViaCloudNeuralTts();
+            if (cloudResult !== null) {
+              finishedCleanly = cloudResult;
+            } else {
+              fatalVoiceStopRef.current = true;
+              setVoiceError(
+                locale === 'ar'
+                  ? 'محرك النطق الصوتي غير متاح في هذا المتصفح أو التطبيق؛ تأكد من تفعيل Google Speech Services أو استخدام متصفح يدعم Web Speech.'
+                  : 'Speech synthesis is unavailable in this browser or WebView; enable system TTS (Google Speech Services) or use a Web Speech browser.'
+              );
+              finishedCleanly = false;
+            }
+          } else {
+            fatalVoiceStopRef.current = true;
+            setVoiceError(
+              locale === 'ar'
+                ? 'محرك النطق الصوتي غير متاح في هذا المتصفح أو التطبيق؛ تأكد من تفعيل Google Speech Services أو استخدام متصفح يدعم Web Speech.'
+                : 'Speech synthesis is unavailable in this browser or WebView; enable system TTS (Google Speech Services) or use a Web Speech browser.'
+            );
+            finishedCleanly = false;
+          }
         }
       }
 
@@ -753,7 +1022,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
       }
       return finishedCleanly && epoch === playbackEpochRef.current;
     },
-    [locale, preferredDialect, speakingRate, voiceGender, voiceTone]
+    [locale, preferredDialect, realmOverride, slugOverride, speakingRate, voiceGender, voiceTone]
   );
 
   const pumpQueue = useCallback(async () => {
@@ -812,6 +1081,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
       playbackEpochRef.current += 1;
       fatalVoiceStopRef.current = false;
       missingVoiceWarnedRef.current = false;
+      genderNoticeShownRef.current = false;
       queueRef.current = [];
       playingRef.current = false;
       clearTimersAndActiveNodes();
@@ -835,35 +1105,55 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
   );
 
   const speakText = useCallback(
-    (text: string, opts?: { langTag?: string; conversationId?: string | null; messageId?: string | null }) => {
+    (
+      text: string,
+      opts?: {
+        langTag?: string;
+        conversationId?: string | null;
+        messageId?: string | null;
+        voiceGender?: 'FEMALE' | 'MALE';
+        voiceTone?: 'FORMAL' | 'HOSPITABLE' | 'EXECUTIVE';
+        speakingRate?: number;
+      }
+    ) => {
+      const effGender = opts?.voiceGender ?? latestOptsRef.current.voiceGender ?? voiceGender;
+      const effTone = opts?.voiceTone ?? latestOptsRef.current.voiceTone ?? voiceTone;
+      const effRate = opts?.speakingRate ?? latestOptsRef.current.speakingRate ?? speakingRate;
+      const effDialect = latestOptsRef.current.preferredDialect ?? preferredDialect;
       const clauses = splitSpeechClausesClient(text);
       if (clauses.length === 0) return;
       prepareNewVoiceTurn(opts?.conversationId ?? null, opts?.messageId ?? null);
       unlockAudio();
-      const langTag = opts?.langTag || resolveSpeechLangTag(text, preferredDialect, locale);
-      const safeRate = Math.min(1.6, Math.max(0.6, Number(speakingRate || 1)));
+      const langTag = opts?.langTag || resolveSpeechLangTag(text, effDialect, locale);
+      const safeRate = Math.min(1.6, Math.max(0.6, Number(effRate || 1)));
       let cursor = 0;
       clauses.forEach((clause, idx) => {
         const charStart = cursor;
         const charEnd = charStart + clause.length;
         cursor = charEnd + 1;
-        enqueueClause(
-          {
+        queueRef.current.push({
+          packet: {
             index: idx,
             text: clause,
             char_start: charStart,
             char_end: charEnd,
             estimated_duration_ms: Math.max(600, Math.round((clause.length * 65) / safeRate)),
             lang_tag: langTag,
-            voice_gender: voiceGender,
-            voice_tone: voiceTone,
+            voice_gender: effGender,
+            voice_tone: effTone,
             speaking_rate: safeRate,
           },
-          { conversationId: opts?.conversationId, messageId: opts?.messageId, force: true }
-        );
+          conversationId: opts?.conversationId ?? null,
+          messageId: opts?.messageId ?? null,
+          forceGender: opts?.voiceGender,
+          forceTone: opts?.voiceTone,
+          forceRate: opts?.speakingRate,
+        });
       });
+      setQueuedCount(queueRef.current.length);
+      void pumpQueue();
     },
-    [enqueueClause, locale, preferredDialect, prepareNewVoiceTurn, speakingRate, unlockAudio, voiceGender, voiceTone]
+    [locale, preferredDialect, prepareNewVoiceTurn, pumpQueue, speakingRate, unlockAudio, voiceGender, voiceTone]
   );
 
   const bindActiveTurnIds = useCallback(

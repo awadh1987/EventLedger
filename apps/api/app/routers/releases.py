@@ -76,6 +76,13 @@ async def _resolve_optional_tenant(
     return getattr(getattr(request, "state", None), "tenant", None)
 
 
+def _append_ver(url: str, sha: str) -> str:
+    if not sha:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}v={sha[:12]}"
+
+
 @router.get("")
 async def get_public_releases(
     request: Request,
@@ -89,16 +96,18 @@ async def get_public_releases(
     out_artifacts: dict = {}
     for plat, item in artifacts.items():
         entry = dict(item)
+        sha = str(entry.get("sha256") or "")
         dl_url = entry.get("download_url") or f"/api/v1/public/releases/download/{plat}"
         if tenant is not None:
             sep = "&" if "?" in dl_url else "?"
-            entry["tenant_download_url"] = f"{dl_url}{sep}tenant_slug={tenant.slug}"
-        else:
-            entry["tenant_download_url"] = dl_url
+            dl_url = f"{dl_url}{sep}tenant_slug={tenant.slug}"
+        entry["tenant_download_url"] = _append_ver(dl_url, sha)
         out_artifacts[plat] = entry
 
     tenant_binding = None
     if tenant is not None:
+        win_sha = str((artifacts.get("windows") or {}).get("sha256") or "")
+        and_sha = str((artifacts.get("android") or {}).get("sha256") or "")
         tenant_binding = {
             "tenant_id": str(tenant.id),
             "tenant_slug": tenant.slug,
@@ -106,8 +115,12 @@ async def get_public_releases(
             "storefront_url": f"/ar/t/{tenant.slug}/venue",
             "erp_url": f"/ar/t/{tenant.slug}/erp/dashboard",
             "portal_url": f"/ar/t/{tenant.slug}/portal/dashboard",
-            "windows_download_url": f"/api/v1/public/releases/download/windows?tenant_slug={tenant.slug}",
-            "android_download_url": f"/api/v1/public/releases/download/android?tenant_slug={tenant.slug}",
+            "windows_download_url": _append_ver(
+                f"/api/v1/public/releases/download/windows?tenant_slug={tenant.slug}", win_sha
+            ),
+            "android_download_url": _append_ver(
+                f"/api/v1/public/releases/download/android?tenant_slug={tenant.slug}", and_sha
+            ),
         }
 
     return {
@@ -155,6 +168,6 @@ async def download_release_artifact(
         headers={
             "X-Release-Version": version,
             "X-Artifact-SHA256": sha,
-            "Cache-Control": "public, max-age=300",
+            "Cache-Control": "no-cache, must-revalidate",
         },
     )

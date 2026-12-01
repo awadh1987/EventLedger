@@ -1,5 +1,14 @@
 apply plugin: 'com.android.application'
 
+def elKeystorePropsFile = file(System.getenv('EL_KEYSTORE_PROPERTIES') ?: '/opt/eventledger/signing/keystore.properties')
+def elKeystoreProps = new Properties()
+if (elKeystorePropsFile.exists()) {
+    elKeystorePropsFile.withInputStream { elKeystoreProps.load(it) }
+}
+def elStoreFilePath = System.getenv('EL_KEYSTORE_FILE') ?: elKeystoreProps.getProperty('storeFile')
+def elStoreFile = elStoreFilePath ? file(elStoreFilePath) : null
+def hasElReleaseSigning = elStoreFile != null && elStoreFile.exists()
+
 android {
     namespace "cloud.eventledger.mobile"
     compileSdk rootProject.ext.compileSdkVersion
@@ -7,7 +16,7 @@ android {
         applicationId "cloud.eventledger.mobile"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 30000
+        versionCode 30004
         versionName "3.0.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
@@ -16,8 +25,24 @@ android {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        if (hasElReleaseSigning) {
+            release {
+                storeFile elStoreFile
+                storePassword(System.getenv('EL_KEYSTORE_PASSWORD') ?: elKeystoreProps.getProperty('storePassword'))
+                keyAlias(System.getenv('EL_KEY_ALIAS') ?: elKeystoreProps.getProperty('keyAlias', 'eventledger'))
+                keyPassword(System.getenv('EL_KEY_PASSWORD') ?: elKeystoreProps.getProperty('keyPassword'))
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
     buildTypes {
         release {
+            if (hasElReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }

@@ -58,6 +58,11 @@ export function classifyVoiceGender(voice: VoiceLike): 'MALE' | 'FEMALE' | 'UNKN
   return 'UNKNOWN';
 }
 
+export function isNaturalSpeechVoice(voice: VoiceLike | undefined): boolean {
+  if (!voice) return false;
+  return /natural|neural|online|premium|enhanced|wavenet|studio/i.test(voice.name || '');
+}
+
 function isNaturalVoice(voice: VoiceLike): boolean {
   return /natural|neural|online|premium|enhanced|wavenet|studio|google/i.test(voice.name || '');
 }
@@ -141,7 +146,7 @@ export function computeSpeechProsody(opts: {
   const wantMale = String(opts.gender || '').toUpperCase() === 'MALE';
   let pitch = 1.0;
   if (!opts.genderMatched) {
-    pitch = wantMale ? 0.82 : 1.08;
+    pitch = wantMale ? 0.74 : 1.08;
   } else if (wantMale) {
     pitch = 0.97;
   }
