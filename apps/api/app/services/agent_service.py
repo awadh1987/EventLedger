@@ -2467,6 +2467,56 @@ class AgentService:
         norm = _normalize_intent_text(sanitized_text)
         if not norm:
             return "GENERAL_ASSIST"
+        op_guards = (
+            "ملخص",
+            "ايجاز",
+            "قاعات",
+            "القاعات",
+            "فاتوره",
+            "الفواتير",
+            "تصريح",
+            "حجز",
+            "الحجوزات",
+            "امر التشغيل",
+            "briefing",
+            "availability",
+            "invoice",
+            "p&l",
+            "pnl",
+            "gate pass",
+            "beo",
+        )
+        model_identity_markers = (
+            "argon",
+            "ارجون",
+            "ارغون",
+            "gemini",
+            "جيميني",
+            "جيمني",
+            "الموديل",
+            "اي موديل",
+            "باي موديل",
+            "ما هو النموذج",
+            "ما النموذج",
+            "اي نموذج",
+            "تعمل باي نموذج",
+            "نوع النموذج",
+            "نموذج الذكاء",
+            "محرك الذكاء",
+            "الذكاء الاصطناعي المستخدم",
+            "what model",
+            "which model",
+            "what llm",
+            "which llm",
+            "what ai model",
+            "which ai model",
+            "ai engine",
+            "underlying model",
+            "powered by",
+            "backed by",
+        )
+        if not any(g in norm for g in op_guards) and any(m in norm for m in model_identity_markers):
+            return "MODEL_IDENTITY"
         overview_markers = (
             "تحدثني",
             "حدثني",
@@ -2735,6 +2785,49 @@ class AgentService:
                     else f"{prefix}Welcome back{name_suffix_en} to {venue_en}! Tap one of the quick suggestions below or tell me what you need."
                 )
                 spoken_en = _clean_speech_text(screen_en)
+            return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
+
+        if intent == "MODEL_IDENTITY":
+            primary_model = AgentGeminiService.get_configured_model()
+            fallbacks = [m for m in AgentGeminiService.get_candidate_models() if m != primary_model]
+            primary_label_ar = (
+                "Gemini 4 Argon (gemini-4-argon)"
+                if primary_model == "gemini-4-argon"
+                else primary_model
+            )
+            primary_label_en = (
+                "Gemini 4 Argon (gemini-4-argon)"
+                if primary_model == "gemini-4-argon"
+                else primary_model
+            )
+            fallback_ar = "، ثم ".join(fallbacks) if fallbacks else primary_model
+            fallback_en = ", ".join(fallbacks) if fallbacks else primary_model
+            venue_scope_ar = venue_ar if realm != "PLATFORM" else "منصة إيفنت ليدجر"
+            venue_scope_en = venue_en if realm != "PLATFORM" else "EventLedger Platform"
+            if variant == 0:
+                screen_ar = (
+                    f"{prefix}نعم{name_suffix_ar}! أنا **{assistant_ar}** في **{venue_scope_ar}** ضمن منصة **EventLedger (إيفنت ليدجر)**، "
+                    f"وأعمل معك وفق صلاحيات ({role_label}).\n"
+                    f"• **المحرك الذكي الأساسي:** أعتمد على نموذج **{primary_label_ar}** من Google Gemini كخيار أساسي، مع تحويل تلقائي سريع إلى ({fallback_ar}) عند الضغط العالي لضمان استمرارية الاستجابة.\n"
+                    f"• **الخصوصية والانضباط:** جميع إجاباتي وأدواتي معزولة تماماً بنطاق منشأتك، ولا أكشف أي مفاتيح API أو بيانات منشآت أخرى، وأعتمد فقط على بيانات النظام الموثقة مع طلب تأكيدك قبل أي تعديل."
+                )
+                screen_en = (
+                    f"{prefix}Yes{name_suffix_en}! I am **{assistant_en}** for **{venue_scope_en}** inside **EventLedger**, "
+                    f"operating strictly within your ({role_label}) permissions.\n"
+                    f"• **Primary AI Engine:** On the backend I am powered by Google Gemini with **{primary_label_en}** configured as the primary model and automatic high-availability failover ({fallback_en}).\n"
+                    f"• **Security & Grounding:** All responses stay tenant-isolated, never expose API keys or raw prompts, never invent venue or financial figures, and require explicit confirmation for state-changing actions."
+                )
+            else:
+                screen_ar = (
+                    f"{prefix}أنا **{assistant_ar}** داخل نظام **EventLedger (إيفنت ليدجر)** لخدمة **{venue_scope_ar}** ({role_label})، "
+                    f"ويشغلني في الخلفية نموذج **{primary_label_ar}** مع مسار احتياطي تلقائي عبر ({fallback_ar}) وضوابط تحقق وتأكيد كاملة دون كشف أي مفاتيح سرية."
+                )
+                screen_en = (
+                    f"{prefix}I am your **{assistant_en}** in **EventLedger** serving **{venue_scope_en}** ({role_label}), "
+                    f"backed on the server by Google Gemini using **{primary_label_en}** with automatic failover ({fallback_en}), strict tenant/RBAC isolation, and zero exposure of keys or ungrounded figures."
+                )
+            spoken_ar = _clean_speech_text(screen_ar)
+            spoken_en = _clean_speech_text(screen_en)
             return (screen_ar, spoken_ar) if is_ar else (screen_en, spoken_en)
 
         if intent == "SYSTEM_OVERVIEW":

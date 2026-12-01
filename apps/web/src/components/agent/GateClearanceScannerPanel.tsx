@@ -62,6 +62,7 @@ export function GateClearanceScannerPanel({
   const speakClauses = useCallback(
     (res: AgentGateVerifyResponse) => {
       voice.prepareNewVoiceTurn(conversationId ?? null);
+      voice.unlockAudio();
       const clauses = Array.isArray(res.voice_clauses) ? res.voice_clauses : [];
       if (clauses.length > 0) {
         clauses.forEach((pkt) => voice.enqueueClause(pkt, { conversationId: conversationId ?? null }));

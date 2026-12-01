@@ -597,8 +597,8 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
 
       const useVoiceStream = Boolean(params.audioBase64) || params.inputMode === 'voice' || voiceEnabled;
       if (useVoiceStream) {
-        voice.unlockAudio();
         voice.prepareNewVoiceTurn(activeConversationId);
+        voice.unlockAudio();
       } else {
         voice.stopPlaybackSilent();
       }
@@ -1264,6 +1264,8 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
 
                 {messages.map((msg) => {
                   const isUser = msg.role === 'user';
+                  const isThisMsgSpeaking =
+                    voice.isSpeaking && (voice.activeMessageId === msg.id || !voice.activeMessageId);
                   const toolRes =
                     !isUser && Array.isArray(msg.tool_calls_json) && msg.tool_calls_json[0]?.result
                       ? (msg.tool_calls_json[0].result as Record<string, unknown>)
@@ -1292,11 +1294,10 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                             <button
                               type="button"
                               onClick={() => {
-                                if (voice.isSpeaking) {
+                                if (isThisMsgSpeaking) {
                                   void voice.bargeIn();
                                 } else {
                                   voice.speakText(msg.spoken_content || msg.content, {
-                                    langTag: locale === 'en' ? 'en-US' : 'ar-YE',
                                     conversationId: activeConversationId,
                                     messageId: msg.id,
                                   });
@@ -1304,7 +1305,7 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                               }}
                               className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-bold text-slate-700 hover:border-[var(--brand-primary,#D4AF37)] hover:text-slate-950 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                             >
-                              {voice.isSpeaking ? (
+                              {isThisMsgSpeaking ? (
                                 <>
                                   <Square className="h-2.5 w-2.5 fill-current text-rose-500" />
                                   <span>{tr('إيقاف', 'Stop')}</span>

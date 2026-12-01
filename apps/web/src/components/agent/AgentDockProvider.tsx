@@ -38,6 +38,7 @@ interface AgentDockContextValue {
 
 const noopVoice: ReturnType<typeof useStreamingVoiceAgent> = {
   isSpeaking: false,
+  activeMessageId: null,
   currentClauseIndex: null,
   currentClauseText: '',
   spokenCharsCount: 0,
@@ -159,6 +160,9 @@ export function AgentDockProvider({
     locale,
     voiceEnabled: Boolean(sessionProfile?.preferences?.voice_enabled ?? true),
     preferredDialect: sessionProfile?.preferences?.preferred_dialect ?? 'AUTO',
+    voiceGender: sessionProfile?.preferences?.voice_gender ?? 'FEMALE',
+    voiceTone: sessionProfile?.preferences?.voice_tone ?? 'EXECUTIVE',
+    speakingRate: Number(sessionProfile?.preferences?.speaking_rate ?? 1),
     realmOverride: effectiveRealm ?? undefined,
     slugOverride: effectiveSlug || undefined,
   });

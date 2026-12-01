@@ -32,6 +32,7 @@ from app.models.venue import Hall
 from app.routers.public_onboarding import seed_tenant_defaults
 from app.services.agent_gemini_service import AgentGeminiService
 from app.services.agent_security_service import redact_agent_text, split_into_speech_clauses
+from app.services.agent_service import AgentService
 
 settings.DEBUG = True
 
@@ -707,6 +708,203 @@ async def test_gemini_integration_grounding_isolation_confirmation_and_fallbacks
             assert "daily_ops_and_hold_briefing" not in client_prompt_blob
             assert "TOP_SECRET_INTERNAL_STAFF_NOTE" not in client_prompt_blob
             assert "EV-SECRETB-999" not in client_prompt_blob
+    finally:
+        AgentGeminiService._default_transport = None
+        settings.GEMINI_API_KEY = orig_key
+        settings.GEMINI_MODEL = orig_model
+        settings.AGENT_LLM_MODEL = orig_legacy
+        settings.GEMINI_FALLBACK_MODELS = orig_fallbacks
+        settings.AGENT_LLM_PROVIDER = orig_provider
+
+
+@pytest.mark.asyncio
+async def test_agent_identity_and_argon_model_questions_gemini_and_fallback():
+    # 1. Intent classification distinguishes model identity questions without breaking tools/overview
+    assert AgentService._plan_intent("STAFF", "هل تعمل بنموذج Gemini 4 Argon؟", None) == (
+        None,
+        False,
+        "MODEL_IDENTITY",
+    )
+    assert AgentService._plan_intent("STAFF", "Are you powered by Gemini 4 Argon?", None) == (
+        None,
+        False,
+        "MODEL_IDENTITY",
+    )
+    assert AgentService._plan_intent("CLIENT", "أي نموذج ذكاء اصطناعي تستخدم؟", None) == (
+        None,
+        False,
+        "MODEL_IDENTITY",
+    )
+    assert AgentService._plan_intent("STAFF", "تحدثني قليلا عن هذا النظام", None) == (
+        None,
+        False,
+        "SYSTEM_OVERVIEW",
+    )
+    assert AgentService._plan_intent("STAFF", "what can you do in this system?", None) == (
+        None,
+        False,
+        "SYSTEM_OVERVIEW",
+    )
+    assert AgentService._plan_intent("STAFF", "أعطني الملخص المالي", None)[0] == "financial_pnl_and_deposit_summary"
+    assert AgentService._plan_intent("STAFF", "فحص القاعات", None)[0] == "check_hall_availability_and_pairing"
+
+    orig_key = settings.GEMINI_API_KEY
+    orig_model = settings.GEMINI_MODEL
+    orig_legacy = settings.AGENT_LLM_MODEL
+    orig_fallbacks = settings.GEMINI_FALLBACK_MODELS
+    orig_provider = settings.AGENT_LLM_PROVIDER
+
+    settings.GEMINI_MODEL = "gemini-4-argon"
+    settings.AGENT_LLM_MODEL = "gemini-4-argon"
+    settings.GEMINI_FALLBACK_MODELS = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
+
+    sys_instr = AgentGeminiService.build_system_instruction(
+        locale="ar",
+        portal_realm="STAFF",
+        identity_mode="TENANT_COWORKER",
+        venue_name="قصر الأمراء",
+        tenant_currency="YER",
+        role_label="المالك",
+        user_first_name="أحمد",
+        allowed_tools=[],
+        dialect_hint="YEMENI_SANAANI",
+        preferred_dialect="AUTO",
+        voice_tone="EXECUTIVE",
+        matched_terms=[],
+    )
+    assert '"configured_primary_model": "gemini-4-argon"' in sys_instr
+    assert "gemini-4-hydrogen" in sys_instr
+    assert "Identity & Model Transparency" in sys_instr
+    assert "AQ." not in sys_instr and "AIza" not in sys_instr
+
+    async with AsyncSessionLocal() as db:
+        t = Tenant(
+            name="قصر أرجون | Argon Palace",
+            slug=f"argon-id-{uuid.uuid4().hex[:5]}",
+            subscription_tier=SubscriptionTier.PRO,
+            subscription_status=SubscriptionStatus.ACTIVE,
+            is_active=True,
+            currency="YER",
+            tax_rate=Decimal("5.00"),
+            max_halls=2,
+            max_staff_users=10,
+        )
+        db.add(t)
+        await db.flush()
+        await seed_tenant_defaults(db, t.id)
+
+        owner = User(
+            tenant_id=t.id,
+            user_type=UserType.INTERNAL_STAFF,
+            email=f"owner-argon-{uuid.uuid4().hex[:5]}@el.test",
+            phone=f"+967775{uuid.uuid4().hex[:6]}",
+            password_hash=hash_password("Pass123!"),
+            full_name="عوض الأحمدي",
+            phone_verified=True,
+            is_active=True,
+        )
+        db.add(owner)
+        await db.flush()
+        db.add(StaffProfile(user_id=owner.id, role=StaffRole.OWNER, department="Management"))
+        await db.commit()
+
+    owner_h = _hdr(owner, "STAFF", t.slug, StaffRole.OWNER)
+    seen_payloads: list[dict] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        prompt = body["contents"][-1]["parts"][0]["text"]
+        if "Are you powered by Gemini 4 Argon?" in prompt:
+            return _gemini_ok_response(
+                "Yes! I am **Smart Hall Assistant** in **EventLedger**, powered on the backend by Google Gemini (**gemini-4-argon**) with automatic failover.",
+                "Yes! I am **Smart Hall Assistant** in # EventLedger, powered by Gemini 4 Argon (gemini-4-argon) with automatic failover.",
+            )
+        return _gemini_ok_response(
+            "نعم! أنا **مساعد القاعة الذكي** داخل منصة **EventLedger (إيفنت ليدجر)**، وأعتمد في الخلفية على نموذج **Gemini 4 Argon (gemini-4-argon)** مع مسار احتياطي تلقائي.",
+            "**نعم!** # أنا مساعد القاعة الذكي في إيفنت ليدجر • وأعتمد على نموذج Gemini 4 Argon (gemini-4-argon) مع مسار احتياطي تلقائي.",
+        )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 2. Deterministic mode (no API key) answers cleanly in Arabic & English with Markdown-free voice clauses
+            AgentGeminiService._default_transport = None
+            settings.GEMINI_API_KEY = ""
+            r_det_ar = await client.post(
+                "/api/v1/agent/chat/stream?stream=false",
+                headers=owner_h,
+                json={"message": "هل تعمل بنموذج Gemini 4 Argon؟", "locale": "ar"},
+            )
+            assert r_det_ar.status_code == 200
+            d_det_ar = r_det_ar.json()
+            assert d_det_ar["llm_used"] is False
+            assert "مساعد القاعة الذكي" in d_det_ar["assistant_message"]["content"]
+            assert "EventLedger" in d_det_ar["assistant_message"]["content"]
+            assert "gemini-4-argon" in d_det_ar["assistant_message"]["content"]
+            spoken_det_ar = d_det_ar["assistant_message"]["spoken_content"] or ""
+            assert "gemini-4-argon" in spoken_det_ar
+            for tok in ("*", "_", "#", "`", "•"):
+                assert tok not in spoken_det_ar
+                assert all(tok not in c for c in d_det_ar["clauses"])
+
+            r_det_en = await client.post(
+                "/api/v1/agent/voice/stream?stream=false",
+                headers=owner_h,
+                json={
+                    "transcript": "Are you powered by Gemini 4 Argon?",
+                    "locale": "en",
+                    "synthesize_audio": True,
+                },
+            )
+            assert r_det_en.status_code == 200
+            d_det_en = r_det_en.json()
+            assert "Smart Hall Assistant" in d_det_en["assistant_message"]["content"]
+            assert "gemini-4-argon" in d_det_en["assistant_message"]["content"]
+            assert len(d_det_en["voice_clauses"]) >= 1
+            for pkt in d_det_en["voice_clauses"]:
+                assert all(tok not in pkt["text"] for tok in ("*", "_", "#", "`", "•"))
+
+            # 3. Live mocked Gemini preserves prompt metadata, key redaction, and voice_clauses alignment
+            settings.GEMINI_API_KEY = "AIzaIdentityTestKey987654321"
+            AgentGeminiService._default_transport = httpx.MockTransport(mock_handler)
+
+            r_gem_ar = await client.post(
+                "/api/v1/agent/chat/stream?stream=false",
+                headers=owner_h,
+                json={"message": "هل تعمل بنموذج Gemini 4 Argon؟", "locale": "ar"},
+            )
+            assert r_gem_ar.status_code == 200
+            d_gem_ar = r_gem_ar.json()
+            assert d_gem_ar["llm_used"] is True
+            assert d_gem_ar["llm_model"] == "gemini-4-argon"
+            assert "مساعد القاعة الذكي" in d_gem_ar["assistant_message"]["content"]
+            assert "gemini-4-argon" in d_gem_ar["assistant_message"]["content"]
+            spoken_gem_ar = d_gem_ar["assistant_message"]["spoken_content"] or ""
+            for tok in ("*", "_", "#", "`", "•"):
+                assert tok not in spoken_gem_ar
+                assert all(tok not in c for c in d_gem_ar["clauses"])
+
+            sys_sent = seen_payloads[-1]["system_instruction"]["parts"][0]["text"]
+            assert '"configured_primary_model": "gemini-4-argon"' in sys_sent
+            assert "AIzaIdentityTestKey" not in json.dumps(seen_payloads[-1], ensure_ascii=False)
+
+            r_gem_en = await client.post(
+                "/api/v1/agent/voice/stream?stream=false",
+                headers=owner_h,
+                json={
+                    "transcript": "Are you powered by Gemini 4 Argon?",
+                    "locale": "en",
+                    "synthesize_audio": True,
+                },
+            )
+            assert r_gem_en.status_code == 200
+            d_gem_en = r_gem_en.json()
+            assert d_gem_en["llm_used"] is True
+            assert d_gem_en["llm_model"] == "gemini-4-argon"
+            assert len(d_gem_en["voice_clauses"]) >= 1
+            assert d_gem_en["voice_clauses"][0]["lang_tag"] == "en-US"
+            for pkt in d_gem_en["voice_clauses"]:
+                assert all(tok not in pkt["text"] for tok in ("*", "_", "#", "`", "•"))
     finally:
         AgentGeminiService._default_transport = None
         settings.GEMINI_API_KEY = orig_key
