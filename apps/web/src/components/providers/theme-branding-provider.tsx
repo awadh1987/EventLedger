@@ -8,6 +8,7 @@ import {
   getExplicitTenantSlugFromLocation,
   getTenantSlug,
   isApexOrLocalPlatformHost,
+  isNativeRuntime,
   setTenantSlug,
 } from '@/lib/api';
 import { resolveCustomBrandAssetUrl } from '@/lib/media';
@@ -235,45 +236,65 @@ const PLATFORM_ICON_LINKS: DesiredIconLink[] = [
 
 function syncDocumentTitleAndIcons(title: string, customIconUrl: string | null) {
   if (typeof document === 'undefined') return;
-  if (document.title !== title) {
-    document.title = title;
-  }
-
-  const desiredLinks: DesiredIconLink[] = customIconUrl
-    ? (() => {
-        const mime = inferIconMimeType(customIconUrl);
-        return [
-          { rel: 'icon', type: mime, href: customIconUrl },
-          { rel: 'shortcut icon', type: mime, href: customIconUrl },
-          { rel: 'apple-touch-icon', type: mime, href: customIconUrl },
-        ];
-      })()
-    : PLATFORM_ICON_LINKS;
-
-  const existing = Array.from(
-    document.head.querySelectorAll<HTMLLinkElement>(
-      "link[rel='icon'], link[rel='shortcut icon'], link[rel='apple-touch-icon']"
-    )
-  );
-
-  for (let i = 0; i < desiredLinks.length; i++) {
-    const spec = desiredLinks[i];
-    const el = existing[i] ?? document.createElement('link');
-    if (el.rel !== spec.rel) el.rel = spec.rel;
-    if (el.getAttribute('type') !== spec.type) el.setAttribute('type', spec.type);
-    if (el.getAttribute('href') !== spec.href) el.setAttribute('href', spec.href);
-    if (spec.sizes) {
-      if (el.getAttribute('sizes') !== spec.sizes) el.setAttribute('sizes', spec.sizes);
-    } else {
-      el.removeAttribute('sizes');
+  try {
+    if (title && document.title !== title) {
+      document.title = title;
     }
-    if (!el.parentNode) {
-      document.head.appendChild(el);
-    }
-  }
+    if (isNativeRuntime()) return;
+    if (!document.head) return;
 
-  for (let i = desiredLinks.length; i < existing.length; i++) {
-    existing[i].remove();
+    const existing = Array.from(
+      document.head.querySelectorAll<HTMLLinkElement>(
+        "link[rel='icon'], link[rel='shortcut icon'], link[rel='apple-touch-icon']"
+      )
+    );
+
+    if (customIconUrl) {
+      const mime = inferIconMimeType(customIconUrl);
+      if (existing.length === 0) {
+        const el = document.createElement('link');
+        el.rel = 'icon';
+        el.setAttribute('data-el-dynamic-icon', 'true');
+        el.setAttribute('type', mime);
+        el.setAttribute('href', customIconUrl);
+        document.head.appendChild(el);
+        return;
+      }
+      for (const el of existing) {
+        if (!el.hasAttribute('data-el-orig-href')) {
+          el.setAttribute('data-el-orig-href', el.getAttribute('href') || '');
+          el.setAttribute('data-el-orig-type', el.getAttribute('type') || '');
+          el.setAttribute('data-el-orig-sizes', el.hasAttribute('sizes') ? el.getAttribute('sizes') || '' : '__none__');
+        }
+        if (el.getAttribute('type') !== mime) el.setAttribute('type', mime);
+        if (el.getAttribute('href') !== customIconUrl) el.setAttribute('href', customIconUrl);
+        el.removeAttribute('sizes');
+      }
+      return;
+    }
+
+    const injected = Array.from(document.head.querySelectorAll<HTMLLinkElement>("link[data-el-dynamic-icon='true']"));
+    for (const el of injected) {
+      el.remove();
+    }
+    for (const el of existing) {
+      if (el.hasAttribute('data-el-dynamic-icon')) continue;
+      if (el.hasAttribute('data-el-orig-href')) {
+        const origHref = el.getAttribute('data-el-orig-href') || '';
+        const origType = el.getAttribute('data-el-orig-type') || '';
+        const origSizes = el.getAttribute('data-el-orig-sizes') || '__none__';
+        if (origHref) el.setAttribute('href', origHref);
+        if (origType) el.setAttribute('type', origType);
+        else el.removeAttribute('type');
+        if (origSizes === '__none__') el.removeAttribute('sizes');
+        else el.setAttribute('sizes', origSizes);
+        el.removeAttribute('data-el-orig-href');
+        el.removeAttribute('data-el-orig-type');
+        el.removeAttribute('data-el-orig-sizes');
+      }
+    }
+  } catch {
+    // Ignore head DOM sync errors in restricted WebViews
   }
 }
 
@@ -419,7 +440,7 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
             resolvedExplicitSlug
           );
           if (signal?.aborted) return;
-          const b = data.branding ?? {};
+          const b = data?.branding ?? ({} as Partial<PublicTenant['branding']>);
           setConfig({
             id: data.id,
             venueName: data.name,
@@ -446,7 +467,7 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
           if (data.slug) {
             setTenantSlug(data.slug);
           }
-          const b = data.branding;
+          const b = data?.branding ?? ({} as Partial<PublicTenant['branding']>);
           setConfig({
             id: data.id,
             venueName: data.name,
@@ -457,7 +478,7 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
             accentColor: b.accent_color || DEFAULT_BRANDING.accentColor,
             spotlightColor: b.spotlight_color || DEFAULT_BRANDING.spotlightColor,
             defaultTheme: normalizeTheme(b.default_theme),
-            enableSpotlight: b.enable_spotlight,
+            enableSpotlight: b.enable_spotlight ?? true,
             logoLightUrl: resolveCustomBrandAssetUrl(b.logo_light_url),
             logoDarkUrl: resolveCustomBrandAssetUrl(b.logo_dark_url),
             faviconUrl: resolveCustomBrandAssetUrl(b.favicon_url) || PLATFORM_FAVICON,
@@ -538,19 +559,24 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
   }, [effectivePath, isPlatformRoot, loadBranding, mounted]);
 
   useEffect(() => {
-    const root = document.documentElement;
-    root.style.setProperty('--brand-primary', config.primaryColor);
-    root.style.setProperty('--brand-primary-rgb', colorToRgbTriplet(config.primaryColor));
-    root.style.setProperty('--brand-accent', config.accentColor);
-    root.style.setProperty('--brand-glow', config.spotlightColor);
-    root.style.setProperty('--brand-btn-text', config.tokens.buttonTextColor);
-    root.style.setProperty('--brand-radius', config.tokens.cardRadius);
-    root.style.setProperty('--brand-surface-light', config.tokens.surfaceLight);
-    root.style.setProperty('--brand-surface-dark', config.tokens.surfaceDark);
-    root.style.setProperty('--brand-card-light', config.tokens.cardLight);
-    root.style.setProperty('--brand-card-dark', config.tokens.cardDark);
-    root.style.setProperty('--brand-border-light', config.tokens.borderLight);
-    root.style.setProperty('--brand-border-dark', config.tokens.borderDark);
+    try {
+      const root = document.documentElement;
+      const tok = config.tokens || DEFAULT_TOKENS;
+      root.style.setProperty('--brand-primary', config.primaryColor || DEFAULT_BRANDING.primaryColor);
+      root.style.setProperty('--brand-primary-rgb', colorToRgbTriplet(config.primaryColor));
+      root.style.setProperty('--brand-accent', config.accentColor || DEFAULT_BRANDING.accentColor);
+      root.style.setProperty('--brand-glow', config.spotlightColor || DEFAULT_BRANDING.spotlightColor);
+      root.style.setProperty('--brand-btn-text', tok.buttonTextColor);
+      root.style.setProperty('--brand-radius', tok.cardRadius);
+      root.style.setProperty('--brand-surface-light', tok.surfaceLight);
+      root.style.setProperty('--brand-surface-dark', tok.surfaceDark);
+      root.style.setProperty('--brand-card-light', tok.cardLight);
+      root.style.setProperty('--brand-card-dark', tok.cardDark);
+      root.style.setProperty('--brand-border-light', tok.borderLight);
+      root.style.setProperty('--brand-border-dark', tok.borderDark);
+    } catch {
+      // ignore CSS custom property write errors
+    }
 
     const isTenantBrand = scope === 'TENANT' && Boolean(config.id);
     const targetTitle = isTenantBrand ? cleanTenantTabTitle(config.venueName, config.slug) : PLATFORM_TITLE;
@@ -572,7 +598,7 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
 
   return (
     <BrandingContext.Provider value={value}>
-      <NextThemesProvider attribute="class" defaultTheme={config.defaultTheme.toLowerCase()} enableSystem>
+      <NextThemesProvider attribute="class" defaultTheme={(config.defaultTheme || 'DARK').toLowerCase()} enableSystem>
         {children}
       </NextThemesProvider>
     </BrandingContext.Provider>

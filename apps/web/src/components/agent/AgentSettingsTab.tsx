@@ -75,62 +75,66 @@ export function AgentSettingsTab({
   const wantGender = prefs?.voice_gender || 'FEMALE';
   const refreshVoiceDiagnostics = useCallback(() => {
     if (typeof window === 'undefined') return;
-    if (diagRetryTimerRef.current !== null) {
-      window.clearTimeout(diagRetryTimerRef.current);
-      diagRetryTimerRef.current = null;
-    }
-    const langTag = prefs?.preferred_dialect === 'EN' ? 'en-US' : 'ar-SA';
-    const bridge = (window as unknown as {
-      __elNativeTts?: { getVoiceDiagnostics?: (lang: string, gender: string) => string };
-    }).__elNativeTts;
-    if (bridge && typeof bridge.getVoiceDiagnostics === 'function') {
-      try {
-        const raw = JSON.parse(String(bridge.getVoiceDiagnostics(langTag, wantGender) || '{}')) as {
-          ready?: boolean;
-          arabic?: boolean;
-          male?: boolean;
-          voice?: string;
-        };
-        if (raw.ready === false) {
+    try {
+      if (diagRetryTimerRef.current !== null) {
+        window.clearTimeout(diagRetryTimerRef.current);
+        diagRetryTimerRef.current = null;
+      }
+      const langTag = prefs?.preferred_dialect === 'EN' ? 'en-US' : 'ar-SA';
+      const bridge = (window as unknown as {
+        __elNativeTts?: { getVoiceDiagnostics?: (lang: string, gender: string) => string };
+      }).__elNativeTts;
+      if (bridge && typeof bridge.getVoiceDiagnostics === 'function') {
+        try {
+          const raw = JSON.parse(String(bridge.getVoiceDiagnostics(langTag, wantGender) || '{}')) as {
+            ready?: boolean;
+            arabic?: boolean;
+            male?: boolean;
+            voice?: string;
+          };
+          if (raw.ready === false) {
+            setVoiceDiag({
+              platform: 'android',
+              arabic: false,
+              male: false,
+              voiceName: '',
+              notice: null,
+            });
+            if (diagRetryRef.current < 5) {
+              diagRetryRef.current += 1;
+              diagRetryTimerRef.current = window.setTimeout(() => {
+                refreshVoiceDiagnostics();
+              }, 600);
+            }
+            return;
+          }
+          diagRetryRef.current = 0;
+          const pick = { languageMatched: Boolean(raw.arabic), genderMatched: wantGender !== 'MALE' || Boolean(raw.male), maleAvailable: Boolean(raw.male) };
           setVoiceDiag({
             platform: 'android',
-            arabic: false,
-            male: false,
-            voiceName: '',
-            notice: null,
+            arabic: Boolean(raw.arabic),
+            male: Boolean(raw.male),
+            voiceName: String(raw.voice || ''),
+            notice: voiceAvailabilityNotice(pick, { langTag, gender: wantGender, locale, platform: 'android' }),
           });
-          if (diagRetryRef.current < 5) {
-            diagRetryRef.current += 1;
-            diagRetryTimerRef.current = window.setTimeout(() => {
-              refreshVoiceDiagnostics();
-            }, 600);
-          }
           return;
+        } catch {
+          // fall through to Web Speech diagnostics
         }
-        diagRetryRef.current = 0;
-        const pick = { languageMatched: Boolean(raw.arabic), genderMatched: wantGender !== 'MALE' || Boolean(raw.male), maleAvailable: Boolean(raw.male) };
-        setVoiceDiag({
-          platform: 'android',
-          arabic: Boolean(raw.arabic),
-          male: Boolean(raw.male),
-          voiceName: String(raw.voice || ''),
-          notice: voiceAvailabilityNotice(pick, { langTag, gender: wantGender, locale, platform: 'android' }),
-        });
-        return;
-      } catch {
-        // fall through to Web Speech diagnostics
       }
+      const voices = window.speechSynthesis?.getVoices?.() || [];
+      const pick = pickBestVoice(voices, langTag, wantGender);
+      const arPick = pickBestVoice(voices, 'ar-SA', wantGender);
+      setVoiceDiag({
+        platform: 'browser',
+        arabic: arPick.languageMatched,
+        male: arPick.maleAvailable,
+        voiceName: pick.voice ? `${pick.voice.name} (${pick.voice.lang})` : '',
+        notice: voiceAvailabilityNotice(pick, { langTag, gender: wantGender, locale, platform: 'browser' }),
+      });
+    } catch {
+      // Ignore WebView speechSynthesis / diagnostic errors on OEM Android builds
     }
-    const voices = window.speechSynthesis?.getVoices?.() || [];
-    const pick = pickBestVoice(voices, langTag, wantGender);
-    const arPick = pickBestVoice(voices, 'ar-SA', wantGender);
-    setVoiceDiag({
-      platform: 'browser',
-      arabic: arPick.languageMatched,
-      male: arPick.maleAvailable,
-      voiceName: pick.voice ? `${pick.voice.name} (${pick.voice.lang})` : '',
-      notice: voiceAvailabilityNotice(pick, { langTag, gender: wantGender, locale, platform: 'browser' }),
-    });
   }, [locale, prefs?.preferred_dialect, wantGender]);
 
   useEffect(() => {

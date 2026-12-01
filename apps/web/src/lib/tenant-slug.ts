@@ -27,8 +27,12 @@ export function resolveTenantSlug(fallbackSlug = 'qasralomara'): string {
     if (subSlug && !['tauri', 'www', 'admin', 'api'].includes(subSlug)) return subSlug;
   }
 
-  const saved = window.localStorage.getItem('el_tenant_slug') || window.localStorage.getItem('eventledger_tenant_slug');
-  if (saved) return saved.toLowerCase();
+  try {
+    const saved = window.localStorage.getItem('el_tenant_slug') || window.localStorage.getItem('eventledger_tenant_slug');
+    if (saved) return saved.toLowerCase();
+  } catch {
+    // ignore storage access errors in restricted WebViews
+  }
 
   return fallbackSlug;
 }

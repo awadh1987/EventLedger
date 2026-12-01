@@ -8,7 +8,18 @@ export default function RootEntryPage() {
   const router = useRouter();
 
   useEffect(() => {
-    router.replace(isNativeRuntime() ? '/ar/portal/login' : '/ar');
+    if (isNativeRuntime()) {
+      const rawPath = typeof window !== 'undefined' ? window.location.pathname || '/' : '/';
+      const normalized = rawPath.replace(/\/+$/, '') || '/';
+      const search = typeof window !== 'undefined' ? window.location.search || '' : '';
+      if (/^\/(?:ar|en)(?:\/|$)/i.test(normalized)) {
+        router.replace(`${normalized}${search}`);
+        return;
+      }
+      router.replace('/ar/portal/login');
+      return;
+    }
+    router.replace('/ar');
   }, [router]);
 
   return (

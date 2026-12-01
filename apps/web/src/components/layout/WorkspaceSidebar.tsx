@@ -41,7 +41,7 @@ import { useNavigationHistory } from '@/components/navigation/NavigationHistoryP
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { useTenantBranding, PLATFORM_ICON_PNG } from '@/components/providers/theme-branding-provider';
 import { PlatformWorkspaceSelectorCard } from '@/components/workspace/PlatformWorkspaceSelectorCard';
-import { getAccessToken, getExplicitTenantSlugFromLocation, localizedVenueName, tenantPath } from '@/lib/api';
+import { getAccessToken, getExplicitTenantSlugFromLocation, isNativeRuntime, localizedVenueName, tenantPath } from '@/lib/api';
 import { resolveCustomBrandAssetUrl } from '@/lib/media';
 
 type SidebarSection = {
@@ -175,7 +175,11 @@ export function WorkspaceSidebar({
     const targetRealm = workspaceScope === 'ADMIN' ? 'PLATFORM' : workspaceScope === 'ERP' ? 'STAFF' : 'CLIENT';
     const enforceTokenOnHistory = () => {
       if (!getAccessToken(effectiveSlug || null, targetRealm, window.location.pathname)) {
-        window.location.replace(unauthRedirectHref);
+        if (isNativeRuntime()) {
+          router.replace(unauthRedirectHref);
+        } else {
+          window.location.replace(unauthRedirectHref);
+        }
       }
     };
     window.addEventListener('popstate', enforceTokenOnHistory);
@@ -184,7 +188,7 @@ export function WorkspaceSidebar({
       window.removeEventListener('popstate', enforceTokenOnHistory);
       window.removeEventListener('pageshow', enforceTokenOnHistory);
     };
-  }, [effectiveSlug, isWorkspaceRoute, unauthRedirectHref, workspaceScope]);
+  }, [effectiveSlug, isWorkspaceRoute, router, unauthRedirectHref, workspaceScope]);
 
   useEffect(() => {
     if (!mobileDrawerOpen) return;

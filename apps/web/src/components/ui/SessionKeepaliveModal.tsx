@@ -1,29 +1,41 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { usePathname } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { CycleSpinner } from './CycleLoadingOverlay';
-import { clearAuthStorage, getExplicitTenantSlugFromLocation, hasAnyPartitionedSession } from '@/lib/api';
+import { clearAuthStorage, getExplicitTenantSlugFromLocation, hasAnyPartitionedSession, isNativeRuntime, tenantPath } from '@/lib/api';
 
 const THIRTY_MINUTES_MS = 30 * 60 * 1000;
 
-function clearStoredSessionAndRedirect() {
-  if (typeof window === 'undefined') return;
-  const path = window.location.pathname || '/ar';
+function resolvePostKeepaliveTarget(): string {
+  const path = typeof window !== 'undefined' ? window.location.pathname || '/ar' : '/ar';
   const locale = path.startsWith('/en') ? 'en' : 'ar';
   const slug = getExplicitTenantSlugFromLocation(path);
-  clearAuthStorage(slug, { clearAll: true });
   if (path.includes('/erp/') || path.includes('/admin') || path.includes('/gate')) {
-    window.location.href = slug && !path.includes('/admin') ? `/${locale}/t/${slug}/staff-login` : `/${locale}/staff-login`;
-  } else if (slug) {
-    window.location.href = `/${locale}/t/${slug}/venue`;
+    return slug && !path.includes('/admin') ? tenantPath(locale, slug, '/staff-login') : `/${locale}/staff-login`;
+  }
+  if (slug) {
+    return tenantPath(locale, slug, '/venue');
+  }
+  return `/${locale}/login`;
+}
+
+function clearStoredSessionAndRedirect(router?: ReturnType<typeof useRouter>) {
+  if (typeof window === 'undefined') return;
+  const path = window.location.pathname || '/ar';
+  const slug = getExplicitTenantSlugFromLocation(path);
+  clearAuthStorage(slug, { clearAll: true });
+  const target = resolvePostKeepaliveTarget();
+  if (isNativeRuntime() && router) {
+    router.replace(target);
   } else {
-    window.location.href = `/${locale}/login`;
+    window.location.href = target;
   }
 }
 
 export function SessionKeepaliveModal() {
   const pathname = usePathname() || '/ar';
+  const router = useRouter();
   const [open, setOpen] = useState(false);
 
   const scheduleTimer = useCallback(() => {
@@ -60,13 +72,19 @@ export function SessionKeepaliveModal() {
 
   const handleContinue = () => {
     setOpen(false);
-    window.dispatchEvent(new CustomEvent('el:keepalive-continued'));
-    window.location.reload();
+    try {
+      window.dispatchEvent(new CustomEvent('el:keepalive-continued'));
+    } catch {
+      // ignore
+    }
+    if (!isNativeRuntime()) {
+      window.location.reload();
+    }
   };
 
   const handleDecline = () => {
     setOpen(false);
-    clearStoredSessionAndRedirect();
+    clearStoredSessionAndRedirect(router);
   };
 
   return (

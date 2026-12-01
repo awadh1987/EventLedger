@@ -10,6 +10,42 @@ const ALT_USER_KEY = 'eventledger_user';
 const NATIVE_WS_KEY = 'el_native_workspace';
 const SESSION_PREFIX = 'el_session:';
 
+function safeStorageGet(key: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors in restricted WebViews
+  }
+}
+
+function safeStorageRemove(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // ignore storage errors in restricted WebViews
+  }
+}
+
+function safeDispatchWindowEvent(name: string, detail?: unknown): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new CustomEvent(name, detail !== undefined ? { detail } : undefined));
+  } catch {
+    // ignore event dispatch failures
+  }
+}
+
 export interface StoredSession {
   token: string;
   user: AuthUser;
@@ -242,21 +278,26 @@ export function getNativeWorkspace(): NativeWorkspaceConfig | null {
 
 export function setNativeWorkspace(cfg: NativeWorkspaceConfig | null): void {
   if (typeof window === 'undefined') return;
-  const prevSlug = localStorage.getItem(SLUG_KEY) || '';
+  const prevSlug = safeStorageGet(SLUG_KEY) || '';
   if (!cfg) {
-    localStorage.removeItem(NATIVE_WS_KEY);
-    localStorage.removeItem(SLUG_KEY);
-    localStorage.removeItem(ALT_SLUG_KEY);
+    safeStorageRemove(NATIVE_WS_KEY);
+    safeStorageRemove(SLUG_KEY);
+    safeStorageRemove(ALT_SLUG_KEY);
     if (prevSlug) {
-      window.dispatchEvent(new CustomEvent('el:tenant-slug-changed', { detail: { slug: null } }));
+      safeDispatchWindowEvent('el:tenant-slug-changed', { slug: null });
     }
   } else {
-    const clean = cfg.slug.trim().toLowerCase();
-    localStorage.setItem(NATIVE_WS_KEY, JSON.stringify({ ...cfg, slug: clean }));
-    localStorage.setItem(SLUG_KEY, clean);
-    localStorage.setItem(ALT_SLUG_KEY, clean);
+    const clean = String(cfg?.slug || '').trim().toLowerCase();
+    safeStorageSet(NATIVE_WS_KEY, JSON.stringify({ ...cfg, slug: clean }));
+    if (clean) {
+      safeStorageSet(SLUG_KEY, clean);
+      safeStorageSet(ALT_SLUG_KEY, clean);
+    } else {
+      safeStorageRemove(SLUG_KEY);
+      safeStorageRemove(ALT_SLUG_KEY);
+    }
     if (prevSlug !== clean) {
-      window.dispatchEvent(new CustomEvent('el:tenant-slug-changed', { detail: { slug: clean } }));
+      safeDispatchWindowEvent('el:tenant-slug-changed', { slug: clean || null });
     }
   }
 }
@@ -264,10 +305,8 @@ export function setNativeWorkspace(cfg: NativeWorkspaceConfig | null): void {
 export function getApiOrigin(): string {
   const native = getNativeWorkspace();
   if (native?.apiOrigin) return native.apiOrigin.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
-  if (typeof window !== 'undefined') {
-    const custom = localStorage.getItem('eventledger_api_base_url');
-    if (custom) return custom.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
-  }
+  const custom = safeStorageGet('eventledger_api_base_url');
+  if (custom) return custom.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
   const envOrigin = (process.env.NEXT_PUBLIC_API_URL || '').trim();
   if (envOrigin) {
     return envOrigin.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
@@ -350,11 +389,11 @@ export function getTenantSlug(): string | null {
       return null;
     }
     if (/^\/(?:(?:ar|en)\/)?(?:saas-portal|onboarding)(?:\/|$)/i.test(pathname)) {
-      return localStorage.getItem(SLUG_KEY)?.toLowerCase() || localStorage.getItem(ALT_SLUG_KEY)?.toLowerCase() || null;
+      return safeStorageGet(SLUG_KEY)?.toLowerCase() || safeStorageGet(ALT_SLUG_KEY)?.toLowerCase() || null;
     }
   }
 
-  const stored = localStorage.getItem(SLUG_KEY) || localStorage.getItem(ALT_SLUG_KEY);
+  const stored = safeStorageGet(SLUG_KEY) || safeStorageGet(ALT_SLUG_KEY);
   if (stored) return stored.toLowerCase();
 
   return process.env.NEXT_PUBLIC_DEFAULT_TENANT_SLUG || null;
@@ -366,19 +405,19 @@ export function getActiveTenantSlug(): string {
 
 export function setTenantSlug(slug: string | null): void {
   if (typeof window === 'undefined') return;
-  const prev = (localStorage.getItem(SLUG_KEY) || '').trim().toLowerCase();
+  const prev = (safeStorageGet(SLUG_KEY) || '').trim().toLowerCase();
   if (slug) {
-    const clean = slug.trim().toLowerCase();
-    localStorage.setItem(SLUG_KEY, clean);
-    localStorage.setItem(ALT_SLUG_KEY, clean);
+    const clean = String(slug).trim().toLowerCase();
+    safeStorageSet(SLUG_KEY, clean);
+    safeStorageSet(ALT_SLUG_KEY, clean);
     if (prev !== clean) {
-      window.dispatchEvent(new CustomEvent('el:tenant-slug-changed', { detail: { slug: clean } }));
+      safeDispatchWindowEvent('el:tenant-slug-changed', { slug: clean });
     }
   } else {
-    localStorage.removeItem(SLUG_KEY);
-    localStorage.removeItem(ALT_SLUG_KEY);
+    safeStorageRemove(SLUG_KEY);
+    safeStorageRemove(ALT_SLUG_KEY);
     if (prev) {
-      window.dispatchEvent(new CustomEvent('el:tenant-slug-changed', { detail: { slug: null } }));
+      safeDispatchWindowEvent('el:tenant-slug-changed', { slug: null });
     }
   }
 }

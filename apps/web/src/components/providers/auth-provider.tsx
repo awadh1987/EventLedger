@@ -10,6 +10,7 @@ import {
   getActiveTenantSlug,
   getExplicitTenantSlugFromLocation,
   isNativeBuild,
+  isNativeRuntime,
   isProtectedAppPath,
   notifyBackendLogoutBestEffort,
   resolveRouteRealm,
@@ -291,7 +292,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const p = window.location.pathname || pathname;
       const active = getActiveSession(getExplicitTenantSlugFromLocation(p), undefined, p);
       if (e.persisted && !active && isProtectedAppPath(p)) {
-        window.location.replace(resolveLoginForPath(p));
+        const dest = resolveLoginForPath(p);
+        if (isNativeRuntime()) {
+          router.replace(dest);
+        } else {
+          window.location.replace(dest);
+        }
       }
     };
 

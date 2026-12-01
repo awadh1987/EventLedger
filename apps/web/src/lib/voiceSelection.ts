@@ -67,6 +67,7 @@ function isNaturalVoice(voice: VoiceLike): boolean {
  * then neural/natural quality. Returns the best voice plus availability diagnostics.
  */
 export function pickBestVoice<V extends VoiceLike>(voices: V[], langTag: string, gender?: VoiceGenderPref): VoicePick<V> {
+  const list = Array.isArray(voices) ? voices : [];
   const wantEn = normLang(langTag).startsWith('en');
   const family = wantEn ? 'en' : 'ar';
   const rank = wantEn ? ENGLISH_REGION_RANK : ARABIC_REGION_RANK;
@@ -74,7 +75,8 @@ export function pickBestVoice<V extends VoiceLike>(voices: V[], langTag: string,
   const wantFemale = String(gender || '').toUpperCase() === 'FEMALE';
   const exactTag = normLang(langTag);
 
-  const familyVoices = voices.filter((v) => {
+  const familyVoices = list.filter((v) => {
+    if (!v || typeof v !== 'object') return false;
     const l = normLang(v.lang);
     if (l.startsWith(family)) return true;
     return !wantEn && !l && /arabic|العربية/i.test(v.name || '');
