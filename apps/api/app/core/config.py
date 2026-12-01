@@ -3,6 +3,9 @@ from typing import Any
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_GEMINI_MODEL = "gemini-4-argon"
+DEFAULT_GEMINI_FALLBACK_MODELS = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
+
 
 class Settings(BaseSettings):
     APP_ENV: str = "development"
@@ -23,10 +26,10 @@ class Settings(BaseSettings):
     BACKUP_MIN_FREE_DISK_MB: int = 128
     AGENT_STORAGE_DIR: str = ""
     AGENT_LLM_PROVIDER: str = "auto"
-    AGENT_LLM_MODEL: str = "gemini-4-hydrogen"
+    AGENT_LLM_MODEL: str = DEFAULT_GEMINI_MODEL
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-4-hydrogen"
-    GEMINI_FALLBACK_MODELS: str = "gemini-3.8-flash,gemini-3.5-flash-lite"
+    GEMINI_MODEL: str = DEFAULT_GEMINI_MODEL
+    GEMINI_FALLBACK_MODELS: str = DEFAULT_GEMINI_FALLBACK_MODELS
     GEMINI_TIMEOUT_SECONDS: float = 25.0
     GEMINI_ATTEMPT_TIMEOUT_SECONDS: float = 16.0
     GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"

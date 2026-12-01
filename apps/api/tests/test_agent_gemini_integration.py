@@ -82,9 +82,16 @@ def _gemini_ok_response(screen_text: str, spoken_text: str, *, with_thought: boo
 
 def test_gemini_config_defaults_and_model_selection():
     assert compat_config.settings is settings
+    assert compat_config.DEFAULT_GEMINI_MODEL == "gemini-4-argon"
     assert hasattr(compat_config.settings, "GEMINI_API_KEY")
     assert hasattr(compat_config.settings, "GEMINI_MODEL")
     assert hasattr(compat_config.settings, "GEMINI_TIMEOUT_SECONDS")
+
+    fresh = compat_config.Settings(_env_file=None)
+    assert fresh.GEMINI_MODEL == "gemini-4-argon"
+    assert fresh.AGENT_LLM_MODEL == "gemini-4-argon"
+    assert fresh.GEMINI_FALLBACK_MODELS == "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
+
     assert settings.GEMINI_MAX_OUTPUT_TOKENS == 4096
     assert settings.GEMINI_TIMEOUT_SECONDS == 25.0
     assert settings.GEMINI_ATTEMPT_TIMEOUT_SECONDS == 16.0
@@ -94,22 +101,28 @@ def test_gemini_config_defaults_and_model_selection():
     orig_legacy = settings.AGENT_LLM_MODEL
     orig_fallbacks = settings.GEMINI_FALLBACK_MODELS
     try:
-        settings.GEMINI_MODEL = "gemini-4-hydrogen"
-        settings.AGENT_LLM_MODEL = "gemini-4-hydrogen"
-        settings.GEMINI_FALLBACK_MODELS = "gemini-3.8-flash,gemini-3.5-flash-lite"
-        assert AgentGeminiService.get_configured_model() == "gemini-4-hydrogen"
+        settings.GEMINI_MODEL = "gemini-4-argon"
+        settings.AGENT_LLM_MODEL = "gemini-4-argon"
+        settings.GEMINI_FALLBACK_MODELS = "gemini-4-argon,gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-hydrogen"
+        assert AgentGeminiService.get_configured_model() == "gemini-4-argon"
         assert AgentGeminiService.get_candidate_models() == [
+            "gemini-4-argon",
             "gemini-4-hydrogen",
             "gemini-3.8-flash",
             "gemini-3.5-flash-lite",
         ]
         assert redact_agent_text("key is AQ.Ab8RN6MockRedactionCheck1234567890") == "key is [REDACTED]"
 
+        settings.GEMINI_FALLBACK_MODELS = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
         settings.GEMINI_MODEL = "gemini-3.8-flash"
         assert AgentGeminiService.get_configured_model() == "gemini-3.8-flash"
-        assert AgentGeminiService.get_candidate_models()[0] == "gemini-3.8-flash"
+        assert AgentGeminiService.get_candidate_models() == [
+            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+        ]
 
-        settings.GEMINI_MODEL = "gemini-4-hydrogen"
+        settings.GEMINI_MODEL = "gemini-4-argon"
         settings.AGENT_LLM_MODEL = "gemini-3.5-flash-lite"
         assert AgentGeminiService.get_configured_model() == "gemini-3.5-flash-lite"
     finally:
@@ -124,7 +137,7 @@ async def test_gemini_http_headers_thought_stripping_and_404_model_fallback():
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured_requests.append(request)
-        if "/models/gemini-4-hydrogen:generateContent" in str(request.url):
+        if "/models/gemini-4-argon:generateContent" in str(request.url):
             return httpx.Response(404, json={"error": {"message": "Model not found"}})
         return _gemini_ok_response(
             "مرحباً! **القاعات المتاحة** جاهزة للعرض.",
@@ -134,11 +147,13 @@ async def test_gemini_http_headers_thought_stripping_and_404_model_fallback():
 
     orig_key = settings.GEMINI_API_KEY
     orig_model = settings.GEMINI_MODEL
+    orig_legacy = settings.AGENT_LLM_MODEL
     orig_fallbacks = settings.GEMINI_FALLBACK_MODELS
     try:
         settings.GEMINI_API_KEY = "AIzaMockSecretKeyValue123456789"
-        settings.GEMINI_MODEL = "gemini-4-hydrogen"
-        settings.GEMINI_FALLBACK_MODELS = "gemini-3.8-flash,gemini-3.5-flash-lite"
+        settings.GEMINI_MODEL = "gemini-4-argon"
+        settings.AGENT_LLM_MODEL = "gemini-4-argon"
+        settings.GEMINI_FALLBACK_MODELS = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
 
         res = await AgentGeminiService.generate_interactive_reply(
             locale="ar",
@@ -165,7 +180,7 @@ async def test_gemini_http_headers_thought_stripping_and_404_model_fallback():
             transport=httpx.MockTransport(handler),
         )
         assert res is not None
-        assert res["model"] == "gemini-3.8-flash"
+        assert res["model"] == "gemini-4-hydrogen"
         assert len(captured_requests) == 2
         for req in captured_requests:
             assert "AIzaMockSecretKeyValue" not in str(req.url)
@@ -181,6 +196,7 @@ async def test_gemini_http_headers_thought_stripping_and_404_model_fallback():
     finally:
         settings.GEMINI_API_KEY = orig_key
         settings.GEMINI_MODEL = orig_model
+        settings.AGENT_LLM_MODEL = orig_legacy
         settings.GEMINI_FALLBACK_MODELS = orig_fallbacks
 
 
@@ -190,6 +206,9 @@ async def test_gemini_503_high_demand_cascade_failover():
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
+        if "/models/gemini-4-argon:generateContent" in url:
+            attempted_models.append("gemini-4-argon")
+            return httpx.Response(503, json={"error": {"message": "High demand"}})
         if "/models/gemini-4-hydrogen:generateContent" in url:
             attempted_models.append("gemini-4-hydrogen")
             return httpx.Response(503, json={"error": {"message": "High demand"}})
@@ -204,11 +223,13 @@ async def test_gemini_503_high_demand_cascade_failover():
 
     orig_key = settings.GEMINI_API_KEY
     orig_model = settings.GEMINI_MODEL
+    orig_legacy = settings.AGENT_LLM_MODEL
     orig_fallbacks = settings.GEMINI_FALLBACK_MODELS
     try:
         settings.GEMINI_API_KEY = "AQ.Ab8RN6MockCascadeFailoverKey123456"
-        settings.GEMINI_MODEL = "gemini-4-hydrogen"
-        settings.GEMINI_FALLBACK_MODELS = "gemini-3.8-flash,gemini-3.5-flash-lite"
+        settings.GEMINI_MODEL = "gemini-4-argon"
+        settings.AGENT_LLM_MODEL = "gemini-4-argon"
+        settings.GEMINI_FALLBACK_MODELS = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
 
         res = await AgentGeminiService.generate_interactive_reply(
             locale="ar",
@@ -229,10 +250,16 @@ async def test_gemini_503_high_demand_cascade_failover():
         )
         assert res is not None
         assert res["model"] == "gemini-3.5-flash-lite"
-        assert attempted_models == ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+        assert attempted_models == [
+            "gemini-4-argon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+        ]
     finally:
         settings.GEMINI_API_KEY = orig_key
         settings.GEMINI_MODEL = orig_model
+        settings.AGENT_LLM_MODEL = orig_legacy
         settings.GEMINI_FALLBACK_MODELS = orig_fallbacks
 
 
@@ -253,9 +280,11 @@ async def test_gemini_full_spoken_expansion_and_clause_wrapping():
 
     orig_key = settings.GEMINI_API_KEY
     orig_model = settings.GEMINI_MODEL
+    orig_legacy = settings.AGENT_LLM_MODEL
     try:
         settings.GEMINI_API_KEY = "AQ.Ab8RN6MockSpokenExpansionKey12345"
-        settings.GEMINI_MODEL = "gemini-4-hydrogen"
+        settings.GEMINI_MODEL = "gemini-4-argon"
+        settings.AGENT_LLM_MODEL = "gemini-4-argon"
         res = await AgentGeminiService.generate_interactive_reply(
             locale="ar",
             portal_realm="STAFF",
@@ -274,6 +303,7 @@ async def test_gemini_full_spoken_expansion_and_clause_wrapping():
             transport=httpx.MockTransport(handler),
         )
         assert res is not None
+        assert res["model"] == "gemini-4-argon"
         spoken = res["spoken_text"]
         assert len(spoken) >= 250
         assert "قاعات الأفراح والمؤتمرات" in spoken
@@ -294,6 +324,7 @@ async def test_gemini_full_spoken_expansion_and_clause_wrapping():
     finally:
         settings.GEMINI_API_KEY = orig_key
         settings.GEMINI_MODEL = orig_model
+        settings.AGENT_LLM_MODEL = orig_legacy
 
 
 @pytest.mark.asyncio
@@ -497,6 +528,8 @@ async def test_gemini_integration_grounding_isolation_confirmation_and_fallbacks
 
     orig_key = settings.GEMINI_API_KEY
     orig_model = settings.GEMINI_MODEL
+    orig_legacy = settings.AGENT_LLM_MODEL
+    orig_fallbacks = settings.GEMINI_FALLBACK_MODELS
     orig_provider = settings.AGENT_LLM_PROVIDER
     try:
         AgentGeminiService._default_transport = httpx.MockTransport(mock_handler)
@@ -504,9 +537,12 @@ async def test_gemini_integration_grounding_isolation_confirmation_and_fallbacks
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             # 1. Without GEMINI_API_KEY -> llm_configured=False & deterministic fallback
             settings.GEMINI_API_KEY = ""
+            settings.GEMINI_MODEL = "gemini-4-argon"
+            settings.AGENT_LLM_MODEL = "gemini-4-argon"
+            settings.GEMINI_FALLBACK_MODELS = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
             prof_off = (await client.post("/api/v1/agent/session/resolve?locale=ar", headers=owner_h)).json()
             assert prof_off["llm_configured"] is False
-            assert prof_off["llm_model"] == "gemini-4-hydrogen"
+            assert prof_off["llm_model"] == "gemini-4-argon"
 
             r_det = await client.post(
                 "/api/v1/agent/chat/stream?stream=false",
@@ -521,9 +557,10 @@ async def test_gemini_integration_grounding_isolation_confirmation_and_fallbacks
 
             # 2. Enable GEMINI_API_KEY -> Gemini handles conversation & grounded read-only tool
             settings.GEMINI_API_KEY = "AIzaIntegrationTestKey987654321"
-            settings.GEMINI_MODEL = "gemini-4-hydrogen"
+            settings.GEMINI_MODEL = "gemini-4-argon"
             prof_on = (await client.post("/api/v1/agent/session/resolve?locale=ar", headers=owner_h)).json()
             assert prof_on["llm_configured"] is True
+            assert prof_on["llm_model"] == "gemini-4-argon"
 
             r1 = await client.post(
                 "/api/v1/agent/chat/stream?stream=false",
@@ -534,7 +571,7 @@ async def test_gemini_integration_grounding_isolation_confirmation_and_fallbacks
             d1 = r1.json()
             conv_id = d1["conversation"]["id"]
             assert d1["llm_used"] is True
-            assert d1["llm_model"] == "gemini-4-hydrogen"
+            assert d1["llm_model"] == "gemini-4-argon"
             assert "**مساعد القاعة الذكي**" in d1["assistant_message"]["content"]
             spoken1 = d1["assistant_message"]["spoken_content"] or ""
             assert "**" not in spoken1 and "#" not in spoken1 and "•" not in spoken1
@@ -555,7 +592,7 @@ async def test_gemini_integration_grounding_isolation_confirmation_and_fallbacks
             assert r2_sse.status_code == 200
             assert "EV-GEM-HOLD1" in r2_sse.text
             assert '"llm_used": true' in r2_sse.text
-            assert '"llm_model": "gemini-4-hydrogen"' in r2_sse.text
+            assert '"llm_model": "gemini-4-argon"' in r2_sse.text
 
             # Turn 3: Follow-up carries multi-turn history + recent_verified_tool_context
             r3 = await client.post(
@@ -674,4 +711,6 @@ async def test_gemini_integration_grounding_isolation_confirmation_and_fallbacks
         AgentGeminiService._default_transport = None
         settings.GEMINI_API_KEY = orig_key
         settings.GEMINI_MODEL = orig_model
+        settings.AGENT_LLM_MODEL = orig_legacy
+        settings.GEMINI_FALLBACK_MODELS = orig_fallbacks
         settings.AGENT_LLM_PROVIDER = orig_provider

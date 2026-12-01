@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 import httpx
 
-from app.core.config import settings
+from app.core.config import DEFAULT_GEMINI_FALLBACK_MODELS, DEFAULT_GEMINI_MODEL, settings
 from app.services.agent_security_service import (
     clean_speech_text,
     redact_agent_payload,
@@ -18,8 +18,8 @@ from app.services.agent_security_service import (
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
-_DEFAULT_FALLBACK_MODELS = "gemini-3.8-flash,gemini-3.5-flash-lite"
+_DEFAULT_GEMINI_MODEL = DEFAULT_GEMINI_MODEL
+_DEFAULT_FALLBACK_MODELS = DEFAULT_GEMINI_FALLBACK_MODELS
 _RETRYABLE_STATUS_CODES = frozenset({404, 429, 500, 502, 503, 504})
 _VALID_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,80}$")
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
