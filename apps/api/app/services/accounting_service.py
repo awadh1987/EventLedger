@@ -1,4 +1,5 @@
 import calendar
+import logging
 import uuid
 from datetime import datetime
 from decimal import Decimal
@@ -6,6 +7,7 @@ from typing import Optional
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.accounting import (
@@ -31,8 +33,23 @@ from app.models.events import AuditLog, Event, EventStatus, is_hold_status
 from app.models.users import User
 from app.services.comms_service import CommsService
 
+logger = logging.getLogger(__name__)
+
 
 class DoubleEntryService:
+    @staticmethod
+    async def _resolve_existing_event_id(
+        db: AsyncSession,
+        tenant_id: uuid.UUID,
+        event_id: Optional[uuid.UUID],
+    ) -> Optional[uuid.UUID]:
+        if not event_id:
+            return None
+        return (
+            await db.execute(
+                select(Event.id).where(Event.id == event_id, Event.tenant_id == tenant_id)
+            )
+        ).scalar_one_or_none()
     @staticmethod
     async def next_sequence_number(
         db: AsyncSession,
@@ -360,6 +377,19 @@ class DoubleEntryService:
             raise HTTPException(status_code=404, detail="Journal entry not found")
         if entry.status == "REVERSED" or entry.reversed_entry_id is not None:
             raise HTTPException(status_code=409, detail="Journal entry has already been reversed or is a reversal")
+        if entry.status != "POSTED":
+            raise HTTPException(status_code=400, detail=f"Cannot reverse journal entry with status {entry.status}")
+
+        existing_rev = (
+            await db.execute(
+                select(JournalEntry.id).where(
+                    JournalEntry.tenant_id == tenant_id,
+                    JournalEntry.reversed_entry_id == entry.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_rev:
+            raise HTTPException(status_code=409, detail="Journal entry has already been reversed")
 
         orig_lines = (
             await db.execute(
@@ -395,10 +425,11 @@ class DoubleEntryService:
         )
         rev_entry.reversed_entry_id = entry.id
         entry.status = "REVERSED"
+        audit_event_id = await DoubleEntryService._resolve_existing_event_id(db, tenant_id, entry.event_id)
         db.add(
             AuditLog(
                 tenant_id=tenant_id,
-                event_id=entry.event_id,
+                event_id=audit_event_id,
                 actor_id=user_id,
                 action="JOURNAL_ENTRY_REVERSED",
                 old_value={"entry_number": entry.entry_number, "status": "POSTED"},
@@ -406,11 +437,20 @@ class DoubleEntryService:
                     "original_entry_id": str(entry.id),
                     "reversal_entry_id": str(rev_entry.id),
                     "reversal_entry_number": rev_entry.entry_number,
+                    "original_event_id": str(entry.event_id) if entry.event_id else None,
                     "reason": reason,
                 },
             )
         )
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            logger.warning("IntegrityError during reverse_entry for %s: %s", entry_id, exc)
+            raise HTTPException(
+                status_code=409,
+                detail="Journal entry reversal conflicted with an existing ledger or audit constraint",
+            ) from exc
         return {
             "status": "REVERSED",
             "original_entry_id": str(entry.id),
@@ -522,7 +562,7 @@ class DoubleEntryService:
         db.add(
             AuditLog(
                 tenant_id=tenant_id,
-                event_id=invoice.event_id,
+                event_id=ev_obj.id if ev_obj else None,
                 actor_id=user_id,
                 action="PAYMENT_VERIFIED",
                 new_value={

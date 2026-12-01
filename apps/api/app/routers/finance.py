@@ -430,6 +430,14 @@ async def post_journal_entry(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    if body.event_id is not None:
+        ev_exists = (
+            await db.execute(
+                select(Event.id).where(Event.id == body.event_id, Event.tenant_id == auth.tenant_id)
+            )
+        ).scalar_one_or_none()
+        if not ev_exists:
+            raise HTTPException(status_code=404, detail="Event not found in tenant")
     idem_key = body.idempotency_key or extract_idempotency_key(request)
     if idem_key:
         existing = (
@@ -863,7 +871,7 @@ async def adjust_invoice_discount_percent(
     db.add(
         AuditLog(
             tenant_id=auth.tenant_id,
-            event_id=inv.event_id,
+            event_id=ev.id if ev else None,
             actor_id=auth.user.id,
             action="INVOICE_DISCOUNT_ADJUSTED",
             old_value={"total_amount": float(old_total), "discount_amount": float(old_discount)},
@@ -1009,7 +1017,7 @@ async def _execute_refund_security_deposit(
     db.add(
         AuditLog(
             tenant_id=auth.tenant_id,
-            event_id=event_id,
+            event_id=ev.id if ev else None,
             actor_id=auth.user.id,
             action="SECURITY_DEPOSIT_REFUNDED",
             new_value={

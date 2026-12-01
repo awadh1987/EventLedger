@@ -27,7 +27,7 @@ import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { ModalOverlay } from '@/components/ui/ModalOverlay';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { apiFetch, createIdempotencyKey, downloadAuthorizedFile, getAccessToken } from '@/lib/api';
+import { ApiError, apiFetch, createIdempotencyKey, downloadAuthorizedFile, getAccessToken } from '@/lib/api';
 
 type LedgerTab = 'LEDGER_TB' | 'STATEMENTS' | 'FISCAL_PERIODS' | 'COA';
 
@@ -366,6 +366,43 @@ export default function GeneralLedgerPage() {
     });
   };
 
+  const formatReversalError = (err: unknown): string => {
+    const rawMsg = err instanceof Error ? err.message : '';
+    const lower = rawMsg.toLowerCase();
+    const status = err instanceof ApiError ? err.status : undefined;
+    if (status === 409 || lower.includes('already been reversed') || lower.includes('is a reversal')) {
+      return tr(
+        'تعذر عكس القيد: تم عكس هذا القيد مسبقاً أو أنه قيد عكسي بالفعل.',
+        'Unable to reverse journal entry: this entry has already been reversed or is itself a reversal.'
+      );
+    }
+    if (status === 404 || lower.includes('not found')) {
+      return tr(
+        'تعذر العثور على القيد المحاسبي في هذه المنشأة.',
+        'Journal entry was not found in this tenant ledger.'
+      );
+    }
+    if (lower.includes('locked') || lower.includes('closed') || lower.includes('accounting period') || lower.includes('fiscal year')) {
+      return tr(
+        'لا يمكن ترحيل القيد العكسي لأن الفترة المحاسبية أو السنة المالية الحالية مقفلة أو مغلقة.',
+        'Cannot post reversal entry because the current accounting period or fiscal year is locked or closed.'
+      );
+    }
+    if (lower.includes('active tenant coa') || lower.includes('cannot reverse journal entry with')) {
+      return tr(
+        'تعذر عكس القيد: تحقق من حالة القيد وأن جميع حساباته ما زالت نشطة في دليل الحسابات.',
+        'Cannot reverse journal entry: verify the entry status and ensure all referenced accounts remain active.'
+      );
+    }
+    if (status && status >= 500) {
+      return tr(
+        'حدث خطأ في الخادم أثناء تنفيذ عكس القيد. يرجى المحاولة مرة أخرى أو مراجعة السجل.',
+        'Server error while reversing journal entry. Please retry or check server logs.'
+      );
+    }
+    return rawMsg || tr('تعذر تنفيذ عكس القيد المحاسبي', 'Journal entry reversal failed');
+  };
+
   const reverseEntry = (entryId: string, entryNumber: string) =>
     runLocked(`rev:${entryId}`, async () => {
       setErrorMsg(null);
@@ -387,7 +424,10 @@ export default function GeneralLedgerPage() {
         );
         await load();
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Reversal failed');
+        setErrorMsg(formatReversalError(err));
+        if (typeof window !== 'undefined') {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
       }
     });
 
