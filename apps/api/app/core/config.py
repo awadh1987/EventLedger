@@ -20,8 +20,14 @@ class Settings(BaseSettings):
     BACKUP_MIN_FREE_DISK_MB: int = 128
     AGENT_STORAGE_DIR: str = ""
     AGENT_LLM_PROVIDER: str = "auto"
-    AGENT_LLM_MODEL: str = "gemini-2.5-flash"
+    AGENT_LLM_MODEL: str = "gemini-4-hydrogen"
     GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-4-hydrogen"
+    GEMINI_FALLBACK_MODELS: str = "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-2.5-flash"
+    GEMINI_TIMEOUT_SECONDS: float = 12.0
+    GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
+    GEMINI_MAX_OUTPUT_TOKENS: int = 1536
+    GEMINI_TEMPERATURE: float = 0.45
     OPENAI_API_KEY: str = ""
     AGENT_MAX_ATTACHMENT_MB: int = 15
     AGENT_ACTION_TTL_MINUTES: int = 30

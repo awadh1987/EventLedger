@@ -105,3 +105,12 @@ def split_into_speech_clauses(text: str) -> list[str]:
         else:
             merged.append(line)
     return merged
+
+
+def clean_speech_text(text: str) -> str:
+    """Strip Markdown styling, headings, and bullet markers before spoken TTS output."""
+    cleaned = re.sub(r"[*_`]+", "", text or "")
+    cleaned = cleaned.replace("•", " ")
+    cleaned = re.sub(r"^\s*(?:[#\-]+|\d+[.)])\s*", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"(?<!\w)#+\s*", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()

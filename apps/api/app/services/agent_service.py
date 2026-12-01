@@ -48,7 +48,9 @@ from app.models.governance import ChangeApprovalRequest, GovernanceRequestStatus
 from app.models.tenant import SubscriptionStatus, Tenant, TenantBranding
 from app.models.users import EventDelegate, StaffRole, User, UserType
 from app.models.venue import Hall, InventoryItem
+from app.services.agent_gemini_service import AgentGeminiService
 from app.services.agent_security_service import (
+    clean_speech_text,
     redact_agent_payload,
     redact_agent_text,
     sanitize_untrusted_input,
@@ -484,11 +486,7 @@ def _first_name(full_name: Optional[str]) -> str:
 _ARABIC_INTENT_TRANS = str.maketrans("أإآٱىة", "اااايه")
 
 
-def _clean_speech_text(text: str) -> str:
-    """Strip Markdown styling/bullets before generating spoken TTS clauses."""
-    cleaned = re.sub(r"[*_`]+", "", text or "")
-    cleaned = re.sub(r"^\s*(?:[#•\-]+|\d+[.)])\s*", "", cleaned, flags=re.MULTILINE)
-    return re.sub(r"\s+", " ", cleaned).strip()
+_clean_speech_text = clean_speech_text
 
 
 def _normalize_intent_text(text: str) -> str:
@@ -821,6 +819,8 @@ class AgentService:
             "allowed_tools": _allowed_tools_for_auth(auth),
             "suggested_prompts": _build_suggested_prompts(auth, realm),
             "preferences": _serialize_pref(pref),
+            "llm_configured": AgentGeminiService.is_configured(),
+            "llm_model": AgentGeminiService.get_configured_model(),
         }
 
     # -----------------------------------------------------------------------
@@ -3084,21 +3084,24 @@ class AgentService:
             db.add(conv)
             await db.flush()
 
-        prior_assistant_contents = list(
+        recent_msg_rows = list(
             (
                 await db.execute(
-                    select(AgentMessage.content)
-                    .where(
-                        AgentMessage.conversation_id == conv.id,
-                        AgentMessage.role == AgentMessageRole.ASSISTANT.value,
-                    )
+                    select(AgentMessage)
+                    .where(AgentMessage.conversation_id == conv.id)
                     .order_by(AgentMessage.created_at.desc())
-                    .limit(4)
+                    .limit(8)
                 )
             )
             .scalars()
             .all()
         )
+        recent_msg_rows.reverse()
+        prior_assistant_contents = [
+            m.content
+            for m in recent_msg_rows
+            if m.role == AgentMessageRole.ASSISTANT.value
+        ][-4:]
 
         user_msg = AgentMessage(
             conversation_id=conv.id,
@@ -3205,32 +3208,93 @@ class AgentService:
                         }
                     )
 
-        allowed_tool_names = {t["tool_name"] for t in _allowed_tools_for_auth(auth)}
+        allowed_tools = _allowed_tools_for_auth(auth)
+        allowed_tool_names = {t["tool_name"] for t in allowed_tools}
         role_label = (
             ("مدير المنصة" if locale == "ar" else "Platform Strategist")
             if realm == "PLATFORM"
             else (("العميل" if locale == "ar" else "Client") if realm == "CLIENT" else _localized_role_label(auth.staff_role, locale))
         )
-        screen_text, spoken_text = AgentService._compose_response_text(
-            locale=locale,
-            realm=realm,
-            identity_mode=identity_mode,
-            lexicon=lexicon,
-            injection_detected=sanitized["injection_detected"],
-            permission_denied=permission_denied,
-            conv_intent=conv_intent,
-            venue_ar=venue_ar,
-            venue_en=venue_en,
-            user_name=_first_name(auth.user.full_name),
-            role_label=role_label,
-            allowed_tool_names=allowed_tool_names,
-            prior_assistant_contents=prior_assistant_contents,
-            tool_name=tool_name,
-            readonly_result=readonly_result,
-            pending_action=pending_action,
+
+        recent_verified_tool_context: Optional[dict[str, Any]] = None
+        for prev_msg in reversed(recent_msg_rows):
+            if prev_msg.role != AgentMessageRole.ASSISTANT.value or not prev_msg.tool_calls_json:
+                continue
+            calls = prev_msg.tool_calls_json if isinstance(prev_msg.tool_calls_json, list) else []
+            for entry in calls:
+                if not isinstance(entry, dict) or entry.get("mutating"):
+                    continue
+                prev_tool = str(entry.get("tool_name") or "").strip()
+                if prev_tool and prev_tool != "verify_gate_pass_clearance" and _is_tool_authorized(auth, prev_tool):
+                    recent_verified_tool_context = {
+                        "tool_name": prev_tool,
+                        "result": redact_agent_payload(entry.get("result")),
+                    }
+                    break
+            if recent_verified_tool_context is not None:
+                break
+
+        should_use_gemini = (
+            not permission_denied
+            and not sanitized["injection_detected"]
+            and tool_name != "verify_gate_pass_clearance"
+            and AgentGeminiService.is_configured()
         )
+        gemini_reply: Optional[dict[str, str]] = None
+        if should_use_gemini:
+            pref = await AgentService.get_or_create_preferences(db, auth)
+            user_memory = await AgentService.list_memory(db, auth)
+            gemini_reply = await AgentGeminiService.generate_interactive_reply(
+                locale=locale,
+                portal_realm=realm,
+                identity_mode=identity_mode,
+                venue_name=venue_ar if locale == "ar" else venue_en,
+                tenant_currency=tenant.currency if tenant else None,
+                role_label=role_label,
+                user_first_name=_first_name(auth.user.full_name),
+                allowed_tools=allowed_tools,
+                dialect_hint=lexicon["dialect_detected"],
+                preferred_dialect=str(pref.preferred_dialect or "AUTO"),
+                voice_tone=str(pref.voice_tone or "HOSPITABLE"),
+                matched_terms=lexicon["matched_terms"],
+                history_messages=[
+                    {"role": m.role, "content": m.content}
+                    for m in recent_msg_rows
+                ],
+                clean_user_text=clean_user_text,
+                current_tool_name=tool_name,
+                current_readonly_result=readonly_result,
+                pending_confirmation_preview=(
+                    pending_action.preview_summary if pending_action is not None else None
+                ),
+                recent_verified_tool_context=recent_verified_tool_context,
+                user_memory=user_memory,
+            )
+
+        if gemini_reply is not None:
+            screen_text = gemini_reply["screen_text"]
+            spoken_text = gemini_reply["spoken_text"]
+        else:
+            screen_text, spoken_text = AgentService._compose_response_text(
+                locale=locale,
+                realm=realm,
+                identity_mode=identity_mode,
+                lexicon=lexicon,
+                injection_detected=sanitized["injection_detected"],
+                permission_denied=permission_denied,
+                conv_intent=conv_intent,
+                venue_ar=venue_ar,
+                venue_en=venue_en,
+                user_name=_first_name(auth.user.full_name),
+                role_label=role_label,
+                allowed_tool_names=allowed_tool_names,
+                prior_assistant_contents=prior_assistant_contents,
+                tool_name=tool_name,
+                readonly_result=readonly_result,
+                pending_action=pending_action,
+            )
         screen_text = redact_agent_text(screen_text)
-        spoken_text = _clean_speech_text(redact_agent_text(spoken_text)) or redact_agent_text(screen_text)
+        spoken_text = _clean_speech_text(redact_agent_text(spoken_text)) or _clean_speech_text(screen_text) or screen_text
 
         assistant_msg = AgentMessage(
             conversation_id=conv.id,
@@ -3263,12 +3327,16 @@ class AgentService:
             context_intent=conv_intent,
             active_tool=tool_name,
         )
+        llm_used = gemini_reply is not None
+        llm_model = gemini_reply["model"] if gemini_reply is not None else "deterministic-fallback"
         return {
             "portal_realm": realm,
             "identity_mode": identity_mode,
             "dialect_hint": lexicon["dialect_detected"],
             "injection_detected": sanitized["injection_detected"],
             "permission_denied": permission_denied,
+            "llm_used": llm_used,
+            "llm_model": llm_model,
             "conversation": _serialize_conversation(conv),
             "user_message": _serialize_message(user_msg),
             "assistant_message": _serialize_message(assistant_msg),
@@ -3289,6 +3357,8 @@ class AgentService:
                 "portal_realm": turn_result["portal_realm"],
                 "identity_mode": turn_result["identity_mode"],
                 "dialect_hint": turn_result["dialect_hint"],
+                "llm_used": bool(turn_result.get("llm_used")),
+                "llm_model": turn_result.get("llm_model"),
                 "conversation": turn_result["conversation"],
                 "injection_detected": turn_result["injection_detected"],
                 "permission_denied": turn_result["permission_denied"],
