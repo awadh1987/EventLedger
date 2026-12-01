@@ -1,7 +1,7 @@
 {
   "product": "EventLedger",
   "version": "3.0.0",
-  "built_at": "2026-12-01T09:40:13+00:00",
+  "built_at": "2026-12-01T17:00:19+00:00",
   "artifacts": {
     "windows": {
       "platform": "windows",
@@ -24,13 +24,13 @@
       "format": "Capacitor Signed Release APK (.apk)",
       "identifier": "cloud.eventledger.mobile",
       "signed_with": "apksigner-v1-v2-v3",
-      "size_bytes": 17323300,
-      "sha256": "b76dcc260a88ae6d9202a8c4395aaae6bcb95c68270b037db7f08424f178af69",
+      "size_bytes": 17438419,
+      "sha256": "ed2d1eadaa70dbf26a8552c174b01f05cd5798cec2aed539dd51504a0b5d0bf7",
       "url": "/releases/EventLedger-Mobile-3.0.0.apk",
       "download_url": "/api/v1/public/releases/download/android",
-      "built_at": "2026-12-01T09:40:13+00:00",
+      "built_at": "2026-12-01T17:00:19+00:00",
       "packaging_note": "Zipaligned and signed Capacitor release APK with ML Kit scanner.",
-      "updated_at": "2026-12-01T09:40:13+00:00"
+      "updated_at": "2026-12-01T17:00:19+00:00"
     },
     "android_aab": {
       "platform": "android_aab",
@@ -39,13 +39,13 @@
       "format": "Capacitor Signed Android App Bundle (.aab)",
       "identifier": "cloud.eventledger.mobile",
       "signed_with": "jarsigner-SHA256withRSA",
-      "size_bytes": 16800354,
-      "sha256": "5495382818052d707b1f7cfa452e796600230ae5170ef27f5a648ac29b245aa1",
+      "size_bytes": 16909481,
+      "sha256": "92ffd773f6a6ca140aac00b7dc52d47309ea3844023cc0d6d14327b7f8c4dce2",
       "url": "/releases/EventLedger-Mobile-3.0.0.aab",
       "download_url": "/api/v1/public/releases/download/android_aab",
-      "built_at": "2026-12-01T09:40:13+00:00",
+      "built_at": "2026-12-01T17:00:19+00:00",
       "packaging_note": "Signed Google Play Android App Bundle (.aab) built with Gradle 8.2.1 / AGP 8.2.1.",
-      "updated_at": "2026-12-01T09:40:13+00:00"
+      "updated_at": "2026-12-01T17:00:19+00:00"
     }
   },
   "windows": {
@@ -58,9 +58,9 @@
   "android": {
     "filename": "EventLedger-Mobile-3.0.0.apk",
     "url": "/releases/EventLedger-Mobile-3.0.0.apk",
-    "sha256": "b76dcc260a88ae6d9202a8c4395aaae6bcb95c68270b037db7f08424f178af69",
-    "size_bytes": 17323300,
-    "updated_at": "2026-12-01T09:40:13+00:00"
+    "sha256": "ed2d1eadaa70dbf26a8552c174b01f05cd5798cec2aed539dd51504a0b5d0bf7",
+    "size_bytes": 17438419,
+    "updated_at": "2026-12-01T17:00:19+00:00"
   },
-  "updated_at": "2026-12-01T09:40:13+00:00"
+  "updated_at": "2026-12-01T17:00:19+00:00"
 }
