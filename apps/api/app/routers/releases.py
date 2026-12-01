@@ -26,6 +26,10 @@ _DEFAULT_FILES = {
         "filename": "EventLedger-Mobile-3.0.0.apk",
         "media_type": "application/vnd.android.package-archive",
     },
+    "android_aab": {
+        "filename": "EventLedger-Mobile-3.0.0.aab",
+        "media_type": "application/octet-stream",
+    },
 }
 
 
@@ -139,6 +143,8 @@ async def download_release_artifact(
     if clean_slug and _SAFE_SLUG_RE.match(clean_slug):
         if key == "windows":
             download_name = f"EventLedger-{clean_slug}-Setup-{version}-x64.exe"
+        elif key == "android_aab":
+            download_name = f"EventLedger-{clean_slug}-Mobile-{version}.aab"
         else:
             download_name = f"EventLedger-{clean_slug}-Mobile-{version}.apk"
 

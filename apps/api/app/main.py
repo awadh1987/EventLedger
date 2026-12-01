@@ -93,7 +93,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^(https://([a-z0-9-]+\.)?events-ye\.services|https?://localhost(:\d+)?|capacitor://localhost|ionic://localhost)$",
+    allow_origin_regex=r"^(https://([a-z0-9-]+\.)?events-ye\.services|https?://localhost(:\d+)?|https?://tauri\.localhost|tauri://localhost|capacitor://localhost|ionic://localhost)$",
     allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],

@@ -287,6 +287,8 @@ export function isApexOrLocalPlatformHost(): boolean {
     !host ||
     host === 'localhost' ||
     host === '127.0.0.1' ||
+    host === 'tauri.localhost' ||
+    host.endsWith('.localhost') ||
     /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
     host === rootDomain ||
     host === `www.${rootDomain}` ||

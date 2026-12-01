@@ -1,2 +1,3 @@
-12515f6c8edc3be1d6e77973c8d8502e9338b781d1d70b1b03e5424f50bedd9a  apps/web/public/releases/EventLedger-Setup-3.0.0-x64.exe
-04989ed75101f5fd13916fa1f30f2230089af2d0a789e225fd8d05a40f02a715  apps/web/public/releases/EventLedger-Mobile-3.0.0.apk
+542c8a5b28b615ed15c692605bad3c8ffa1ad0c35acc63b3689cda68543fdec3  apps/web/public/releases/EventLedger-Setup-3.0.0-x64.exe
+8b47a906bae9ccebd479a660aa34647d31fa510a33a2d34afa3ed31012a18bcd  apps/web/public/releases/EventLedger-Mobile-3.0.0.apk
+73c37a77fba1b198f5f725e7681ae8f58a7501234db41385a6e145edcc577ad5  apps/web/public/releases/EventLedger-Mobile-3.0.0.aab

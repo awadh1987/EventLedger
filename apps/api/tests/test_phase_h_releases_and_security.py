@@ -2,12 +2,13 @@ import hashlib
 import io
 import os
 import secrets
+import tempfile
 import uuid
 import warnings
 import zipfile
 from decimal import Decimal
 
-_TEST_DB = "/tmp/eventledger_test_phase_h.db"
+_TEST_DB = os.path.join(tempfile.gettempdir(), "eventledger_test_phase_h.db")
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_TEST_DB}"
 os.environ["APP_ENV"] = "test"
 os.environ["DEBUG"] = "true"
@@ -103,13 +104,16 @@ async def test_phase_h_public_releases_and_tenant_downloads(monkeypatch, tmp_pat
         assert f"EventLedger-{slug}-Setup-3.0.0-x64.exe" in r_win.headers.get("content-disposition", "")
         assert hashlib.sha256(r_win.content).hexdigest() == r_win.headers["x-artifact-sha256"]
 
-        # Appended ZIP bundle inside Windows package is valid and inspectable
+        # Either a real compiled Tauri v2 NSIS installer or an appended ZIP bundle stub
         zip_offset = r_win.content.find(b"PK\x03\x04")
-        assert zip_offset > 0
-        with zipfile.ZipFile(io.BytesIO(r_win.content[zip_offset:]), "r") as zf:
-            names = zf.namelist()
-            assert "tauri.conf.json" in names
-            assert "release-manifest.json" in names
+        if b"Nullsoft" in r_win.content and len(r_win.content) > 100_000:
+            assert b"PE\x00\x00" in r_win.content[:0x400]
+        else:
+            assert zip_offset > 0
+            with zipfile.ZipFile(io.BytesIO(r_win.content[zip_offset:]), "r") as zf:
+                names = zf.namelist()
+                assert "tauri.conf.json" in names
+                assert "release-manifest.json" in names
 
         r_and = await client.get(f"/api/v1/public/releases/download/android?tenant_slug={slug}")
         assert r_and.status_code == 200
