@@ -1795,13 +1795,15 @@ class CommsService:
                 continue
             already = (
                 await db.execute(
-                    select(NotificationLog.id).where(
+                    select(NotificationLog.id)
+                    .where(
                         NotificationLog.tenant_id == tenant.id,
                         NotificationLog.event_id == ev.id,
                         NotificationLog.template_key == "HOLD_REMINDER_48H",
                     )
+                    .limit(1)
                 )
-            ).scalar_one_or_none()
+            ).scalars().first()
             if already:
                 continue
             client = (await db.execute(select(User).where(User.id == ev.primary_client_id))).scalar_one_or_none()
@@ -1848,13 +1850,15 @@ class CommsService:
         for ev in upcoming:
             already = (
                 await db.execute(
-                    select(NotificationLog.id).where(
+                    select(NotificationLog.id)
+                    .where(
                         NotificationLog.tenant_id == tenant.id,
                         NotificationLog.event_id == ev.id,
                         NotificationLog.template_key == "EVENT_REMINDER",
                     )
+                    .limit(1)
                 )
-            ).scalar_one_or_none()
+            ).scalars().first()
             if already:
                 continue
             client = (await db.execute(select(User).where(User.id == ev.primary_client_id))).scalar_one_or_none()
@@ -1972,8 +1976,9 @@ class CommsService:
                     Event.status.in_([*HOLD_EVENT_STATUSES, EventStatus.CONTRACT_PENDING, EventStatus.CONFIRMED]),
                 )
                 .order_by(Event.start_time.asc())
+                .limit(1)
             )
-        ).scalar_one_or_none()
+        ).scalars().first()
         if not ev:
             return {"status": "no_active_event"}
 
