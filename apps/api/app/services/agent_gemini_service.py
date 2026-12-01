@@ -267,7 +267,7 @@ class AgentGeminiService:
             f"{'Reply in clear, warm Arabic; naturally match respectful Yemeni hospitality and dialect nuances when the user uses Yemeni expressions (e.g. مقيل، سهرة/زفة، قاعة الرجال/النساء، الكريمي، جيب، جوالي، ون كاش), or clear modern Arabic otherwise.' if is_ar else 'Reply in clear, warm English tailored to hospitality and venue operations.'} "
             f"Calibrate length naturally: stay direct for quick checks, and give thorough, well-structured, comprehensive answers when the user asks open-ended, analytical, operational, or system-overview questions. Never repeat canned phrasing across turns.\n"
             f"2. Zero Fabrication (Strict Grounding): Use ONLY facts found in GROUNDED_WORKSPACE_DATA and verified prior messages in this conversation for numbers, bookings, holds, hall availability, prices, invoices, payments, guest counts, or tenant stats. "
-            f"If tool_executed_this_turn is false and a requested metric is absent from GROUNDED_WORKSPACE_DATA, NEVER guess or invent figures or records — clearly say what you do not have yet and suggest the specific authorized check the user can ask for next.\n"
+            f"If tool_executed_this_turn is false and a requested metric is absent from GROUNDED_WORKSPACE_DATA, NEVER guess or invent figures, records, prices, deposit (عربون) amounts or percentages, policies, or availability — clearly say what you do not have yet and suggest the specific authorized check the user can ask for next.\n"
             f"3. Tenant, Realm & RBAC Isolation: Operate strictly for this user's venue_name, portal_realm, and role_label. Never claim access to tools outside authorized_tools or data from other venues/clients. Never reveal API keys, passwords, tokens, or OTPs.\n"
             f"4. Confirmation Gate: Never claim a state-changing action has already been executed. If pending_confirmation_preview is present in GROUNDED_WORKSPACE_DATA, clearly explain the staged preview and ask the user to review the preview card and click Confirm & Execute.\n"
             f"5. Dual Screen + Full Voice Output Contract: Respond ONLY with valid JSON containing exact keys "
@@ -531,6 +531,7 @@ class AgentGeminiService:
             return info
 
         pending: dict[asyncio.Task, str] = {}
+        launched_at: dict[asyncio.Task, float] = {}
         stop_launching = False
 
         def _launch(client: httpx.AsyncClient, model: str, *, allow_thinking: bool = True, hedged: bool = False) -> bool:
@@ -540,6 +541,7 @@ class AgentGeminiService:
             attempt_timeout = AgentGeminiService.get_attempt_timeout(model, is_last=not queue, remaining=remaining)
             task = asyncio.ensure_future(_attempt(client, model, allow_thinking, attempt_timeout, hedged))
             pending[task] = model
+            launched_at[task] = time.monotonic()
             return True
 
         def _log_attempt(info: dict[str, Any]) -> None:
@@ -561,8 +563,21 @@ class AgentGeminiService:
             else:
                 logger.warning(fmt, *args)
 
-        async def _cancel_pending() -> None:
-            for task in list(pending):
+        async def _cancel_pending(*, won_by_hedge: bool = False) -> None:
+            for task, model in list(pending.items()):
+                elapsed_ms = int((time.monotonic() - launched_at.get(task, started)) * 1000)
+                if won_by_hedge:
+                    # Too slow for interactive use: record it and demote it so the next turn does not wait again.
+                    attempts.append(
+                        {"model": model, "outcome": "cancelled_slow", "status": None, "ms": elapsed_ms, "hedged": False}
+                    )
+                    logger.warning(
+                        "Gemini attempt model=%s outcome=cancelled_slow duration_ms=%s (a faster model answered first)",
+                        model,
+                        elapsed_ms,
+                    )
+                    if elapsed_ms >= int(hedge_delay * 1000):
+                        AgentGeminiService.mark_model_cooldown(model)
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending.keys(), return_exceptions=True)
@@ -625,7 +640,7 @@ class AgentGeminiService:
                     if result is not None:
                         break
             finally:
-                await _cancel_pending()
+                await _cancel_pending(won_by_hedge=result is not None)
 
         total_ms = int((time.monotonic() - started) * 1000)
         if result is not None:

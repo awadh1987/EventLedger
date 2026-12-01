@@ -1125,6 +1125,9 @@ async def test_hedged_request_returns_fast_fallback_without_waiting_for_slow_pri
         assert transport.calls[:2] == ["gemini-4-argon", "gemini-4-hydrogen"]
         assert transport.cancelled is True
         assert any(a.get("hedged") for a in res["attempts"])
+        assert any(a["model"] == "gemini-4-argon" and a["outcome"] == "cancelled_slow" for a in res["attempts"])
+        # slow primary is demoted so the next interactive turn answers without re-waiting the hedge delay
+        assert AgentGeminiService.get_routing_order()[0] == "gemini-4-hydrogen"
 
 
 @pytest.mark.asyncio
