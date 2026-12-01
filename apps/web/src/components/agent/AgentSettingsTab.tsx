@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useAgentDock } from '@/components/agent/AgentDockProvider';
 import { apiFetch } from '@/lib/api';
+import { pickBestVoice, voiceAvailabilityNotice } from '@/lib/voiceSelection';
 import type {
   AgentDialectCode,
   AgentMemoryItemRecord,
@@ -47,6 +48,7 @@ export function AgentSettingsTab({
     updatePreferences,
     effectiveRealm,
     effectiveSlug,
+    voice,
   } = useAgentDock();
 
   const isRtl = locale === 'ar';
@@ -59,6 +61,70 @@ export function AgentSettingsTab({
   const [memValue, setMemValue] = useState('');
   const [memCategory, setMemCategory] = useState<'preference' | 'relationship' | 'glossary' | 'followup'>('preference');
   const [savingPref, setSavingPref] = useState(false);
+  const [voiceDiag, setVoiceDiag] = useState<{
+    platform: 'browser' | 'android';
+    arabic: boolean;
+    male: boolean;
+    voiceName: string;
+    notice: string | null;
+  } | null>(null);
+
+  const wantGender = prefs?.voice_gender || 'FEMALE';
+  const refreshVoiceDiagnostics = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const langTag = prefs?.preferred_dialect === 'EN' ? 'en-US' : 'ar-SA';
+    const bridge = (window as unknown as {
+      __elNativeTts?: { getVoiceDiagnostics?: (lang: string, gender: string) => string };
+    }).__elNativeTts;
+    if (bridge && typeof bridge.getVoiceDiagnostics === 'function') {
+      try {
+        const raw = JSON.parse(String(bridge.getVoiceDiagnostics(langTag, wantGender) || '{}')) as {
+          arabic?: boolean;
+          male?: boolean;
+          voice?: string;
+        };
+        const pick = { languageMatched: Boolean(raw.arabic), genderMatched: wantGender !== 'MALE' || Boolean(raw.male), maleAvailable: Boolean(raw.male) };
+        setVoiceDiag({
+          platform: 'android',
+          arabic: Boolean(raw.arabic),
+          male: Boolean(raw.male),
+          voiceName: String(raw.voice || ''),
+          notice: voiceAvailabilityNotice(pick, { langTag, gender: wantGender, locale, platform: 'android' }),
+        });
+        return;
+      } catch {
+        // fall through to Web Speech diagnostics
+      }
+    }
+    const voices = window.speechSynthesis?.getVoices?.() || [];
+    const pick = pickBestVoice(voices, langTag, wantGender);
+    setVoiceDiag({
+      platform: 'browser',
+      arabic: pick.languageMatched,
+      male: pick.maleAvailable,
+      voiceName: pick.voice ? `${pick.voice.name} (${pick.voice.lang})` : '',
+      notice: voiceAvailabilityNotice(pick, { langTag, gender: wantGender, locale, platform: 'browser' }),
+    });
+  }, [locale, prefs?.preferred_dialect, wantGender]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    refreshVoiceDiagnostics();
+    const synth = window.speechSynthesis;
+    const onVoices = () => refreshVoiceDiagnostics();
+    try {
+      synth?.addEventListener?.('voiceschanged', onVoices);
+    } catch {
+      // ignore
+    }
+    return () => {
+      try {
+        synth?.removeEventListener?.('voiceschanged', onVoices);
+      } catch {
+        // ignore
+      }
+    };
+  }, [refreshVoiceDiagnostics]);
 
   const loadMemories = useCallback(async () => {
     setMemLoading(true);
@@ -315,6 +381,50 @@ export function AgentSettingsTab({
               className="w-full accent-[#D4AF37]"
             />
           </div>
+        </div>
+
+        <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px] dark:border-slate-700 dark:bg-slate-800/60">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-slate-700 dark:text-slate-200">
+              {tr('فحص الأصوات المتاحة على هذا الجهاز', 'Voices available on this device')}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                voice.speakText(
+                  isRtl
+                    ? 'حيّاك الله، أنا مساعد القاعة الذكي. هذا اختبار لصوت القراءة وسرعتها.'
+                    : 'Welcome, I am the Smart Hall Assistant. This is a test of the reading voice and pace.'
+                )
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-[#D4AF37]/50 px-2 py-0.5 font-semibold text-[#B8941F] hover:bg-[#D4AF37]/10"
+            >
+              <Volume2 className="h-3 w-3" />
+              {tr('تجربة الصوت', 'Test voice')}
+            </button>
+          </div>
+          {voiceDiag && (
+            <ul className="space-y-0.5 text-slate-600 dark:text-slate-300">
+              <li>
+                {tr('صوت عربي:', 'Arabic voice:')}{' '}
+                <span className={voiceDiag.arabic ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-300'}>
+                  {voiceDiag.arabic ? tr('متوفر', 'available') : tr('غير متوفر', 'not available')}
+                </span>
+              </li>
+              <li>
+                {tr('صوت عربي رجالي:', 'Male Arabic voice:')}{' '}
+                <span className={voiceDiag.male ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-300'}>
+                  {voiceDiag.male ? tr('متوفر', 'available') : tr('غير متوفر', 'not available')}
+                </span>
+              </li>
+              {voiceDiag.voiceName && (
+                <li dir="ltr" className="truncate font-mono text-[10px] text-slate-500">
+                  {voiceDiag.voiceName}
+                </li>
+              )}
+            </ul>
+          )}
+          {voiceDiag?.notice && <p className="leading-relaxed text-amber-700 dark:text-amber-300">{voiceDiag.notice}</p>}
         </div>
       </section>
 

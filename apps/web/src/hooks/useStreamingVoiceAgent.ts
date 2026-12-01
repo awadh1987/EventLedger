@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/api';
 import type { AgentDialectCode, AgentVoiceClausePacket, PortalRealm } from '@/lib/types';
+import { computeSpeechProsody, pickBestVoice, voiceAvailabilityNotice } from '@/lib/voiceSelection';
 
 interface QueuedVoiceItem {
   packet: AgentVoiceClausePacket;
@@ -14,6 +15,8 @@ interface NativeTtsBridge {
   isSupported?: () => boolean;
   speak?: (text: string, langTag: string, rate: number, gender: string, utteranceId: string) => string;
   stop?: () => void;
+  /** Newer APKs: JSON {arabic:boolean, male:boolean, voice:string} for the requested language/gender. */
+  getVoiceDiagnostics?: (langTag: string, gender: string) => string;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -122,38 +125,8 @@ async function waitForSpeechVoices(synth: SpeechSynthesis, timeoutMs = 250): Pro
   });
 }
 
-function pickBestSpeechVoice(
-  voices: SpeechSynthesisVoice[],
-  langTag: string,
-  gender?: string
-): SpeechSynthesisVoice | undefined {
-  if (!voices.length) return undefined;
-  const wantEn = langTag.toLowerCase().startsWith('en');
-  const prefs = wantEn
-    ? ['en-us', 'en-gb', 'en']
-    : ['ar-ye', 'ar-sa', 'ar-001', 'ar-ae', 'ar-eg', 'ar-jo', 'ar-kw', 'ar-qa', 'ar'];
-  for (const prefix of prefs) {
-    const matches = voices.filter((v) => (v.lang || '').toLowerCase().replace('_', '-').startsWith(prefix));
-    if (matches.length > 0) {
-      if (gender) {
-        const wantMale = gender.toUpperCase() === 'MALE';
-        const genderHit = matches.find((v) => {
-          const n = (v.name || '').toLowerCase();
-          return wantMale
-            ? n.includes('male') || n.includes('naayf') || n.includes('tariq') || n.includes('hamed')
-            : n.includes('female') || n.includes('laila') || n.includes('salma') || n.includes('zariyah');
-        });
-        if (genderHit) return genderHit;
-      }
-      return matches[0];
-    }
-  }
-  if (!wantEn) {
-    return voices.find(
-      (v) => /arabic|العربية/i.test(v.name || '') || (v.lang || '').toLowerCase().startsWith('ar')
-    );
-  }
-  return undefined;
+function pickBestSpeechVoice(voices: SpeechSynthesisVoice[], langTag: string, gender?: string) {
+  return pickBestVoice(voices, langTag, gender);
 }
 
 function resolveSpeechLangTag(
@@ -285,6 +258,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
   const resolveClauseDoneRef = useRef<(() => void) | null>(null);
   const nativeTtsResolversRef = useRef<Map<string, (status: string) => void>>(new Map());
   const missingVoiceWarnedRef = useRef(false);
+  const genderNoticeShownRef = useRef(false);
   const voicesCheckedOnceRef = useRef(false);
   const lastSpeechCancelAtRef = useRef(0);
   const fatalVoiceStopRef = useRef(false);
@@ -538,7 +512,14 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
         packet.lang_tag && /[\u0600-\u06FF]/.test(cleanText) === packet.lang_tag.toLowerCase().startsWith('ar')
           ? packet.lang_tag
           : resolvedLang;
-      const speechRate = Math.min(1.6, Math.max(0.6, Number(packet.speaking_rate || speakingRate || 1)));
+      const requestedGender = String(packet.voice_gender || voiceGender || 'FEMALE');
+      const requestedTone = String(packet.voice_tone || voiceTone || 'EXECUTIVE');
+      const userRate = Math.min(1.6, Math.max(0.6, Number(packet.speaking_rate || speakingRate || 1)));
+      const showGenderNoticeOnce = (msg: string | null) => {
+        if (!msg || genderNoticeShownRef.current) return;
+        genderNoticeShownRef.current = true;
+        setVoiceError(msg);
+      };
 
       const playViaNativeAndroidTts = async (): Promise<boolean | null> => {
         const nativeBridge = getNativeTtsBridge();
@@ -547,15 +528,25 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
         const uttId = `el_utt_${epoch}_${packet.index}_${Date.now()}`;
         let speakResult = '';
         try {
-          speakResult = nativeBridge.speak(
-            cleanText,
-            targetLang,
-            speechRate,
-            String(packet.voice_gender || voiceGender || 'FEMALE'),
-            uttId
-          );
+          // Native engine handles male-voice matching + fallback pitch itself; we pass the calibrated cadence.
+          const nativeRate = computeSpeechProsody({
+            langTag: targetLang,
+            userRate,
+            tone: requestedTone,
+            gender: requestedGender,
+            genderMatched: true,
+          }).rate;
+          speakResult = String(nativeBridge.speak(cleanText, targetLang, nativeRate, requestedGender, uttId) || '');
         } catch {
           return null;
+        }
+        if (speakResult.includes('NO_MALE_VOICE') && targetLang.toLowerCase().startsWith('ar')) {
+          showGenderNoticeOnce(
+            voiceAvailabilityNotice(
+              { languageMatched: true, genderMatched: false, maleAvailable: false },
+              { langTag: targetLang, gender: requestedGender, locale, platform: 'android' }
+            )
+          );
         }
 
         if (speakResult.startsWith('MISSING_LANG')) {
@@ -619,13 +610,23 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
         voicesCheckedOnceRef.current = true;
         if (epoch !== playbackEpochRef.current) return false;
 
-        const chosenVoice = pickBestSpeechVoice(voices, targetLang, packet.voice_gender || voiceGender);
+        const pick = pickBestSpeechVoice(voices, targetLang, requestedGender);
+        const chosenVoice = pick.voice;
+        const prosody = computeSpeechProsody({
+          langTag: chosenVoice?.lang || targetLang,
+          userRate,
+          tone: requestedTone,
+          gender: requestedGender,
+          genderMatched: pick.genderMatched,
+        });
         if (!chosenVoice && targetLang.toLowerCase().startsWith('ar') && voices.length > 0 && !missingVoiceWarnedRef.current) {
           missingVoiceWarnedRef.current = true;
           setVoiceError(
-            locale === 'ar'
-              ? 'المتصفح لا يعرض صوتاً عربياً مثبتاً؛ تأكد من تفعيل حزمة اللغة العربية في النظام أو استخدم تطبيق الأندرويد.'
-              : 'No Arabic TTS voice detected in this browser; enable Arabic speech in OS settings or use the Android app.'
+            voiceAvailabilityNotice(pick, { langTag: targetLang, gender: requestedGender, locale, platform: 'browser' })
+          );
+        } else if (chosenVoice && targetLang.toLowerCase().startsWith('ar') && !pick.genderMatched) {
+          showGenderNoticeOnce(
+            voiceAvailabilityNotice(pick, { langTag: targetLang, gender: requestedGender, locale, platform: 'browser' })
           );
         }
 
@@ -662,7 +663,8 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
           try {
             utt.lang = chosenVoice?.lang || targetLang;
             if (chosenVoice) utt.voice = chosenVoice;
-            utt.rate = speechRate;
+            utt.rate = prosody.rate;
+            utt.pitch = prosody.pitch;
             utt.onend = () => finish(true);
             utt.onerror = (ev: SpeechSynthesisErrorEvent) => {
               const errCode = (
@@ -751,7 +753,7 @@ export function useStreamingVoiceAgent(options: UseStreamingVoiceAgentOptions) {
       }
       return finishedCleanly && epoch === playbackEpochRef.current;
     },
-    [locale, preferredDialect, speakingRate, voiceGender]
+    [locale, preferredDialect, speakingRate, voiceGender, voiceTone]
   );
 
   const pumpQueue = useCallback(async () => {

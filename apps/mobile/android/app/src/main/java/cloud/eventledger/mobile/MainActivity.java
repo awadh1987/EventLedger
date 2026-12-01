@@ -20,6 +20,15 @@ public class MainActivity extends BridgeActivity {
   private boolean ttsInitFailed = false;
   private PendingSpeech pendingSpeech = null;
   private WebView cachedWebView = null;
+  private String cachedVoiceKey = null;
+  private Voice cachedVoice = null;
+  private boolean cachedVoiceGenderMatched = false;
+  private boolean cachedMaleAvailable = false;
+
+  /** Known male voice markers across Google, Samsung and vendor engines (best-effort, name based). */
+  private static final String[] MALE_VOICE_HINTS = {
+    "#male", "male_", "-male", "_male", "ar-xa-x-ard", "ar-xa-x-are", "naayf", "hamed", "maged", "tarik", "shakir"
+  };
 
   private static final class PendingSpeech {
     final String text;
@@ -70,6 +79,8 @@ public class MainActivity extends BridgeActivity {
       tts = null;
       ttsReady = false;
       ttsInitFailed = false;
+      cachedVoiceKey = null;
+      cachedVoice = null;
     }
     if (oldTts != null) {
       try {
@@ -151,7 +162,7 @@ public class MainActivity extends BridgeActivity {
                   queued.gender,
                   queued.utteranceId
                 );
-              if (!"OK".equals(res)) {
+              if (res == null || !res.startsWith("OK")) {
                 dispatchTtsEvent(cachedWebView, queued.utteranceId, res);
               }
             }
@@ -251,6 +262,131 @@ public class MainActivity extends BridgeActivity {
     return isEnglish ? "MISSING_LANG:en" : "MISSING_LANG:ar";
   }
 
+  private static boolean isMaleVoice(Voice v) {
+    String name = v.getName() == null ? "" : v.getName().toLowerCase(Locale.ROOT);
+    if (name.contains("female")) {
+      return false;
+    }
+    for (String hint : MALE_VOICE_HINTS) {
+      if (name.contains(hint)) {
+        return true;
+      }
+    }
+    Set<String> features = v.getFeatures();
+    if (features != null) {
+      for (String f : features) {
+        String lf = f == null ? "" : f.toLowerCase(Locale.ROOT);
+        if (lf.contains("male") && !lf.contains("female")) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static boolean isFemaleVoice(Voice v) {
+    String name = v.getName() == null ? "" : v.getName().toLowerCase(Locale.ROOT);
+    return name.contains("female");
+  }
+
+  /**
+   * Picks the most fluent installed voice for the active language, preferring the requested gender,
+   * then the exact region, then offline voices and higher quality. Result is cached per lang+gender.
+   * Must be called with ttsLock held and an initialised engine.
+   */
+  private void selectGenderVoice(String langTag, String gender) {
+    String key = (langTag == null ? "" : langTag) + "|" + (gender == null ? "" : gender.toUpperCase(Locale.ROOT));
+    boolean wantMale = "MALE".equalsIgnoreCase(gender);
+    if (key.equals(cachedVoiceKey)) {
+      if (cachedVoice != null) {
+        try {
+          tts.setVoice(cachedVoice);
+        } catch (Exception ignored) {
+          // keep language default
+        }
+      }
+      return;
+    }
+    cachedVoiceKey = key;
+    cachedVoice = null;
+    cachedVoiceGenderMatched = !wantMale && !"FEMALE".equalsIgnoreCase(gender);
+    cachedMaleAvailable = false;
+    Locale active = null;
+    try {
+      Voice current = tts.getVoice();
+      active = current != null ? current.getLocale() : null;
+    } catch (Exception ignored) {
+      active = null;
+    }
+    String cleanTag = langTag == null ? "" : langTag.trim().replace('_', '-');
+    String wantLang = active != null && active.getLanguage() != null && !active.getLanguage().isEmpty()
+      ? active.getLanguage().toLowerCase(Locale.ROOT)
+      : (cleanTag.toLowerCase(Locale.ROOT).startsWith("en") ? "en" : "ar");
+    String wantCountry = "";
+    try {
+      wantCountry = Locale.forLanguageTag(cleanTag).getCountry().toUpperCase(Locale.ROOT);
+    } catch (Exception ignored) {
+      wantCountry = "";
+    }
+    try {
+      Set<Voice> voices = tts.getVoices();
+      if (voices == null) {
+        return;
+      }
+      Voice best = null;
+      int bestScore = Integer.MIN_VALUE;
+      boolean bestGenderMatch = false;
+      for (Voice v : voices) {
+        if (v == null || v.getLocale() == null) {
+          continue;
+        }
+        String vLang = v.getLocale().getLanguage() == null ? "" : v.getLocale().getLanguage().toLowerCase(Locale.ROOT);
+        if (!vLang.startsWith(wantLang)) {
+          continue;
+        }
+        Set<String> features = v.getFeatures();
+        if (features != null && features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) {
+          continue;
+        }
+        boolean male = isMaleVoice(v);
+        boolean female = isFemaleVoice(v);
+        if (male) {
+          cachedMaleAvailable = true;
+        }
+        boolean genderMatch = wantMale ? male : ("FEMALE".equalsIgnoreCase(gender) ? !male : true);
+        int score = 0;
+        if (genderMatch) {
+          score += 100;
+        }
+        if (!wantMale && female && "FEMALE".equalsIgnoreCase(gender)) {
+          score += 10;
+        }
+        String vCountry = v.getLocale().getCountry() == null ? "" : v.getLocale().getCountry().toUpperCase(Locale.ROOT);
+        if (!wantCountry.isEmpty() && wantCountry.equals(vCountry)) {
+          score += 20;
+        }
+        if (!v.isNetworkConnectionRequired()) {
+          score += 5;
+        }
+        score += Math.max(0, Math.min(500, v.getQuality())) / 100;
+        if (score > bestScore) {
+          bestScore = score;
+          best = v;
+          bestGenderMatch = genderMatch;
+        }
+      }
+      if (best != null && (bestGenderMatch || !wantMale)) {
+        int res = tts.setVoice(best);
+        if (res == TextToSpeech.SUCCESS) {
+          cachedVoice = best;
+        }
+      }
+      cachedVoiceGenderMatched = wantMale ? (bestGenderMatch && cachedVoice != null) : true;
+    } catch (Exception ignored) {
+      // Vendor engines may throw on voice enumeration; keep the language default voice.
+    }
+  }
+
   private String speakInternal(String text, String langTag, float rate, String gender, String utteranceId) {
     String cleanText = text == null ? "" : text.trim();
     if (cleanText.isEmpty()) {
@@ -269,15 +405,22 @@ public class MainActivity extends BridgeActivity {
         if (!"OK".equals(langResult)) {
           return langResult;
         }
+        selectGenderVoice(langTag, gender);
+        boolean wantMale = "MALE".equalsIgnoreCase(gender);
+        // Rate arrives pre-calibrated from the web layer (Arabic cadence + tone); only clamp here.
         float clampedRate = Math.max(0.6f, Math.min(1.6f, rate));
         tts.setSpeechRate(clampedRate);
-        float pitch = "MALE".equalsIgnoreCase(gender) ? 0.92f : 1.02f;
+        // Pitch shaping is only a secondary polish when the requested gender voice is not installed.
+        float pitch = wantMale ? (cachedVoiceGenderMatched ? 0.97f : 0.84f) : 1.0f;
         tts.setPitch(pitch);
 
         Bundle params = new Bundle();
         params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId);
         int speakCode = tts.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, utteranceId);
-        return speakCode == TextToSpeech.SUCCESS ? "OK" : "ERROR";
+        if (speakCode != TextToSpeech.SUCCESS) {
+          return "ERROR";
+        }
+        return wantMale && !cachedVoiceGenderMatched ? "OK:NO_MALE_VOICE" : "OK";
       }
     }
     if (needsInit) {
@@ -296,6 +439,40 @@ public class MainActivity extends BridgeActivity {
     @JavascriptInterface
     public String speak(String text, String langTag, float rate, String gender, String utteranceId) {
       return speakInternal(text, langTag, rate, gender, utteranceId);
+    }
+
+    @JavascriptInterface
+    public String getVoiceDiagnostics(String langTag, String gender) {
+      synchronized (ttsLock) {
+        try {
+          JSONObject out = new JSONObject();
+          if (tts == null || !ttsReady) {
+            out.put("ready", false);
+            out.put("arabic", false);
+            out.put("male", false);
+            out.put("voice", "");
+            return out.toString();
+          }
+          String langRes = resolveAndConfigureLanguage(langTag);
+          boolean langOk = "OK".equals(langRes);
+          if (langOk) {
+            selectGenderVoice(langTag, gender);
+          }
+          Voice active = null;
+          try {
+            active = tts.getVoice();
+          } catch (Exception ignored) {
+            active = null;
+          }
+          out.put("ready", true);
+          out.put("arabic", langOk);
+          out.put("male", langOk && cachedMaleAvailable);
+          out.put("voice", active != null && active.getName() != null ? active.getName() : "");
+          return out.toString();
+        } catch (Exception ex) {
+          return "{\"ready\":false,\"arabic\":false,\"male\":false,\"voice\":\"\"}";
+        }
+      }
     }
 
     @JavascriptInterface

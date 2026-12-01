@@ -51,6 +51,7 @@ from app.models.venue import Hall, InventoryItem
 from app.services.agent_gemini_service import AgentGeminiService
 from app.services.agent_security_service import (
     clean_speech_text,
+    polish_spoken_text,
     redact_agent_payload,
     redact_agent_text,
     sanitize_untrusted_input,
@@ -73,10 +74,14 @@ YEMENI_LEXICON_MAP: tuple[tuple[str, str, str], ...] = (
     (r"(?:شتي|أشتي|اشتي|أبغى|ابغى|بغيت|أريد|عايز|نبغى)", "request_intent", "أريد / طلب"),
     (r"(?:مقيل|المقيل|عصر|العصر|بعد\s+الظهر)", "AFTERNOON_MAQIL", "فترة المقيل / العصر"),
     (r"(?:سهرة|السهرة|زفة|الزفة|مساء|المساء|ليل)", "EVENING_ZAFFA", "فترة السهرة / الزفة"),
-    (r"(?:قاعة\s+الرجال|للرجال|قسم\s+الرجال)", "MENS_HALL", "قاعة الرجال"),
-    (r"(?:قاعة\s+النساء|للنساء|الحريم|قسم\s+النساء)", "WOMENS_HALL", "قاعة النساء"),
+    (r"(?:زفة|الزفة|زفه|الزفه|زفّة)", "ZAFFA_PROCESSION", "الزفة (موكب العريس أو العروس)"),
+    (r"(?:قاعة\s+(?:ال)?رجال|قاعه\s+(?:ال)?رجال|للرجال|قسم\s+الرجال)", "MENS_HALL", "قاعة الرجال"),
+    (r"(?:قاعة\s+(?:ال)?نساء|قاعه\s+(?:ال)?نساء|للنساء|الحريم|النسوان|قسم\s+النساء)", "WOMENS_HALL", "قاعة النساء"),
     (r"(?:القاعتين|دمج\s+القاعتين|مع\s+بعض)", "COMBINED_HALLS", "دمج القاعتين"),
-    (r"(?:عربون|العربون|دفعة\s+التأكيد|تثبيت)", "DEPOSIT_PAYMENT", "دفعة تأكيد / عربون"),
+    (r"(?:بوفيه|البوفيه|بوفية|البوفية|buffet)", "BUFFET_CATERING", "البوفيه وخدمة الطعام"),
+    (r"(?:عربون|العربون|عربونه|دفعة\s+التأكيد|تثبيت)", "DEPOSIT_PAYMENT", "دفعة تأكيد / عربون"),
+    (r"(?:كشوفات|الكشوفات|كشوف|كشف\s+(?:المعازيم|الضيوف|الحساب|الأسماء)|قائمة\s+(?:المعازيم|الضيوف))", "GUEST_LISTS", "الكشوفات (قوائم الضيوف أو كشف الحساب)"),
+    (r"(?:بكم|كم\s+(?:السعر|الحساب|القيمة|يجي|المبلغ))", "PRICE_INQUIRY", "استفسار عن السعر"),
     (r"(?:الكريمي|كريمي|Kuraimi)", "KURAIMI", "بنك الكريمي"),
     (r"(?:جيب|محفظة\s+جيب|Jaib)", "JAIB", "محفظة جيب"),
     (r"(?:جوالي|Jawali)", "JAWALI", "محفظة جوالي"),
@@ -86,7 +91,7 @@ YEMENI_LEXICON_MAP: tuple[tuple[str, str, str], ...] = (
     (r"(?:دولار|\bUSD\b|\$)", "USD", "الدولار الأمريكي (USD)"),
 )
 
-_SANAANI_MARKERS = re.compile(r"(?:شتي|به|قوى|ذا\s+الحين|ما\s+بش|مقيل)")
+_SANAANI_MARKERS = re.compile(r"(?:شتي|(?<![\w])به(?![\w])|قوى|ذا\s+الحين|ما\s*بش|مقيل)")
 _TAIZZI_MARKERS = re.compile(r"(?:أشتي|حق\s+العرس|ذلحين|شتيك)")
 _ADENI_MARKERS = re.compile(r"(?:أبغى|بغيت|با\s+ندفع|ايش\s+في|كذا)")
 _HADHRAMI_MARKERS = re.compile(r"(?:شله|ذي\s+الحين|حضرموت|المكلا|سيئون|تريم|عشانا|قدني)")
@@ -3378,7 +3383,12 @@ class AgentService:
                 pending_action=pending_action,
             )
         screen_text = redact_agent_text(screen_text)
-        spoken_text = _clean_speech_text(redact_agent_text(spoken_text)) or _clean_speech_text(screen_text) or screen_text
+        spoken_text = (
+            polish_spoken_text(redact_agent_text(spoken_text), locale)
+            or polish_spoken_text(screen_text, locale)
+            or _clean_speech_text(screen_text)
+            or screen_text
+        )
 
         assistant_msg = AgentMessage(
             conversation_id=conv.id,
@@ -3413,6 +3423,11 @@ class AgentService:
         )
         llm_used = gemini_reply is not None
         llm_model = gemini_reply["model"] if gemini_reply is not None else "deterministic-fallback"
+        llm_latency_ms = gemini_reply.get("latency_ms") if gemini_reply is not None else None
+        llm_attempts = [
+            {k: a.get(k) for k in ("model", "outcome", "status", "ms", "thinking", "hedged")}
+            for a in ((gemini_reply or {}).get("attempts") or [])
+        ]
         return {
             "portal_realm": realm,
             "identity_mode": identity_mode,
@@ -3421,6 +3436,8 @@ class AgentService:
             "permission_denied": permission_denied,
             "llm_used": llm_used,
             "llm_model": llm_model,
+            "llm_latency_ms": llm_latency_ms,
+            "llm_attempts": llm_attempts,
             "conversation": _serialize_conversation(conv),
             "user_message": _serialize_message(user_msg),
             "assistant_message": _serialize_message(assistant_msg),
@@ -3443,6 +3460,7 @@ class AgentService:
                 "dialect_hint": turn_result["dialect_hint"],
                 "llm_used": bool(turn_result.get("llm_used")),
                 "llm_model": turn_result.get("llm_model"),
+                "llm_latency_ms": turn_result.get("llm_latency_ms"),
                 "conversation": turn_result["conversation"],
                 "injection_detected": turn_result["injection_detected"],
                 "permission_denied": turn_result["permission_denied"],

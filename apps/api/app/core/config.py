@@ -36,6 +36,22 @@ class Settings(BaseSettings):
     GEMINI_MAX_OUTPUT_TOKENS: int = 4096
     GEMINI_HISTORY_LIMIT: int = 16
     GEMINI_TEMPERATURE: float = 0.45
+    # Latency / routing controls for interactive Smart Hall Assistant replies.
+    # GEMINI_THINKING_LEVEL: "" / "off" disables thinkingConfig; otherwise minimal|low|medium|high.
+    GEMINI_THINKING_LEVEL: str = "low"
+    # Optional comma list limiting which models receive thinkingConfig (empty = all candidates).
+    GEMINI_THINKING_MODELS: str = ""
+    # Optional per-model attempt caps, e.g. "gemini-4-argon=12,gemini-3.5-flash-lite=8".
+    GEMINI_MODEL_TIMEOUTS: str = ""
+    # Hard wall-clock budget across the whole failover cascade for one turn.
+    GEMINI_TOTAL_BUDGET_SECONDS: float = 30.0
+    # After a timeout / 5xx / 429, demote that model to the back of the order for this many seconds.
+    GEMINI_MODEL_COOLDOWN_SECONDS: float = 120.0
+    # Hedged routing: if the current model has not answered after this many seconds, race the next
+    # candidate in parallel and take the first good answer (0 disables hedging = strictly sequential).
+    GEMINI_HEDGE_DELAY_SECONDS: float = 6.0
+    # Successful replies slower than this are logged at WARNING so slow primaries are visible on qat.
+    GEMINI_SLOW_REPLY_MS: int = 8000
     OPENAI_API_KEY: str = ""
     AGENT_MAX_ATTACHMENT_MB: int = 15
     AGENT_ACTION_TTL_MINUTES: int = 30

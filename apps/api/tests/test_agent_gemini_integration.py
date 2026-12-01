@@ -912,3 +912,305 @@ async def test_agent_identity_and_argon_model_questions_gemini_and_fallback():
         settings.AGENT_LLM_MODEL = orig_legacy
         settings.GEMINI_FALLBACK_MODELS = orig_fallbacks
         settings.AGENT_LLM_PROVIDER = orig_provider
+
+
+# ---------------------------------------------------------------------------
+# Latency / routing, Yemeni dialect glossary, and speakable Arabic regressions
+# ---------------------------------------------------------------------------
+
+import asyncio as _asyncio
+
+from app.services.agent_security_service import polish_spoken_text
+from app.services.agent_service import normalize_yemeni_venue_query
+
+
+def _reply_kwargs(**overrides):
+    base = dict(
+        locale="ar",
+        portal_realm="STAFF",
+        identity_mode="TENANT_COWORKER",
+        venue_name="قصر الأمراء",
+        tenant_currency="YER",
+        role_label="المالك",
+        user_first_name="أحمد",
+        allowed_tools=[],
+        dialect_hint="YEMENI_SANAANI",
+        preferred_dialect="AUTO",
+        voice_tone="HOSPITABLE",
+        matched_terms=[],
+        history_messages=[],
+        clean_user_text="مرحبا",
+    )
+    base.update(overrides)
+    return base
+
+
+class _LatencySettings:
+    """Temporarily override Gemini routing settings and always restore them."""
+
+    _KEYS = (
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+        "AGENT_LLM_MODEL",
+        "GEMINI_FALLBACK_MODELS",
+        "GEMINI_THINKING_LEVEL",
+        "GEMINI_THINKING_MODELS",
+        "GEMINI_MODEL_TIMEOUTS",
+        "GEMINI_TOTAL_BUDGET_SECONDS",
+        "GEMINI_MODEL_COOLDOWN_SECONDS",
+        "GEMINI_HEDGE_DELAY_SECONDS",
+        "GEMINI_ATTEMPT_TIMEOUT_SECONDS",
+        "GEMINI_TIMEOUT_SECONDS",
+    )
+
+    def __init__(self, **overrides):
+        self.overrides = overrides
+        self.saved: dict = {}
+
+    def __enter__(self):
+        for k in self._KEYS:
+            self.saved[k] = getattr(settings, k)
+        settings.GEMINI_API_KEY = "AQ.Ab8RN6MockLatencyRoutingKey123456"
+        settings.GEMINI_MODEL = "gemini-4-argon"
+        settings.AGENT_LLM_MODEL = "gemini-4-argon"
+        settings.GEMINI_FALLBACK_MODELS = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
+        for k, v in self.overrides.items():
+            setattr(settings, k, v)
+        AgentGeminiService.reset_routing_state()
+        return self
+
+    def __exit__(self, *exc):
+        for k, v in self.saved.items():
+            setattr(settings, k, v)
+        AgentGeminiService.reset_routing_state()
+        return False
+
+
+def test_latency_routing_config_defaults_and_parsing():
+    fresh = compat_config.Settings(_env_file=None)
+    assert fresh.GEMINI_THINKING_LEVEL == "low"
+    assert fresh.GEMINI_TOTAL_BUDGET_SECONDS == 30.0
+    assert fresh.GEMINI_HEDGE_DELAY_SECONDS == 6.0
+    assert fresh.GEMINI_MODEL_COOLDOWN_SECONDS == 120.0
+    assert fresh.GEMINI_MODEL_TIMEOUTS == ""
+
+    with _LatencySettings(
+        GEMINI_MODEL_TIMEOUTS="gemini-4-argon=9,bad model=3,gemini-3.5-flash-lite=abc,gemini-3.8-flash=500",
+        GEMINI_ATTEMPT_TIMEOUT_SECONDS=16.0,
+        GEMINI_TIMEOUT_SECONDS=25.0,
+    ):
+        assert AgentGeminiService.get_attempt_timeout("gemini-4-argon", is_last=False, remaining=30) == 9.0
+        # invalid / out-of-range overrides fall back to the global per-attempt cap
+        assert AgentGeminiService.get_attempt_timeout("gemini-3.8-flash", is_last=False, remaining=30) == 16.0
+        assert AgentGeminiService.get_attempt_timeout("gemini-3.5-flash-lite", is_last=True, remaining=30) == 25.0
+        # never exceeds the remaining turn budget
+        assert AgentGeminiService.get_attempt_timeout("gemini-4-argon", is_last=False, remaining=3.2) == 3.2
+
+        cfg = AgentGeminiService.build_generation_config("gemini-4-argon")
+        assert cfg["thinkingConfig"] == {"thinkingLevel": "low"}
+        assert cfg["maxOutputTokens"] == 4096
+        assert "thinkingConfig" not in AgentGeminiService.build_generation_config("gemini-4-argon", allow_thinking=False)
+
+        settings.GEMINI_THINKING_MODELS = "gemini-4-argon"
+        assert "thinkingConfig" not in AgentGeminiService.build_generation_config("gemini-3.5-flash-lite")
+        settings.GEMINI_THINKING_LEVEL = "off"
+        assert "thinkingConfig" not in AgentGeminiService.build_generation_config("gemini-4-argon")
+        settings.GEMINI_THINKING_LEVEL = "turbo; drop table"
+        assert "thinkingConfig" not in AgentGeminiService.build_generation_config("gemini-4-argon")
+
+
+def test_routing_order_demotes_cooling_models_and_recovers():
+    with _LatencySettings(GEMINI_MODEL_COOLDOWN_SECONDS=60.0):
+        assert AgentGeminiService.get_routing_order(1000.0)[0] == "gemini-4-argon"
+        AgentGeminiService.mark_model_cooldown("gemini-4-argon", now=1000.0)
+        order = AgentGeminiService.get_routing_order(1010.0)
+        assert order == ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-argon"]
+        # candidate list itself (identity/config answers) is unchanged
+        assert AgentGeminiService.get_candidate_models()[0] == "gemini-4-argon"
+        assert AgentGeminiService.get_routing_order(1061.0)[0] == "gemini-4-argon"
+
+
+@pytest.mark.asyncio
+async def test_timeout_logs_duration_cools_down_and_skips_slow_primary_next_turn(caplog):
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = str(request.url).split("/models/")[1].split(":")[0]
+        calls.append(model)
+        if model == "gemini-4-argon":
+            raise httpx.ReadTimeout("simulated slow argon", request=request)
+        return _gemini_ok_response("أهلاً بك.", "أهلاً بك.")
+
+    with _LatencySettings(GEMINI_HEDGE_DELAY_SECONDS=0.0):
+        caplog.set_level("INFO", logger="app.services.agent_gemini_service")
+        res1 = await AgentGeminiService.generate_interactive_reply(
+            **_reply_kwargs(), transport=httpx.MockTransport(handler)
+        )
+        assert res1 is not None and res1["model"] == "gemini-4-hydrogen"
+        assert calls == ["gemini-4-argon", "gemini-4-hydrogen"]
+        assert isinstance(res1["latency_ms"], int)
+        assert [a["outcome"] for a in res1["attempts"]] == ["timeout", "ok"]
+        assert all(isinstance(a["ms"], int) for a in res1["attempts"])
+        log_text = caplog.text
+        assert "model=gemini-4-argon outcome=timeout" in log_text
+        assert "duration_ms=" in log_text
+        assert "AQ.Ab8RN6MockLatencyRoutingKey" not in log_text
+
+        calls.clear()
+        res2 = await AgentGeminiService.generate_interactive_reply(
+            **_reply_kwargs(), transport=httpx.MockTransport(handler)
+        )
+        assert res2 is not None and res2["model"] == "gemini-4-hydrogen"
+        # argon is cooling down: no second 16s timeout cascade on the very next turn
+        assert calls == ["gemini-4-hydrogen"]
+
+
+@pytest.mark.asyncio
+async def test_thinking_level_payload_and_unsupported_level_retry():
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        bodies.append(body)
+        if body["generationConfig"].get("thinkingConfig"):
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Thinking level LOW is not supported for this model."}},
+            )
+        return _gemini_ok_response("تم.", "تم.")
+
+    with _LatencySettings(GEMINI_THINKING_LEVEL="low"):
+        res = await AgentGeminiService.generate_interactive_reply(
+            **_reply_kwargs(), transport=httpx.MockTransport(handler)
+        )
+        assert res is not None and res["model"] == "gemini-4-argon"
+        assert bodies[0]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
+        assert "thinkingConfig" not in bodies[1]["generationConfig"]
+        assert len(bodies) == 2
+        # remembered for the process: next turn skips the unsupported thinkingConfig directly
+        bodies.clear()
+        res2 = await AgentGeminiService.generate_interactive_reply(
+            **_reply_kwargs(), transport=httpx.MockTransport(handler)
+        )
+        assert res2 is not None and len(bodies) == 1
+
+
+@pytest.mark.asyncio
+async def test_hedged_request_returns_fast_fallback_without_waiting_for_slow_primary():
+    class _SlowPrimaryTransport(httpx.AsyncBaseTransport):
+        def __init__(self):
+            self.calls: list[str] = []
+            self.cancelled = False
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            model = str(request.url).split("/models/")[1].split(":")[0]
+            self.calls.append(model)
+            if model == "gemini-4-argon":
+                try:
+                    await _asyncio.sleep(5)
+                except _asyncio.CancelledError:
+                    self.cancelled = True
+                    raise
+            return _gemini_ok_response("القاعة متاحة للمقيل.", "القاعة متاحة للمقيل.")
+
+    transport = _SlowPrimaryTransport()
+    with _LatencySettings(GEMINI_HEDGE_DELAY_SECONDS=0.2, GEMINI_ATTEMPT_TIMEOUT_SECONDS=10.0):
+        loop = _asyncio.get_running_loop()
+        t0 = loop.time()
+        res = await AgentGeminiService.generate_interactive_reply(**_reply_kwargs(), transport=transport)
+        elapsed = loop.time() - t0
+        assert res is not None
+        assert res["model"] == "gemini-4-hydrogen"
+        assert elapsed < 2.0
+        assert transport.calls[:2] == ["gemini-4-argon", "gemini-4-hydrogen"]
+        assert transport.cancelled is True
+        assert any(a.get("hedged") for a in res["attempts"])
+
+
+@pytest.mark.asyncio
+async def test_total_budget_bounds_turn_latency():
+    class _HangingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await _asyncio.sleep(10)
+            return _gemini_ok_response("x", "x")
+
+    with _LatencySettings(GEMINI_HEDGE_DELAY_SECONDS=0.0, GEMINI_TOTAL_BUDGET_SECONDS=2.0):
+        loop = _asyncio.get_running_loop()
+        t0 = loop.time()
+        res = await AgentGeminiService.generate_interactive_reply(**_reply_kwargs(), transport=_HangingTransport())
+        assert res is None
+        assert loop.time() - t0 < 3.5
+
+
+def test_yemeni_hall_glossary_lexicon_and_system_prompt():
+    q = normalize_yemeni_venue_query(
+        "شتي احجز قاعة رجال وقاعة نساء مقيل الخميس مع بوفيه، بكم العربون بالريال اليمني؟ وابغى الكشوفات"
+    )
+    codes = set(q["codes"])
+    for code in ("AFTERNOON_MAQIL", "MENS_HALL", "WOMENS_HALL", "BUFFET_CATERING", "DEPOSIT_PAYMENT", "GUEST_LISTS", "PRICE_INQUIRY", "YER"):
+        assert code in codes, code
+    assert q["dialect_detected"] == "YEMENI_SANAANI"
+
+    q2 = normalize_yemeni_venue_query("سهرة وزفة للعريس، الحساب بالسعودي أو دولار")
+    assert {"EVENING_ZAFFA", "ZAFFA_PROCESSION", "SAR", "USD"} <= set(q2["codes"])
+    # "به" only counts as a Sanaani marker as a standalone word (not inside كتابه)
+    assert normalize_yemeni_venue_query("هذا كتابه الجديد")["dialect_detected"] == "MSA"
+
+    sys_ar = AgentGeminiService.build_system_instruction(
+        locale="ar",
+        portal_realm="STAFF",
+        identity_mode="TENANT_COWORKER",
+        venue_name="قصر الأمراء",
+        tenant_currency="YER",
+        role_label="المالك",
+        user_first_name="أحمد",
+        allowed_tools=[],
+        dialect_hint="YEMENI_SANAANI",
+        preferred_dialect="AUTO",
+        voice_tone="HOSPITABLE",
+        matched_terms=q["matched_terms"],
+    )
+    for term in ("مقيل", "سهرة", "زفة", "قاعة رجال", "قاعة نساء", "بوفيه", "عربون", "كشوفات", "ريال يمني", "سعودي", "دولار"):
+        assert term in sys_ar, term
+    assert "ask ONE short clarifying question" in sys_ar
+    assert "never exaggerate dialect" in sys_ar
+    assert "Speakable Arabic" in sys_ar
+
+
+def test_polish_spoken_text_numbers_currency_and_symbols():
+    out = polish_spoken_text("**العربون:** 250,000 YER (ريال يمني) للمقيل / العصر — والباقي 1,500,000 ر.ي.", "ar")
+    assert out == "العربون، 250000 ريال يمني للمقيل أو العصر، والباقي 1500000 ريال يمني."
+    out2 = polish_spoken_text("خصم 10% و $200 🎉 → تم؟?", "ar")
+    assert "بالمئة" in out2 and "200 دولار" in out2
+    for tok in ("%", "$", "🎉", "→", "?", "*", "#", "(", ")", "/"):
+        assert tok not in out2
+    assert polish_spoken_text("Total: 1,200 USD (deposit)", "en") == "Total, 1200 US dollars, deposit"
+    # time digits and IDs stay intact; redaction stays redacted
+    assert "16:00" in polish_spoken_text("الموعد الساعة 16:00 للحجز EV-1", "ar")
+    redacted = polish_spoken_text("المفتاح AQ.Ab8RN6MockRedactionCheck1234567890", "ar")
+    assert "AQ." in redacted  # polish never un-redacts; callers redact first
+    assert polish_spoken_text(redact_agent_text("المفتاح AQ.Ab8RN6MockRedactionCheck1234567890"), "ar") == "المفتاح قيمة محجوبة"
+
+    clauses = split_into_speech_clauses(out)
+    assert clauses == ["العربون، 250000 ريال يمني للمقيل أو العصر،", "والباقي 1500000 ريال يمني."]
+
+
+@pytest.mark.asyncio
+async def test_gemini_spoken_text_is_polished_for_arabic_tts():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return _gemini_ok_response(
+            "**عربون المقيل:** 100,000 YER",
+            "عربون المقيل: 100,000 YER (قاعة النساء) / تواصل معنا 👍",
+        )
+
+    with _LatencySettings():
+        res = await AgentGeminiService.generate_interactive_reply(
+            **_reply_kwargs(clean_user_text="بكم عربون المقيل؟"), transport=httpx.MockTransport(handler)
+        )
+    assert res is not None
+    assert res["screen_text"] == "**عربون المقيل:** 100,000 YER"
+    spoken = res["spoken_text"]
+    assert "100000 ريال يمني" in spoken
+    for tok in ("YER", ":", "(", ")", "/", "👍", ","):
+        assert tok not in spoken
+    assert "أو تواصل معنا" in spoken

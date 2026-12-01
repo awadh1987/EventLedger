@@ -130,7 +130,7 @@ def split_into_speech_clauses(text: str) -> list[str]:
                 continue
             if (
                 merged
-                and len(line) < 12
+                and (len(line) < 12 or len(merged[-1]) < 12)
                 and len(merged[-1]) + 1 + len(line) <= _MAX_SPEECH_CLAUSE_CHARS
             ):
                 merged[-1] = f"{merged[-1]} {line}".strip()
@@ -146,3 +146,82 @@ def clean_speech_text(text: str) -> str:
     cleaned = re.sub(r"^\s*(?:[#\-]+|\d+[.)])\s*", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"(?<!\w)#+\s*", " ", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+# ---------------------------------------------------------------------------
+# Natural spoken-Arabic polishing (TTS-friendly numbers, currencies, punctuation)
+# ---------------------------------------------------------------------------
+
+_ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF]")
+_THOUSANDS_SEP_RE = re.compile(r"(?<=\d)[,٬](?=\d{3}(?!\d))")
+_EMOJI_SYMBOL_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2190-\u21FF\u25A0-\u25FF\u2B00-\u2BFF\uFE0F\u200d"
+    "\u2713\u2714\u2717\u2718\u27A4\u279C\u2794\u25BA\u25B6\u25C0|~^<>{}=\\\\\"«»“”]"
+)
+_CURRENCY_WORDS = {
+    "ar": {"YER": "ريال يمني", "SAR": "ريال سعودي", "USD": "دولار", "AED": "درهم إماراتي", "EUR": "يورو"},
+    "en": {"YER": "Yemeni rials", "SAR": "Saudi riyals", "USD": "US dollars", "AED": "UAE dirhams", "EUR": "euros"},
+}
+_CURRENCY_CODE_RE = re.compile(r"(?<![A-Za-z])(YER|SAR|USD|AED|EUR)(?![A-Za-z])")
+_SPOKEN_PLACEHOLDERS = {
+    "ar": {"[REDACTED]": "قيمة محجوبة", "[UNTRUSTED_DIRECTIVE_BLOCKED]": "تعليمات محجوبة"},
+    "en": {"[REDACTED]": "a hidden value", "[UNTRUSTED_DIRECTIVE_BLOCKED]": "a blocked instruction"},
+}
+
+
+def polish_spoken_text(text: str, locale: str | None = None) -> str:
+    """Turn a reply into smooth, speakable prose for Arabic/English TTS.
+
+    Removes Markdown and stray symbols, converts currency codes/symbols into words, drops thousands
+    separators so engines read amounts as one number, and normalises clause punctuation so streaming
+    TTS pauses at natural boundaries. Redaction placeholders stay redacted (spoken as a neutral phrase).
+    """
+    cleaned = clean_speech_text(text or "")
+    if not cleaned:
+        return ""
+    is_ar = locale == "ar" or (locale not in ("en",) and bool(_ARABIC_CHAR_RE.search(cleaned)))
+    lang = "ar" if is_ar else "en"
+
+    for placeholder, spoken in _SPOKEN_PLACEHOLDERS[lang].items():
+        cleaned = cleaned.replace(placeholder, spoken)
+
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = _THOUSANDS_SEP_RE.sub("", cleaned)
+
+    words = _CURRENCY_WORDS[lang]
+    cleaned = re.sub(r"\$\s?(\d[\d.]*)", lambda m: f"{m.group(1)} {words['USD']}", cleaned)
+    cleaned = re.sub(r"(\d[\d.]*)\s?\$", lambda m: f"{m.group(1)} {words['USD']}", cleaned)
+    cleaned = cleaned.replace("$", f" {words['USD']} ")
+    cleaned = re.sub(r"ر\.\s?ي(?![\u0600-\u06FF])", words["YER"], cleaned)
+    cleaned = re.sub(r"ر\.\s?س(?![\u0600-\u06FF])", words["SAR"], cleaned)
+    cleaned = _CURRENCY_CODE_RE.sub(lambda m: words[m.group(1)], cleaned)
+    # "ريال يمني (ريال يمني)" style duplicates after code expansion
+    for word in set(words.values()):
+        cleaned = re.sub(rf"({re.escape(word)})\s*[(\[]\s*{re.escape(word)}\s*[)\]]", r"\1", cleaned)
+
+    cleaned = re.sub(r"\s*[%٪]", " بالمئة" if is_ar else " percent", cleaned)
+    cleaned = cleaned.replace("&", " و " if is_ar else " and ")
+    cleaned = _EMOJI_SYMBOL_RE.sub(" ", cleaned)
+
+    comma = "،" if is_ar else ","
+    cleaned = re.sub(r"(?<!\d)\s*/\s*|\s*/\s*(?!\d)", " أو " if is_ar else " or ", cleaned)
+    cleaned = re.sub(r"\s*[(\[]\s*", f"{comma} ", cleaned)
+    cleaned = re.sub(r"\s*[)\]]\s*", f"{comma} ", cleaned)
+    cleaned = re.sub(r"\s+[-–—]+\s+|\s*[–—]+\s*", f"{comma} ", cleaned)
+    cleaned = re.sub(r"(?<!\d):|:(?!\d)", comma, cleaned)
+    if is_ar:
+        cleaned = re.sub(r"(?<!\d),|,(?!\d)", "،", cleaned)
+        cleaned = cleaned.replace(";", "؛").replace("?", "؟")
+
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"\s+([،,؛;.؟?!])", r"\1", cleaned)
+    cleaned = re.sub(r"([،,؛;])(?:\s*[،,؛;])+", r"\1", cleaned)
+    cleaned = re.sub(r"[،,؛;]\s*([.؟?!])", r"\1", cleaned)
+    cleaned = re.sub(r"([.؟?!])(?:\s*[.؟?!،,؛;])+", r"\1", cleaned)
+    cleaned = re.sub(r"([،,؛;.؟?!])(?=[\u0600-\u06FF])", r"\1 ", cleaned)
+    cleaned = re.sub(r"^[\s،,؛;.:]+", "", cleaned)
+    cleaned = re.sub(r"[\s،,؛;]+$", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
