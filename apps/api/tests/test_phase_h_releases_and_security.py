@@ -136,3 +136,24 @@ async def test_phase_h_public_releases_and_tenant_downloads(monkeypatch, tmp_pat
         tok = create_access_token(uuid.uuid4(), None, UserType.SUPER_ADMIN)
         assert tok
         assert not any("InsecureKeyLengthWarning" in str(w.category.__name__) for w in caught)
+
+
+def test_brand_png_icons_valid_and_compact():
+    from pathlib import Path
+    import struct
+
+    brand_dir = Path(__file__).resolve().parents[2] / "web" / "public" / "brand"
+    expected = {
+        "eventledger-icon-512.png": (512, 512),
+        "eventledger-icon-192.png": (192, 192),
+        "apple-touch-icon.png": (180, 180),
+    }
+    for name, dims in expected.items():
+        path = brand_dir / name
+        assert path.is_file(), f"Missing brand icon: {path}"
+        data = path.read_bytes()
+        assert 0 < len(data) < 64_000
+        assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        assert data[12:16] == b"IHDR"
+        width, height = struct.unpack(">II", data[16:24])
+        assert (width, height) == dims

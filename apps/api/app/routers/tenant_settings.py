@@ -550,12 +550,14 @@ async def update_tenant_branding(
         b = TenantBranding(tenant_id=auth.tenant_id)
         db.add(b)
 
-    core_fields = {
+    non_null_core_fields = {
         "primary_color",
         "accent_color",
         "spotlight_color",
         "default_theme",
         "enable_spotlight",
+    }
+    nullable_core_fields = {
         "logo_light_url",
         "logo_dark_url",
         "favicon_url",
@@ -575,9 +577,16 @@ async def update_tenant_branding(
         "button_text_color",
         "card_radius",
     }
+    raw_unset = body.model_dump(exclude_unset=True)
     data = body.model_dump(exclude_none=True)
-    for field, val in data.items():
-        if field in core_fields:
+    for field in non_null_core_fields:
+        if field in data:
+            setattr(b, field, data[field])
+    for field in nullable_core_fields:
+        if field in raw_unset:
+            val = raw_unset[field]
+            if isinstance(val, str):
+                val = val.strip() or None
             setattr(b, field, val)
 
     s = dict(tenant.settings or {})
@@ -589,9 +598,19 @@ async def update_tenant_branding(
         tokens["theme_preset"] = body.theme_preset.upper()
     s["branding_tokens"] = tokens
 
-    if "owner_avatar_url" in data:
-        profile_media = dict(s.get("profile_media") or {})
-        profile_media["owner_avatar_url"] = data["owner_avatar_url"] or None
+    profile_media = dict(s.get("profile_media") or {})
+    profile_media_changed = False
+    if "owner_avatar_url" in raw_unset:
+        av = raw_unset["owner_avatar_url"]
+        profile_media["owner_avatar_url"] = av.strip() or None if isinstance(av, str) else av
+        profile_media_changed = True
+    if "logo_light_url" in raw_unset:
+        profile_media["logo_light_url"] = b.logo_light_url
+        profile_media_changed = True
+    if "logo_dark_url" in raw_unset:
+        profile_media["logo_dark_url"] = b.logo_dark_url
+        profile_media_changed = True
+    if profile_media_changed:
         s["profile_media"] = profile_media
 
     tenant.settings = s

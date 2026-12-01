@@ -242,14 +242,22 @@ export function getNativeWorkspace(): NativeWorkspaceConfig | null {
 
 export function setNativeWorkspace(cfg: NativeWorkspaceConfig | null): void {
   if (typeof window === 'undefined') return;
+  const prevSlug = localStorage.getItem(SLUG_KEY) || '';
   if (!cfg) {
     localStorage.removeItem(NATIVE_WS_KEY);
     localStorage.removeItem(SLUG_KEY);
     localStorage.removeItem(ALT_SLUG_KEY);
+    if (prevSlug) {
+      window.dispatchEvent(new CustomEvent('el:tenant-slug-changed', { detail: { slug: null } }));
+    }
   } else {
-    localStorage.setItem(NATIVE_WS_KEY, JSON.stringify(cfg));
-    localStorage.setItem(SLUG_KEY, cfg.slug);
-    localStorage.setItem(ALT_SLUG_KEY, cfg.slug);
+    const clean = cfg.slug.trim().toLowerCase();
+    localStorage.setItem(NATIVE_WS_KEY, JSON.stringify({ ...cfg, slug: clean }));
+    localStorage.setItem(SLUG_KEY, clean);
+    localStorage.setItem(ALT_SLUG_KEY, clean);
+    if (prevSlug !== clean) {
+      window.dispatchEvent(new CustomEvent('el:tenant-slug-changed', { detail: { slug: clean } }));
+    }
   }
 }
 
@@ -288,7 +296,9 @@ export function isApexOrLocalPlatformHost(): boolean {
     host === 'localhost' ||
     host === '127.0.0.1' ||
     host === 'tauri.localhost' ||
-    host.endsWith('.localhost') ||
+    host === 'www.localhost' ||
+    host === 'admin.localhost' ||
+    host === 'api.localhost' ||
     /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
     host === rootDomain ||
     host === `www.${rootDomain}` ||
@@ -300,9 +310,15 @@ export function isApexOrLocalPlatformHost(): boolean {
 }
 
 export function getExplicitTenantSlugFromLocation(pathnameOverride?: string): string | null {
-  const p = pathnameOverride ?? (typeof window !== 'undefined' ? window.location.pathname : '');
-  const pathMatch = p.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i);
-  if (pathMatch?.[1]) return pathMatch[1].toLowerCase();
+  const pathCandidates = [
+    pathnameOverride,
+    typeof window !== 'undefined' ? window.location.pathname : undefined,
+  ];
+  for (const candidate of pathCandidates) {
+    if (!candidate) continue;
+    const pathMatch = candidate.match(/^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i);
+    if (pathMatch?.[1]) return pathMatch[1].toLowerCase();
+  }
 
   if (typeof window === 'undefined') return null;
 
@@ -314,6 +330,10 @@ export function getExplicitTenantSlugFromLocation(pathnameOverride?: string): st
   if (host.endsWith(`.${rootDomain}`)) {
     const sub = host.slice(0, -(rootDomain.length + 1));
     if (sub && sub !== 'www' && sub !== 'admin' && sub !== 'api') return sub;
+  }
+  if (host.endsWith('.localhost')) {
+    const sub = host.slice(0, -'.localhost'.length);
+    if (sub && sub !== 'tauri' && sub !== 'www' && sub !== 'admin' && sub !== 'api') return sub;
   }
   return null;
 }
@@ -346,13 +366,20 @@ export function getActiveTenantSlug(): string {
 
 export function setTenantSlug(slug: string | null): void {
   if (typeof window === 'undefined') return;
+  const prev = (localStorage.getItem(SLUG_KEY) || '').trim().toLowerCase();
   if (slug) {
     const clean = slug.trim().toLowerCase();
     localStorage.setItem(SLUG_KEY, clean);
     localStorage.setItem(ALT_SLUG_KEY, clean);
+    if (prev !== clean) {
+      window.dispatchEvent(new CustomEvent('el:tenant-slug-changed', { detail: { slug: clean } }));
+    }
   } else {
     localStorage.removeItem(SLUG_KEY);
     localStorage.removeItem(ALT_SLUG_KEY);
+    if (prev) {
+      window.dispatchEvent(new CustomEvent('el:tenant-slug-changed', { detail: { slug: null } }));
+    }
   }
 }
 

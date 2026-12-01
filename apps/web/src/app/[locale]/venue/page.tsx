@@ -110,8 +110,8 @@ export default function TenantVenueStorefrontPage() {
   const isRtl = locale === 'ar';
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
   const { tenantSlug } = useAuthSession();
-  const effectiveSlug = tenantSlug || resolveTenantSlug();
   const branding = useTenantBranding();
+  const effectiveSlug = branding.slug || tenantSlug || resolveTenantSlug();
 
   const [mounted, setMounted] = useState(false);
   const [storefront, setStorefront] = useState<StorefrontPayload | null>(null);

@@ -446,6 +446,7 @@ async def get_public_tenant(request: Request, db: AsyncSession = Depends(get_db)
         await db.execute(select(TenantBranding).where(TenantBranding.tenant_id == tenant.id))
     ).scalar_one_or_none()
     tokens = resolve_branding_tokens(tenant.settings)
+    profile_media = dict((tenant.settings or {}).get("profile_media") or {})
     return {
         "id": str(tenant.id),
         "name": tenant.name,
@@ -459,6 +460,7 @@ async def get_public_tenant(request: Request, db: AsyncSession = Depends(get_db)
             "spotlight_color": branding.spotlight_color if branding else "rgba(212, 175, 55, 0.18)",
             "default_theme": branding.default_theme if branding else "SYSTEM",
             "enable_spotlight": branding.enable_spotlight if branding else True,
+            "owner_avatar_url": profile_media.get("owner_avatar_url"),
             "logo_light_url": branding.logo_light_url if branding else None,
             "logo_dark_url": branding.logo_dark_url if branding else None,
             "favicon_url": branding.favicon_url if branding else None,

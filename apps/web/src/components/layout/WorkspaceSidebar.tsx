@@ -39,9 +39,10 @@ import {
 import { AppHeader } from '@/components/layout/AppHeader';
 import { useNavigationHistory } from '@/components/navigation/NavigationHistoryProvider';
 import { useAuthSession } from '@/components/providers/auth-provider';
-import { useTenantBranding } from '@/components/providers/theme-branding-provider';
+import { useTenantBranding, PLATFORM_ICON_PNG } from '@/components/providers/theme-branding-provider';
 import { PlatformWorkspaceSelectorCard } from '@/components/workspace/PlatformWorkspaceSelectorCard';
 import { getAccessToken, getExplicitTenantSlugFromLocation, localizedVenueName, tenantPath } from '@/lib/api';
+import { resolveCustomBrandAssetUrl } from '@/lib/media';
 
 type SidebarSection = {
   id: string;
@@ -82,11 +83,26 @@ export function WorkspaceSidebar({
     useNavigationHistory();
 
   const [mounted, setMounted] = useState(false);
+  const [sidebarLogoFailed, setSidebarLogoFailed] = useState(false);
   useEffect(() => {
     setMounted(true);
   }, []);
 
   const relPath = pathname.replace(/^\/(?:ar|en)(?:\/t\/[a-z0-9-]+)?/i, '') || '/';
+
+  const sidebarBrandLogo = useMemo(() => {
+    if (relPath.startsWith('/admin')) return null;
+    return (
+      resolveCustomBrandAssetUrl(branding.logoDarkUrl) ||
+      resolveCustomBrandAssetUrl(branding.logoLightUrl) ||
+      resolveCustomBrandAssetUrl(branding.faviconUrl)
+    );
+  }, [branding.faviconUrl, branding.logoDarkUrl, branding.logoLightUrl, relPath]);
+
+  useEffect(() => {
+    setSidebarLogoFailed(false);
+  }, [sidebarBrandLogo]);
+
   const isWorkspaceRoute = WORKSPACE_ROUTE_RE.test(pathname);
   const explicitSlug = mounted
     ? getExplicitTenantSlugFromLocation(pathname)
@@ -494,15 +510,22 @@ export function WorkspaceSidebar({
             collapsed ? 'justify-center' : ''
           }`}
         >
-          <div
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-xs font-extrabold"
-            style={{
-              backgroundColor: 'var(--brand-primary, #D4AF37)',
-              color: 'var(--brand-btn-text, #020617)',
-            }}
-          >
-            {(localizedVenueName(branding.venueName, locale) || effectiveSlug || 'EL').trim().charAt(0).toUpperCase()}
-          </div>
+          {sidebarBrandLogo && !sidebarLogoFailed ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={sidebarBrandLogo}
+              alt={localizedVenueName(branding.venueName, locale) || 'Venue'}
+              onError={() => setSidebarLogoFailed(true)}
+              className="h-9 w-9 shrink-0 rounded-lg object-contain"
+            />
+          ) : (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={PLATFORM_ICON_PNG}
+              alt="EventLedger"
+              className="h-9 w-9 shrink-0 rounded-lg object-contain"
+            />
+          )}
           {!collapsed && (
             <div className="min-w-0 flex-1 text-start">
               <div className="whitespace-normal break-words text-xs font-bold leading-snug text-slate-900 dark:text-white">

@@ -7,6 +7,24 @@ const YOUTUBE_VIMEO_RE = /(?:youtube\.com|youtu\.be|vimeo\.com)/i;
 const BROKEN_SCREENSHOT_RE = /^(?:\/)?Screenshot(?:\s+|%20|_)\d{4}-\d{2}/i;
 const LOCALHOST_MEDIA_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(\/(?:media|uploads)\/.*)$/i;
 const STATIC_ASSET_PREFIXES = ['/images/', '/brand/', '/favicon'];
+const LEADING_SLASHLESS_ASSET_RE = /^(?:(?:media|uploads|brand|images)\/.+|favicon\.[a-z0-9]+(?:[?#].*)?)$/i;
+const PLATFORM_BRAND_ASSET_PATHS = new Set([
+  '/favicon.svg',
+  '/brand/eventledger-logo.svg',
+  '/brand/eventledger-logo-light.svg',
+  '/brand/eventledger-icon-512.png',
+  '/brand/eventledger-icon-192.png',
+  '/brand/apple-touch-icon.png',
+]);
+
+export function normalizeMediaInput(raw?: string | null): string {
+  const clean = (raw || '').trim();
+  if (!clean || BROKEN_SCREENSHOT_RE.test(clean)) return '';
+  if (LEADING_SLASHLESS_ASSET_RE.test(clean)) {
+    return `/${clean}`;
+  }
+  return clean;
+}
 
 /**
  * Resolve the remote origin for backend-served /media/ and /uploads/ URLs.
@@ -63,9 +81,8 @@ export function resolveMediaOrigin(): string {
 }
 
 export function isValidMediaReference(raw?: string | null): boolean {
-  const clean = (raw || '').trim();
+  const clean = normalizeMediaInput(raw);
   if (!clean) return false;
-  if (BROKEN_SCREENSHOT_RE.test(clean)) return false;
   return (
     clean.startsWith('/') ||
     clean.startsWith('http://') ||
@@ -88,7 +105,7 @@ export function classifyMediaType(rawUrl?: string | null, declared?: string | nu
 }
 
 export function resolveMediaUrl(rawUrl?: string | null, fallback?: string | null): string | null {
-  const clean = (rawUrl || '').trim();
+  const clean = normalizeMediaInput(rawUrl);
   if (!isValidMediaReference(clean)) {
     return fallback ?? null;
   }
@@ -113,6 +130,32 @@ export function resolveMediaUrl(rawUrl?: string | null, fallback?: string | null
   }
 
   return `${origin}${normalizedPath}`;
+}
+
+export function isPlatformDefaultBrandAsset(url?: string | null): boolean {
+  const clean = normalizeMediaInput(url);
+  if (!clean) return false;
+  let pathOnly = clean.split(/[?#]/, 1)[0].toLowerCase();
+  if (pathOnly.startsWith('http://') || pathOnly.startsWith('https://')) {
+    try {
+      pathOnly = new URL(pathOnly).pathname.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+  return PLATFORM_BRAND_ASSET_PATHS.has(pathOnly);
+}
+
+export function resolveCustomBrandAssetUrl(rawUrl?: string | null): string | null {
+  const clean = normalizeMediaInput(rawUrl);
+  if (!clean || isPlatformDefaultBrandAsset(clean)) {
+    return null;
+  }
+  const resolved = resolveMediaUrl(clean);
+  if (!resolved || isPlatformDefaultBrandAsset(resolved)) {
+    return null;
+  }
+  return resolved;
 }
 
 export function toYoutubeEmbedUrl(url: string): string {

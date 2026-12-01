@@ -25,12 +25,12 @@ import {
 import { useAgentDock } from '@/components/agent/AgentDockProvider';
 import { useNavigationHistory } from '@/components/navigation/NavigationHistoryProvider';
 import { useAuthSession } from '@/components/providers/auth-provider';
-import { useTenantBranding } from '@/components/providers/theme-branding-provider';
+import { useTenantBranding, PLATFORM_ICON_PNG, PLATFORM_LOGO, PLATFORM_LOGO_LIGHT } from '@/components/providers/theme-branding-provider';
 import { UserAvatar } from '@/components/profile/UserAvatar';
 import { UserProfileQuickModal } from '@/components/profile/UserProfileQuickModal';
 import { BackButton } from '@/components/ui/BackButton';
 import { apiFetch, deriveUserRealm, getAccessToken, getExplicitTenantSlugFromLocation, localizedVenueName, resolveRouteRealm, tenantPath } from '@/lib/api';
-import { resolveMediaUrl } from '@/lib/media';
+import { resolveCustomBrandAssetUrl } from '@/lib/media';
 
 interface NavTab {
   key: string;
@@ -144,7 +144,11 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
 
   const explicitSlug = mounted ? getExplicitTenantSlugFromLocation(pathname) : pathname.match(/^\/(?:ar|en)\/t\/([a-z0-9-]+)/i)?.[1]?.toLowerCase() ?? null;
   const activeTenantSlug =
-    explicitSlug || user?.tenant_slug || (user?.user_type !== 'SUPER_ADMIN' ? tenantSlug : '') || '';
+    explicitSlug ||
+    (branding.scope === 'TENANT' ? branding.slug : '') ||
+    user?.tenant_slug ||
+    (user?.user_type !== 'SUPER_ADMIN' ? tenantSlug : '') ||
+    '';
   const activeUserRealm = user ? deriveUserRealm(user) : realm ?? resolveRouteRealm(pathname);
 
   useEffect(() => {
@@ -235,8 +239,13 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
   const targetLocale = isRtl ? 'en' : 'ar';
   const switchedPath = `${pathname.replace(/^\/(ar|en)(?=\/|$)/, `/${targetLocale}`)}${currentSearch || ''}`;
 
+  const isPlatformOnlyRoute = /^\/(?:ar|en)\/(?:admin|saas-portal|onboarding)(?:\/|$)/i.test(pathname);
   const isTenantCtx =
-    TENANT_PATH_RE.test(pathname) || (WORKSPACE_PATH_RE.test(pathname) && Boolean(activeTenantSlug));
+    !isPlatformOnlyRoute &&
+    (Boolean(explicitSlug) ||
+      TENANT_PATH_RE.test(pathname) ||
+      (branding.scope === 'TENANT' && Boolean(activeTenantSlug)) ||
+      (WORKSPACE_PATH_RE.test(pathname) && Boolean(activeTenantSlug)));
   const slug = isTenantCtx ? activeTenantSlug : null;
   const isStaff = user?.user_type === 'INTERNAL_STAFF' || user?.user_type === 'SUPER_ADMIN';
   const hasSidebar = SIDEBAR_ROUTE_RE.test(pathname);
@@ -344,11 +353,12 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
 
   const tenantName = localizedVenueName(branding.venueName, locale) || branding.venueName;
   const rawLogoSrc = resolvedTheme === 'dark' ? branding.logoDarkUrl || branding.logoLightUrl : branding.logoLightUrl || branding.logoDarkUrl;
-  const logoSrc = resolveMediaUrl(rawLogoSrc);
+  const logoSrc = resolveCustomBrandAssetUrl(rawLogoSrc) || resolveCustomBrandAssetUrl(branding.faviconUrl);
   const [logoFailed, setLogoFailed] = React.useState(false);
   React.useEffect(() => {
     setLogoFailed(false);
   }, [logoSrc]);
+  const platformLogoSrc = mounted && resolvedTheme === 'light' ? PLATFORM_LOGO_LIGHT : PLATFORM_LOGO;
 
   const brandHref = isTenantCtx ? tenantPath(locale, slug, '/venue') : base;
   const brandLabel = title
@@ -413,7 +423,7 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
             {!isTenantCtx ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src="/brand/eventledger-logo.svg"
+                src={platformLogoSrc}
                 alt="EventLedger"
                 className="h-7 w-auto max-w-[116px] object-contain sm:h-8 sm:max-w-[150px]"
               />
@@ -430,9 +440,12 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
               </>
             ) : (
               <>
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--brand-primary,#D4AF37)] text-xs font-extrabold text-slate-950 sm:h-8 sm:w-8">
-                  {mounted ? tenantName.trim().charAt(0).toUpperCase() || 'V' : 'EL'}
-                </span>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={PLATFORM_ICON_PNG}
+                  alt={mounted ? tenantName || 'EventLedger' : 'EventLedger'}
+                  className="h-7 w-7 shrink-0 rounded-lg object-contain sm:h-8 sm:w-8"
+                />
                 <span className="max-w-[112px] truncate text-start text-xs font-bold leading-snug text-slate-900 dark:text-white sm:max-w-[220px] sm:text-sm md:max-w-[300px] md:text-base">
                   {mounted ? brandLabel : 'EventLedger'}
                 </span>

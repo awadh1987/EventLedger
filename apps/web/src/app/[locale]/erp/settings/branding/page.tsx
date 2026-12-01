@@ -19,6 +19,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
@@ -28,11 +29,17 @@ import { useDirtyFormGuard, useNavigationHistory } from '@/components/navigation
 import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { useAuthSession } from '@/components/providers/auth-provider';
-import { BRAND_THEME_PRESETS, useTenantBranding } from '@/components/providers/theme-branding-provider';
+import {
+  BRAND_THEME_PRESETS,
+  PLATFORM_FAVICON,
+  PLATFORM_ICON_PNG,
+  useTenantBranding,
+} from '@/components/providers/theme-branding-provider';
 import { BackButton } from '@/components/ui/BackButton';
 import { ConfirmActionModal } from '@/components/ui/ConfirmActionModal';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
-import { apiFetch, getAccessToken, tenantPath } from '@/lib/api';
+import { apiFetch, getAccessToken, localizedVenueName, tenantPath } from '@/lib/api';
+import { resolveCustomBrandAssetUrl } from '@/lib/media';
 import { pulseTransitionProgress } from '@/lib/action-progress';
 import type { HallInfo, TenantBrandingInfo, VenueLocation } from '@/lib/types';
 
@@ -68,9 +75,11 @@ export default function TenantBrandingSettingsPage() {
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
   const { tenantSlug } = useAuthSession();
   const { currentSearch } = useNavigationHistory();
-  const { applyBranding, refreshBranding } = useTenantBranding();
+  const { applyBranding, refreshBranding, venueName: activeVenueName } = useTenantBranding();
   const { setTheme } = useTheme();
   const importInputRef = useRef<HTMLInputElement>(null);
+  const loadedSlugRef = useRef<string | null>(null);
+  const isDirtyRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<BrandingTab>('BRANDING');
 
@@ -92,12 +101,16 @@ export default function TenantBrandingSettingsPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isDirty, setIsDirty] = useState(false);
   const [uploadingField, setUploadingField] = useState<string | null>(null);
+  const [previewLogoFailed, setPreviewLogoFailed] = useState(false);
   const { busy, isBusy, runLocked } = useActionLock();
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   useAutoDismiss(savedMsg, () => setSavedMsg(null), 4000, Boolean(savedMsg) && !uploadingField);
 
   useDirtyFormGuard(isDirty);
+  useEffect(() => {
+    isDirtyRef.current = isDirty;
+  }, [isDirty]);
 
   // Tab 1: Multi-Theme Presets, Surface Tokens & Logos
   const [themePreset, setThemePreset] = useState('OBSIDIAN_GOLD');
@@ -170,7 +183,11 @@ export default function TenantBrandingSettingsPage() {
   };
 
   useEffect(() => {
+    const slugKey = tenantSlug || '__default__';
     if (!getAccessToken()) return;
+    if (loadedSlugRef.current === slugKey) return;
+    if (isDirtyRef.current) return;
+    let cancelled = false;
     Promise.all([
       apiFetch<TenantBrandingInfo>('/api/v1/tenant/branding'),
       apiFetch<{
@@ -182,6 +199,8 @@ export default function TenantBrandingSettingsPage() {
       apiFetch<HallInfo[]>('/api/v1/venue/halls').catch(() => [] as HallInfo[]),
     ])
       .then(([b, sf, hallList]) => {
+        if (cancelled) return;
+        loadedSlugRef.current = slugKey;
         hydrateFromBranding(b);
         setHalls(hallList);
         if (sf) {
@@ -242,7 +261,10 @@ export default function TenantBrandingSettingsPage() {
         setIsDirty(false);
       })
       .catch(() => undefined);
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantSlug]);
 
   const selectPreset = (presetId: string) => {
     const found = BRAND_THEME_PRESETS.find((p) => p.id === presetId);
@@ -263,27 +285,42 @@ export default function TenantBrandingSettingsPage() {
     setCardRadius(found.tokens.cardRadius);
   };
 
-  const applyLiveContext = () => {
+  const applyLiveContext = (nextSource?: Partial<TenantBrandingInfo>) => {
+    const t = nextSource?.tokens || {};
+    const nextPrimary = nextSource?.primary_color ?? primaryColor;
+    const nextAccent = nextSource?.accent_color ?? accentColor;
+    const nextSpotlight = nextSource?.spotlight_color ?? spotlightColor;
+    const nextDefaultTheme =
+      (nextSource?.default_theme as 'LIGHT' | 'DARK' | 'SYSTEM' | undefined) ?? defaultTheme;
+    const nextEnableSpotlight =
+      nextSource?.enable_spotlight !== undefined ? Boolean(nextSource.enable_spotlight) : enableSpotlight;
+    const nextPreset = nextSource?.theme_preset ?? t.theme_preset ?? themePreset;
+    const rawLight = nextSource && 'logo_light_url' in nextSource ? nextSource.logo_light_url : logoLightUrl;
+    const rawDark = nextSource && 'logo_dark_url' in nextSource ? nextSource.logo_dark_url : logoDarkUrl;
+    const rawFavicon = nextSource && 'favicon_url' in nextSource ? nextSource.favicon_url : faviconUrl;
+    const rawAvatar =
+      nextSource && 'owner_avatar_url' in nextSource ? nextSource.owner_avatar_url : ownerAvatarUrl;
+
     applyBranding({
-      primaryColor,
-      accentColor,
-      spotlightColor,
-      defaultTheme,
-      enableSpotlight,
-      themePreset,
-      logoLightUrl: logoLightUrl.trim() || null,
-      logoDarkUrl: logoDarkUrl.trim() || null,
-      faviconUrl: faviconUrl.trim() || null,
-      ownerAvatarUrl: ownerAvatarUrl.trim() || null,
+      primaryColor: nextPrimary,
+      accentColor: nextAccent,
+      spotlightColor: nextSpotlight,
+      defaultTheme: nextDefaultTheme,
+      enableSpotlight: nextEnableSpotlight,
+      themePreset: nextPreset,
+      logoLightUrl: resolveCustomBrandAssetUrl(rawLight),
+      logoDarkUrl: resolveCustomBrandAssetUrl(rawDark),
+      faviconUrl: resolveCustomBrandAssetUrl(rawFavicon) || PLATFORM_FAVICON,
+      ownerAvatarUrl: resolveCustomBrandAssetUrl(rawAvatar),
       tokens: {
-        surfaceLight,
-        surfaceDark,
-        cardLight,
-        cardDark,
-        borderLight,
-        borderDark,
-        buttonTextColor,
-        cardRadius,
+        surfaceLight: t.surface_light ?? surfaceLight,
+        surfaceDark: t.surface_dark ?? surfaceDark,
+        cardLight: t.card_light ?? cardLight,
+        cardDark: t.card_dark ?? cardDark,
+        borderLight: t.border_light ?? borderLight,
+        borderDark: t.border_dark ?? borderDark,
+        buttonTextColor: t.button_text_color ?? buttonTextColor,
+        cardRadius: t.card_radius ?? cardRadius,
       },
     });
   };
@@ -319,9 +356,9 @@ export default function TenantBrandingSettingsPage() {
           },
         });
         hydrateFromBranding(updated);
-        applyLiveContext();
-        if (andApplyTheme && defaultTheme !== 'SYSTEM') {
-          setTheme(defaultTheme.toLowerCase());
+        applyLiveContext(updated);
+        if (andApplyTheme && (updated.default_theme || defaultTheme) !== 'SYSTEM') {
+          setTheme((updated.default_theme || defaultTheme).toLowerCase());
         }
         await refreshBranding();
         setIsDirty(false);
@@ -347,7 +384,7 @@ export default function TenantBrandingSettingsPage() {
       try {
         const resetRes = await apiFetch<TenantBrandingInfo>('/api/v1/tenant/branding/reset', { method: 'POST' });
         hydrateFromBranding(resetRes);
-        applyLiveContext();
+        applyLiveContext(resetRes);
         await refreshBranding();
         setIsDirty(false);
         setSavedMsg(tr('تمت استعادة الإعدادات الافتراضية للهوية البصرية', 'Reset to default Obsidian Gold preset'));
@@ -810,29 +847,127 @@ export default function TenantBrandingSettingsPage() {
                   {/* Logos & Integrated Uploaders */}
                   <div className="space-y-1.5">
                     <label className={labelCls}>{tr('شعار الوضع الفاتح', 'Light Logo URL / Upload')}</label>
-                    <input dir="ltr" value={logoLightUrl} onChange={(e) => { setLogoLightUrl(e.target.value); setIsDirty(true); }} className={inputCls} />
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        dir="ltr"
+                        value={logoLightUrl}
+                        onChange={(e) => {
+                          setLogoLightUrl(e.target.value);
+                          setPreviewLogoFailed(false);
+                          setIsDirty(true);
+                        }}
+                        className={inputCls}
+                      />
+                      {logoLightUrl.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLogoLightUrl('');
+                            setPreviewLogoFailed(false);
+                            setIsDirty(true);
+                          }}
+                          title={tr('استعادة الافتراضي', 'Clear to default')}
+                          aria-label={tr('مسح شعار الوضع الفاتح', 'Clear light logo')}
+                          className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg border border-slate-300 text-slate-500 hover:border-rose-500/60 hover:text-rose-500 dark:border-slate-700"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="file"
                       accept="image/*"
                       disabled={uploadingField === 'logo_light'}
-                      onChange={(e) => e.target.files?.[0] && uploadAsset(e.target.files[0], 'branding', setLogoLightUrl, 'logo_light')}
+                      onChange={(e) =>
+                        e.target.files?.[0] &&
+                        uploadAsset(
+                          e.target.files[0],
+                          'branding',
+                          (url) => {
+                            setLogoLightUrl(url);
+                            setPreviewLogoFailed(false);
+                          },
+                          'logo_light'
+                        )
+                      }
                       className="block w-full text-[11px] text-slate-500"
                     />
                   </div>
                   <div className="space-y-1.5">
                     <label className={labelCls}>{tr('شعار الوضع الداكن', 'Dark Logo URL / Upload')}</label>
-                    <input dir="ltr" value={logoDarkUrl} onChange={(e) => { setLogoDarkUrl(e.target.value); setIsDirty(true); }} className={inputCls} />
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        dir="ltr"
+                        value={logoDarkUrl}
+                        onChange={(e) => {
+                          setLogoDarkUrl(e.target.value);
+                          setPreviewLogoFailed(false);
+                          setIsDirty(true);
+                        }}
+                        className={inputCls}
+                      />
+                      {logoDarkUrl.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLogoDarkUrl('');
+                            setPreviewLogoFailed(false);
+                            setIsDirty(true);
+                          }}
+                          title={tr('استعادة الافتراضي', 'Clear to default')}
+                          aria-label={tr('مسح شعار الوضع الداكن', 'Clear dark logo')}
+                          className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg border border-slate-300 text-slate-500 hover:border-rose-500/60 hover:text-rose-500 dark:border-slate-700"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="file"
                       accept="image/*"
                       disabled={uploadingField === 'logo_dark'}
-                      onChange={(e) => e.target.files?.[0] && uploadAsset(e.target.files[0], 'branding', setLogoDarkUrl, 'logo_dark')}
+                      onChange={(e) =>
+                        e.target.files?.[0] &&
+                        uploadAsset(
+                          e.target.files[0],
+                          'branding',
+                          (url) => {
+                            setLogoDarkUrl(url);
+                            setPreviewLogoFailed(false);
+                          },
+                          'logo_dark'
+                        )
+                      }
                       className="block w-full text-[11px] text-slate-500"
                     />
                   </div>
                   <div className="space-y-1.5">
                     <label className={labelCls}>{tr('أيقونة التبويب (Favicon)', 'Favicon URL / Upload')}</label>
-                    <input dir="ltr" value={faviconUrl} onChange={(e) => { setFaviconUrl(e.target.value); setIsDirty(true); }} className={inputCls} />
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        dir="ltr"
+                        value={faviconUrl}
+                        onChange={(e) => {
+                          setFaviconUrl(e.target.value);
+                          setIsDirty(true);
+                        }}
+                        className={inputCls}
+                      />
+                      {faviconUrl.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFaviconUrl('');
+                            setIsDirty(true);
+                          }}
+                          title={tr('استعادة أيقونة EventLedger الافتراضية', 'Clear to EventLedger default icon')}
+                          aria-label={tr('مسح أيقونة التبويب', 'Clear favicon')}
+                          className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg border border-slate-300 text-slate-500 hover:border-rose-500/60 hover:text-rose-500 dark:border-slate-700"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="file"
                       accept="image/*"
@@ -912,23 +1047,53 @@ export default function TenantBrandingSettingsPage() {
                     color: defaultTheme === 'LIGHT' ? '#0F172A' : '#F8FAFC',
                   }}
                 >
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-500/20 bg-slate-950/15 px-2.5 py-1.5 text-[11px]">
+                    <div className="flex min-w-0 items-center gap-2">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={
+                          resolveCustomBrandAssetUrl(faviconUrl) ||
+                          resolveCustomBrandAssetUrl(logoLightUrl) ||
+                          resolveCustomBrandAssetUrl(logoDarkUrl) ||
+                          PLATFORM_FAVICON
+                        }
+                        alt="Browser Tab Icon"
+                        className="h-4 w-4 shrink-0 rounded-sm object-contain"
+                      />
+                      <span className="truncate font-semibold">
+                        {heroTitleEn || localizedVenueName(activeVenueName, 'en') || tenantSlug || 'EventLedger'}
+                      </span>
+                    </div>
+                    <span dir="ltr" className="shrink-0 font-mono text-[10px] opacity-65">
+                      {tr('تبويب المتصفح', 'Tab')}
+                    </span>
+                  </div>
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      {(logoDarkUrl || logoLightUrl) ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={defaultTheme === 'LIGHT' ? logoLightUrl || logoDarkUrl : logoDarkUrl || logoLightUrl}
-                          alt="Brand Logo Preview"
-                          className="h-8 w-auto max-w-[100px] rounded object-contain"
-                        />
-                      ) : (
-                        <span
-                          className="flex h-8 w-8 items-center justify-center rounded-lg text-xs font-bold"
-                          style={{ backgroundColor: primaryColor, color: buttonTextColor }}
-                        >
-                          V
-                        </span>
-                      )}
+                      {(() => {
+                        const rawPreviewLogo =
+                          defaultTheme === 'LIGHT' ? logoLightUrl || logoDarkUrl : logoDarkUrl || logoLightUrl;
+                        const resolvedPreviewLogo = resolveCustomBrandAssetUrl(rawPreviewLogo);
+                        if (resolvedPreviewLogo && !previewLogoFailed) {
+                          return (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={resolvedPreviewLogo}
+                              alt="Brand Logo Preview"
+                              onError={() => setPreviewLogoFailed(true)}
+                              className="h-8 w-auto max-w-[100px] rounded object-contain"
+                            />
+                          );
+                        }
+                        return (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={PLATFORM_ICON_PNG}
+                            alt="EventLedger"
+                            className="h-8 w-8 shrink-0 rounded-lg object-contain"
+                          />
+                        );
+                      })()}
                       <span className="text-xs font-bold">{heroTitleEn || tenantSlug || 'Venue Brand'}</span>
                     </div>
                     <span

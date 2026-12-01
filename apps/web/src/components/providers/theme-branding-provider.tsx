@@ -8,7 +8,9 @@ import {
   getExplicitTenantSlugFromLocation,
   getTenantSlug,
   isApexOrLocalPlatformHost,
+  setTenantSlug,
 } from '@/lib/api';
+import { resolveCustomBrandAssetUrl } from '@/lib/media';
 import type { BrandingTokens, PublicTenant } from '@/lib/types';
 
 export interface ThemeTokensState {
@@ -160,7 +162,10 @@ interface TenantBrandingContextValue extends TenantBrandingConfig {
 
 export const PLATFORM_TITLE = 'EventLedger — Venue & Conference Enterprise ERP';
 export const PLATFORM_FAVICON = '/favicon.svg';
+export const PLATFORM_ICON_PNG = '/brand/eventledger-icon-512.png';
+export const PLATFORM_APPLE_ICON = '/brand/apple-touch-icon.png';
 export const PLATFORM_LOGO = '/brand/eventledger-logo.svg';
+export const PLATFORM_LOGO_LIGHT = '/brand/eventledger-logo-light.svg';
 
 function colorToRgbTriplet(rawColor: string, fallback = '212, 175, 55'): string {
   const c = (rawColor || '').trim();
@@ -204,37 +209,71 @@ function cleanTenantTabTitle(venueName: string, slug: string): string {
   return 'EventLedger';
 }
 
-function applyBrowserTitleAndFavicon(title: string, iconHref: string) {
+function inferIconMimeType(iconUrl: string): string {
+  const bare = (iconUrl || '').split(/[?#]/, 1)[0].toLowerCase();
+  if (bare.endsWith('.svg')) return 'image/svg+xml';
+  if (bare.endsWith('.ico')) return 'image/x-icon';
+  if (bare.endsWith('.jpg') || bare.endsWith('.jpeg')) return 'image/jpeg';
+  if (bare.endsWith('.webp')) return 'image/webp';
+  if (bare.endsWith('.gif')) return 'image/gif';
+  return 'image/png';
+}
+
+interface DesiredIconLink {
+  rel: 'icon' | 'shortcut icon' | 'apple-touch-icon';
+  href: string;
+  type: string;
+  sizes?: string;
+}
+
+const PLATFORM_ICON_LINKS: DesiredIconLink[] = [
+  { rel: 'icon', type: 'image/svg+xml', href: PLATFORM_FAVICON },
+  { rel: 'icon', type: 'image/png', sizes: '512x512', href: PLATFORM_ICON_PNG },
+  { rel: 'shortcut icon', type: 'image/png', href: PLATFORM_ICON_PNG },
+  { rel: 'apple-touch-icon', type: 'image/png', sizes: '180x180', href: PLATFORM_APPLE_ICON },
+];
+
+function syncDocumentTitleAndIcons(title: string, customIconUrl: string | null) {
   if (typeof document === 'undefined') return;
   if (document.title !== title) {
     document.title = title;
   }
-  const cleanHref = (iconHref || PLATFORM_FAVICON).trim() || PLATFORM_FAVICON;
-  const iconType = cleanHref.toLowerCase().endsWith('.svg') ? 'image/svg+xml' : 'image/png';
+
+  const desiredLinks: DesiredIconLink[] = customIconUrl
+    ? (() => {
+        const mime = inferIconMimeType(customIconUrl);
+        return [
+          { rel: 'icon', type: mime, href: customIconUrl },
+          { rel: 'shortcut icon', type: mime, href: customIconUrl },
+          { rel: 'apple-touch-icon', type: mime, href: customIconUrl },
+        ];
+      })()
+    : PLATFORM_ICON_LINKS;
+
   const existing = Array.from(
-    document.head.querySelectorAll<HTMLLinkElement>("link[rel*='icon'], link[rel='apple-touch-icon']")
+    document.head.querySelectorAll<HTMLLinkElement>(
+      "link[rel='icon'], link[rel='shortcut icon'], link[rel='apple-touch-icon']"
+    )
   );
-  if (existing.length > 0) {
-    for (const el of existing) {
-      if (el.getAttribute('href') !== cleanHref) el.setAttribute('href', cleanHref);
-      el.setAttribute('type', iconType);
+
+  for (let i = 0; i < desiredLinks.length; i++) {
+    const spec = desiredLinks[i];
+    const el = existing[i] ?? document.createElement('link');
+    if (el.rel !== spec.rel) el.rel = spec.rel;
+    if (el.getAttribute('type') !== spec.type) el.setAttribute('type', spec.type);
+    if (el.getAttribute('href') !== spec.href) el.setAttribute('href', spec.href);
+    if (spec.sizes) {
+      if (el.getAttribute('sizes') !== spec.sizes) el.setAttribute('sizes', spec.sizes);
+    } else {
+      el.removeAttribute('sizes');
+    }
+    if (!el.parentNode) {
+      document.head.appendChild(el);
     }
   }
-  const hasPrimary = existing.some((el) => el.rel.toLowerCase() === 'icon');
-  if (!hasPrimary) {
-    const iconLink = document.createElement('link');
-    iconLink.rel = 'icon';
-    iconLink.type = iconType;
-    iconLink.href = cleanHref;
-    document.head.appendChild(iconLink);
-  }
-  const hasShortcut = existing.some((el) => el.rel.toLowerCase() === 'shortcut icon');
-  if (!hasShortcut) {
-    const scLink = document.createElement('link');
-    scLink.rel = 'shortcut icon';
-    scLink.type = iconType;
-    scLink.href = cleanHref;
-    document.head.appendChild(scLink);
+
+  for (let i = desiredLinks.length; i < existing.length; i++) {
+    existing[i].remove();
   }
 }
 
@@ -251,8 +290,8 @@ export const DEFAULT_BRANDING: TenantBrandingConfig = {
   defaultTheme: 'DARK',
   enableSpotlight: true,
   spotlightColor: 'rgba(212, 175, 55, 0.18)',
-  logoLightUrl: PLATFORM_LOGO,
-  logoDarkUrl: PLATFORM_LOGO,
+  logoLightUrl: null,
+  logoDarkUrl: null,
   faviconUrl: PLATFORM_FAVICON,
   ownerAvatarUrl: null,
   themePreset: 'OBSIDIAN_GOLD',
@@ -315,11 +354,56 @@ function toTokensState(raw?: Partial<BrandingTokens> | null): ThemeTokensState {
 export function ThemeBrandingProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() || '/';
   const [config, setConfig] = useState<TenantBrandingConfig>(DEFAULT_BRANDING);
+  const [mounted, setMounted] = useState(false);
+  const [locationRevision, setLocationRevision] = useState(0);
 
-  const explicitSlug = getExplicitTenantSlugFromLocation(pathname);
-  const tenantSlug = explicitSlug ?? pathname.match(TENANT_PATH_RE)?.[1]?.toLowerCase() ?? null;
-  const isPlatformRoot = !explicitSlug && isApexOrLocalPlatformHost() && PLATFORM_ROOT_RE.test(pathname);
-  const scope: BrandingScope = !isPlatformRoot && Boolean(tenantSlug || config.slug || getTenantSlug()) ? 'TENANT' : 'PLATFORM';
+  useEffect(() => {
+    setMounted(true);
+    const bump = () => setLocationRevision((n) => n + 1);
+    window.addEventListener('popstate', bump);
+    window.addEventListener('el:navchange', bump);
+    window.addEventListener('el:tenant-slug-changed', bump);
+    return () => {
+      window.removeEventListener('popstate', bump);
+      window.removeEventListener('el:navchange', bump);
+      window.removeEventListener('el:tenant-slug-changed', bump);
+    };
+  }, []);
+
+  const effectivePath = useMemo(() => {
+    if (mounted && typeof window !== 'undefined') {
+      const winPath = window.location.pathname || '/';
+      if (/^\/(?:(?:ar|en)\/)?t\/[a-z0-9-]+/i.test(winPath)) {
+        return winPath;
+      }
+    }
+    return pathname;
+  }, [mounted, pathname, locationRevision]);
+
+  const isAdminRouteOrHost = useMemo(() => {
+    if (/^\/(?:(?:ar|en)\/)?admin(?:\/|$)/i.test(effectivePath)) return true;
+    if (!mounted || typeof window === 'undefined') return false;
+    const host = window.location.hostname.split(':')[0].toLowerCase();
+    const rootDomain = (process.env.NEXT_PUBLIC_ROOT_DOMAIN || 'events-ye.services').split(':')[0].toLowerCase();
+    return host === `admin.${rootDomain}` || host.startsWith('admin.');
+  }, [effectivePath, mounted, locationRevision]);
+
+  const explicitSlug = mounted || /^\/(?:(?:ar|en)\/)?t\/([a-z0-9-]+)/i.test(effectivePath)
+    ? getExplicitTenantSlugFromLocation(effectivePath)
+    : null;
+  const tenantSlugFromPath = effectivePath.match(TENANT_PATH_RE)?.[1]?.toLowerCase() ?? null;
+  const resolvedExplicitSlug = explicitSlug ?? tenantSlugFromPath;
+  const isCustomDomainHost =
+    mounted && !isAdminRouteOrHost && !resolvedExplicitSlug && !isApexOrLocalPlatformHost();
+  const isPlatformRoot =
+    isAdminRouteOrHost ||
+    (!resolvedExplicitSlug && !isCustomDomainHost && isApexOrLocalPlatformHost() && PLATFORM_ROOT_RE.test(effectivePath));
+  const storedSlug =
+    mounted && !isPlatformRoot && !resolvedExplicitSlug && !isCustomDomainHost ? getTenantSlug() : null;
+  const scope: BrandingScope =
+    !isPlatformRoot && Boolean(resolvedExplicitSlug || (isCustomDomainHost && config.id) || storedSlug || config.id)
+      ? 'TENANT'
+      : 'PLATFORM';
 
   const loadBranding = useCallback(
     async (signal?: AbortSignal) => {
@@ -328,12 +412,11 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
         return;
       }
       try {
-        const resolvedSlug = tenantSlug || getTenantSlug();
-        if (resolvedSlug) {
+        if (resolvedExplicitSlug) {
           const data = await apiFetch<PublicTenantBySlug>(
-            `/api/v1/public/tenants/${resolvedSlug}`,
+            `/api/v1/public/tenants/${resolvedExplicitSlug}`,
             { skipAuth: true, signal },
-            resolvedSlug
+            resolvedExplicitSlug
           );
           if (signal?.aborted) return;
           const b = data.branding ?? {};
@@ -348,46 +431,77 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
             spotlightColor: b.spotlightColor || DEFAULT_BRANDING.spotlightColor,
             defaultTheme: normalizeTheme(b.defaultTheme),
             enableSpotlight: b.enableSpotlight ?? true,
-            logoLightUrl: b.logoLightUrl ?? null,
-            logoDarkUrl: b.logoDarkUrl ?? null,
-            faviconUrl: b.faviconUrl || PLATFORM_FAVICON,
-            ownerAvatarUrl: b.ownerAvatarUrl ?? null,
+            logoLightUrl: resolveCustomBrandAssetUrl(b.logoLightUrl),
+            logoDarkUrl: resolveCustomBrandAssetUrl(b.logoDarkUrl),
+            faviconUrl: resolveCustomBrandAssetUrl(b.faviconUrl) || PLATFORM_FAVICON,
+            ownerAvatarUrl: resolveCustomBrandAssetUrl(b.ownerAvatarUrl),
             themePreset: b.themePreset || b.tokens?.theme_preset || 'OBSIDIAN_GOLD',
             tokens: toTokensState(b.tokens),
           });
           return;
         }
-        if (isApexOrLocalPlatformHost()) {
-          setConfig(DEFAULT_BRANDING);
+        if (isCustomDomainHost) {
+          const data = await apiFetch<PublicTenant>('/api/v1/public/tenant', { skipAuth: true, signal });
+          if (signal?.aborted) return;
+          if (data.slug) {
+            setTenantSlug(data.slug);
+          }
+          const b = data.branding;
+          setConfig({
+            id: data.id,
+            venueName: data.name,
+            slug: data.slug,
+            currency: data.currency,
+            taxRate: data.tax_rate,
+            primaryColor: b.primary_color || DEFAULT_BRANDING.primaryColor,
+            accentColor: b.accent_color || DEFAULT_BRANDING.accentColor,
+            spotlightColor: b.spotlight_color || DEFAULT_BRANDING.spotlightColor,
+            defaultTheme: normalizeTheme(b.default_theme),
+            enableSpotlight: b.enable_spotlight,
+            logoLightUrl: resolveCustomBrandAssetUrl(b.logo_light_url),
+            logoDarkUrl: resolveCustomBrandAssetUrl(b.logo_dark_url),
+            faviconUrl: resolveCustomBrandAssetUrl(b.favicon_url) || PLATFORM_FAVICON,
+            ownerAvatarUrl: resolveCustomBrandAssetUrl(b.owner_avatar_url),
+            themePreset: b.theme_preset || b.tokens?.theme_preset || 'OBSIDIAN_GOLD',
+            tokens: toTokensState(b.tokens),
+          });
           return;
         }
-        const data = await apiFetch<PublicTenant>('/api/v1/public/tenant', { skipAuth: true, signal });
-        if (signal?.aborted) return;
-        const b = data.branding;
-        setConfig({
-          id: data.id,
-          venueName: data.name,
-          slug: data.slug,
-          currency: data.currency,
-          taxRate: data.tax_rate,
-          primaryColor: b.primary_color || DEFAULT_BRANDING.primaryColor,
-          accentColor: b.accent_color || DEFAULT_BRANDING.accentColor,
-          spotlightColor: b.spotlight_color || DEFAULT_BRANDING.spotlightColor,
-          defaultTheme: normalizeTheme(b.default_theme),
-          enableSpotlight: b.enable_spotlight,
-          logoLightUrl: b.logo_light_url,
-          logoDarkUrl: b.logo_dark_url,
-          faviconUrl: b.favicon_url || PLATFORM_FAVICON,
-          ownerAvatarUrl: b.owner_avatar_url ?? null,
-          themePreset: b.theme_preset || b.tokens?.theme_preset || 'OBSIDIAN_GOLD',
-          tokens: toTokensState(b.tokens),
-        });
+        if (storedSlug) {
+          const data = await apiFetch<PublicTenantBySlug>(
+            `/api/v1/public/tenants/${storedSlug}`,
+            { skipAuth: true, signal },
+            storedSlug
+          );
+          if (signal?.aborted) return;
+          const b = data.branding ?? {};
+          setConfig({
+            id: data.id,
+            venueName: data.name,
+            slug: data.slug,
+            currency: data.currency,
+            taxRate: data.tax_rate,
+            primaryColor: b.primaryColor || DEFAULT_BRANDING.primaryColor,
+            accentColor: b.accentColor || DEFAULT_BRANDING.accentColor,
+            spotlightColor: b.spotlightColor || DEFAULT_BRANDING.spotlightColor,
+            defaultTheme: normalizeTheme(b.defaultTheme),
+            enableSpotlight: b.enableSpotlight ?? true,
+            logoLightUrl: resolveCustomBrandAssetUrl(b.logoLightUrl),
+            logoDarkUrl: resolveCustomBrandAssetUrl(b.logoDarkUrl),
+            faviconUrl: resolveCustomBrandAssetUrl(b.faviconUrl) || PLATFORM_FAVICON,
+            ownerAvatarUrl: resolveCustomBrandAssetUrl(b.ownerAvatarUrl),
+            themePreset: b.themePreset || b.tokens?.theme_preset || 'OBSIDIAN_GOLD',
+            tokens: toTokensState(b.tokens),
+          });
+          return;
+        }
+        setConfig(DEFAULT_BRANDING);
       } catch {
         if (signal?.aborted) return;
         setConfig(DEFAULT_BRANDING);
       }
     },
-    [isPlatformRoot, tenantSlug]
+    [isCustomDomainHost, isPlatformRoot, resolvedExplicitSlug, storedSlug]
   );
 
   const refreshBranding = useCallback(async () => {
@@ -398,11 +512,22 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
     setConfig((prev) => ({
       ...prev,
       ...next,
+      logoLightUrl:
+        next.logoLightUrl !== undefined ? resolveCustomBrandAssetUrl(next.logoLightUrl) : prev.logoLightUrl,
+      logoDarkUrl:
+        next.logoDarkUrl !== undefined ? resolveCustomBrandAssetUrl(next.logoDarkUrl) : prev.logoDarkUrl,
+      faviconUrl:
+        next.faviconUrl !== undefined
+          ? resolveCustomBrandAssetUrl(next.faviconUrl) || PLATFORM_FAVICON
+          : prev.faviconUrl,
+      ownerAvatarUrl:
+        next.ownerAvatarUrl !== undefined ? resolveCustomBrandAssetUrl(next.ownerAvatarUrl) : prev.ownerAvatarUrl,
       tokens: next.tokens ? { ...prev.tokens, ...next.tokens } : prev.tokens,
     }));
   }, []);
 
   useEffect(() => {
+    if (!mounted) return;
     if (isPlatformRoot) {
       setConfig(DEFAULT_BRANDING);
       return;
@@ -410,7 +535,7 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
     const ctrl = new AbortController();
     loadBranding(ctrl.signal);
     return () => ctrl.abort();
-  }, [isPlatformRoot, loadBranding, pathname]);
+  }, [effectivePath, isPlatformRoot, loadBranding, mounted]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -429,12 +554,16 @@ export function ThemeBrandingProvider({ children }: { children: React.ReactNode 
 
     const isTenantBrand = scope === 'TENANT' && Boolean(config.id);
     const targetTitle = isTenantBrand ? cleanTenantTabTitle(config.venueName, config.slug) : PLATFORM_TITLE;
-    const targetFavicon = isTenantBrand ? config.faviconUrl || PLATFORM_FAVICON : PLATFORM_FAVICON;
+    const customTenantIcon = isTenantBrand
+      ? resolveCustomBrandAssetUrl(config.faviconUrl) ||
+        resolveCustomBrandAssetUrl(config.logoLightUrl) ||
+        resolveCustomBrandAssetUrl(config.logoDarkUrl)
+      : null;
 
-    applyBrowserTitleAndFavicon(targetTitle, targetFavicon);
-    const tId = window.setTimeout(() => applyBrowserTitleAndFavicon(targetTitle, targetFavicon), 60);
+    syncDocumentTitleAndIcons(targetTitle, customTenantIcon);
+    const tId = window.setTimeout(() => syncDocumentTitleAndIcons(targetTitle, customTenantIcon), 60);
     return () => window.clearTimeout(tId);
-  }, [config, pathname, scope]);
+  }, [config, effectivePath, scope]);
 
   const value = useMemo<TenantBrandingContextValue>(
     () => ({ ...config, scope, refreshBranding, applyBranding }),

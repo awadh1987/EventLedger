@@ -289,23 +289,30 @@ async def update_profile_and_brand_media(
         branding = TenantBranding(id=uuid.uuid4(), tenant_id=tenant.id)
         db.add(branding)
 
-    if payload.logo_light_url is not None:
-        branding.logo_light_url = payload.logo_light_url
-    if payload.logo_dark_url is not None:
-        branding.logo_dark_url = payload.logo_dark_url
-    if payload.favicon_url is not None:
-        branding.favicon_url = payload.favicon_url
+    fields_set = payload.model_fields_set
+    def _norm(v: str | None) -> str | None:
+        if isinstance(v, str):
+            return v.strip() or None
+        return v
+
+    if "logo_light_url" in fields_set:
+        branding.logo_light_url = _norm(payload.logo_light_url)
+    if "logo_dark_url" in fields_set:
+        branding.logo_dark_url = _norm(payload.logo_dark_url)
+    if "favicon_url" in fields_set:
+        branding.favicon_url = _norm(payload.favicon_url)
 
     settings = dict(tenant.settings or {})
     profile_media = dict(settings.get("profile_media") or {})
-    if payload.avatar_url is not None:
-        profile_media["owner_avatar_url"] = payload.avatar_url
+    if "avatar_url" in fields_set:
+        av = _norm(payload.avatar_url)
+        profile_media["owner_avatar_url"] = av
         if hasattr(auth.user, "avatar_url"):
-            auth.user.avatar_url = payload.avatar_url
-    if payload.logo_light_url is not None:
-        profile_media["logo_light_url"] = payload.logo_light_url
-    if payload.logo_dark_url is not None:
-        profile_media["logo_dark_url"] = payload.logo_dark_url
+            auth.user.avatar_url = av
+    if "logo_light_url" in fields_set:
+        profile_media["logo_light_url"] = branding.logo_light_url
+    if "logo_dark_url" in fields_set:
+        profile_media["logo_dark_url"] = branding.logo_dark_url
     settings["profile_media"] = profile_media
     tenant.settings = settings
 

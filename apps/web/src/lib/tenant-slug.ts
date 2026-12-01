@@ -16,10 +16,15 @@ export function resolveTenantSlug(fallbackSlug = 'qasralomara'): string {
     host !== ROOT_DOMAIN &&
     host !== `www.${ROOT_DOMAIN}` &&
     host !== `admin.${ROOT_DOMAIN}` &&
+    host !== `api.${ROOT_DOMAIN}` &&
     host.endsWith(`.${ROOT_DOMAIN}`)
   ) {
-    const subSlug = host.replace(`.${ROOT_DOMAIN}`, '');
+    const subSlug = host.slice(0, -(ROOT_DOMAIN.length + 1));
     if (subSlug) return subSlug;
+  }
+  if (host.endsWith('.localhost')) {
+    const subSlug = host.slice(0, -'.localhost'.length);
+    if (subSlug && !['tauri', 'www', 'admin', 'api'].includes(subSlug)) return subSlug;
   }
 
   const saved = window.localStorage.getItem('el_tenant_slug') || window.localStorage.getItem('eventledger_tenant_slug');
