@@ -1,7 +1,7 @@
 {
   "product": "EventLedger",
   "version": "3.0.0",
-  "built_at": "2026-12-01T03:24:15+00:00",
+  "built_at": "2026-12-01T04:34:52+00:00",
   "artifacts": {
     "windows": {
       "platform": "windows",
@@ -9,13 +9,13 @@
       "version": "3.0.0",
       "format": "NSIS x64 Installer / Tauri v2 (.exe)",
       "identifier": "services.eventsye.eventledger",
-      "size_bytes": 5709415,
-      "sha256": "542c8a5b28b615ed15c692605bad3c8ffa1ad0c35acc63b3689cda68543fdec3",
+      "size_bytes": 5709907,
+      "sha256": "856978c38dc72c2909cd031da1ccab4187fd8be47df9eeea51d54c01ef86f300",
       "url": "/releases/EventLedger-Setup-3.0.0-x64.exe",
       "download_url": "/api/v1/public/releases/download/windows",
-      "built_at": "2026-12-01T03:24:15+00:00",
+      "built_at": "2026-12-01T04:34:52+00:00",
       "packaging_note": "Tauri v2 NSIS x64 installer using system WebView2.",
-      "updated_at": "2026-12-01T03:24:15+00:00"
+      "updated_at": "2026-12-01T04:34:52+00:00"
     },
     "android": {
       "platform": "android",
@@ -25,12 +25,12 @@
       "identifier": "cloud.eventledger.mobile",
       "signed_with": "apksigner-v1-v2-v3",
       "size_bytes": 17261648,
-      "sha256": "8b47a906bae9ccebd479a660aa34647d31fa510a33a2d34afa3ed31012a18bcd",
+      "sha256": "dfddd703cb9cbd30755f3f3f96bcbd893a5c8c3f0d92b7bd3c32ad9693a0edb0",
       "url": "/releases/EventLedger-Mobile-3.0.0.apk",
       "download_url": "/api/v1/public/releases/download/android",
-      "built_at": "2026-12-01T03:24:15+00:00",
+      "built_at": "2026-12-01T04:34:52+00:00",
       "packaging_note": "Zipaligned and signed Capacitor release APK with ML Kit scanner.",
-      "updated_at": "2026-12-01T03:24:15+00:00"
+      "updated_at": "2026-12-01T04:34:52+00:00"
     },
     "android_aab": {
       "platform": "android_aab",
@@ -39,28 +39,28 @@
       "format": "Capacitor Signed Android App Bundle (.aab)",
       "identifier": "cloud.eventledger.mobile",
       "signed_with": "jarsigner-SHA256withRSA",
-      "size_bytes": 16734480,
-      "sha256": "73c37a77fba1b198f5f725e7681ae8f58a7501234db41385a6e145edcc577ad5",
+      "size_bytes": 16736020,
+      "sha256": "55e03abfa16ccc158f2e62cd5277f22433ce8b37be63ce7b179d30fcf8cc5bf5",
       "url": "/releases/EventLedger-Mobile-3.0.0.aab",
       "download_url": "/api/v1/public/releases/download/android_aab",
-      "built_at": "2026-12-01T03:24:15+00:00",
+      "built_at": "2026-12-01T04:34:52+00:00",
       "packaging_note": "Signed Google Play Android App Bundle (.aab) built with Gradle 8.2.1 / AGP 8.2.1.",
-      "updated_at": "2026-12-01T03:24:15+00:00"
+      "updated_at": "2026-12-01T04:34:52+00:00"
     }
   },
   "windows": {
     "filename": "EventLedger-Setup-3.0.0-x64.exe",
     "url": "/releases/EventLedger-Setup-3.0.0-x64.exe",
-    "sha256": "542c8a5b28b615ed15c692605bad3c8ffa1ad0c35acc63b3689cda68543fdec3",
-    "size_bytes": 5709415,
-    "updated_at": "2026-12-01T03:24:15+00:00"
+    "sha256": "856978c38dc72c2909cd031da1ccab4187fd8be47df9eeea51d54c01ef86f300",
+    "size_bytes": 5709907,
+    "updated_at": "2026-12-01T04:34:52+00:00"
   },
   "android": {
     "filename": "EventLedger-Mobile-3.0.0.apk",
     "url": "/releases/EventLedger-Mobile-3.0.0.apk",
-    "sha256": "8b47a906bae9ccebd479a660aa34647d31fa510a33a2d34afa3ed31012a18bcd",
+    "sha256": "dfddd703cb9cbd30755f3f3f96bcbd893a5c8c3f0d92b7bd3c32ad9693a0edb0",
     "size_bytes": 17261648,
-    "updated_at": "2026-12-01T03:24:15+00:00"
+    "updated_at": "2026-12-01T04:34:52+00:00"
   },
-  "updated_at": "2026-12-01T03:24:15+00:00"
+  "updated_at": "2026-12-01T04:34:52+00:00"
 }
