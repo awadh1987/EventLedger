@@ -61,6 +61,7 @@ export default function SaasMarketingLandingPage() {
 
   const [tenants, setTenants] = useState<PublicDirectoryTenant[]>([]);
   const [tenantsLoading, setTenantsLoading] = useState(true);
+  const [venueSearchQuery, setVenueSearchQuery] = useState("");
   const [landingScheduleTab, setLandingScheduleTab] = useState<'CALENDAR' | 'AGENDA'>('CALENDAR');
 
   const [verifyCode, setVerifyCode] = useState('');
@@ -451,9 +452,17 @@ export default function SaasMarketingLandingPage() {
             <SpotlightCard>
               <p className="text-sm text-slate-500">{tr('لا توجد منشآت مسجلة حالياً.', 'No active venues registered yet.')}</p>
             </SpotlightCard>
-          ) : (
-            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
-              {tenants.map((t) => {
+          ) : (<div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
+              {tenants.filter((t) => {
+                const q = venueSearchQuery.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  String(t.name || "").toLowerCase().includes(q) ||
+                  String(t.slug || "").toLowerCase().includes(q) ||
+                  String(t.city_ar || "").toLowerCase().includes(q) ||
+                  String(t.city_en || "").toLowerCase().includes(q)
+                );
+              }).map((t) => {
                 const tagline = isRtl ? t.branding.heroTaglineAr : t.branding.heroTaglineEn;
                 return (
                   <Link key={t.id} href={tenantPath(locale, t.slug, '/venue')} className="group block">

@@ -267,6 +267,7 @@ class UpdateStorefrontBody(BaseModel):
     socialLinks: Optional[dict[str, str]] = None
     hall_media: Optional[dict[str, HallMediaBody]] = None
     offers: Optional[list[StorefrontOfferBody]] = None
+    showOnHomepage: Optional[bool] = Field(default=None)
 
     @field_validator("contactPhone", "whatsappNumber")
     @classmethod
@@ -331,6 +332,7 @@ async def update_erp_storefront_settings(
         "addressAr",
         "addressEn",
         "socialLinks",
+        "showOnHomepage",
     ):
         val = getattr(body, k)
         if val is not None:

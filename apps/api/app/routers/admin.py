@@ -1,3 +1,4 @@
+import random
 import csv
 import io
 import re
@@ -7,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
@@ -95,12 +96,17 @@ class ResetOwnerPasswordBody(BaseModel):
 
 
 @router.get("/public/tenants")
-async def list_public_tenants(db: AsyncSession = Depends(get_db)):
+async def list_public_tenants(response: Response, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     tenants = (
-        await db.execute(select(Tenant).where(Tenant.is_active == True).order_by(Tenant.name))  # noqa: E712
+        await db.execute(select(Tenant).where(Tenant.is_active == True))  # noqa: E712
     ).scalars().all()
     items = []
     for t in tenants:
+        t_settings = t.settings if isinstance(t.settings, dict) else {}
+        s_meta = t_settings.get("storefront_meta") if isinstance(t_settings.get("storefront_meta"), dict) else {}
+        if s_meta.get("showOnHomepage") is False:
+            continue
         branding = (
             await db.execute(select(TenantBranding).where(TenantBranding.tenant_id == t.id))
         ).scalar_one_or_none()
@@ -134,6 +140,7 @@ async def list_public_tenants(db: AsyncSession = Depends(get_db)):
                 },
             }
         )
+    random.SystemRandom().shuffle(items)
     return {"tenants": items}
 
 

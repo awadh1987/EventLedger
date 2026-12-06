@@ -324,6 +324,17 @@ const STATUS_CLASS: Record<DayStatus, string> = {
 /* Component                                                           */
 /* ------------------------------------------------------------------ */
 
+function shuffleBookingItems<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const arr = new Uint32Array(1);
+    crypto.getRandomValues(arr);
+    const j = arr[0] % (i + 1);
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
 export default function ThreeMonthBookingEngine({
   mode,
   locale,
@@ -461,7 +472,7 @@ export default function ThreeMonthBookingEngine({
   const [allVenues, setAllVenues] = useState<CalTenant[]>([]);
   useEffect(() => {
     if (!calendar) return;
-    if (venueSlug === 'ALL' || allVenues.length === 0) setAllVenues(calendar.tenants);
+    if (venueSlug === 'ALL' || allVenues.length === 0) setAllVenues(shuffleBookingItems(calendar.tenants));
   }, [calendar, venueSlug, allVenues.length]);
 
   const tenants = calendar?.tenants ?? [];
@@ -471,8 +482,10 @@ export default function ThreeMonthBookingEngine({
   );
   const visibleHalls = useMemo(
     () =>
-      visibleTenants.flatMap((tn) =>
-        tn.halls.filter((h) => hallFilter === 'ALL' || h.id === hallFilter).map((h) => ({ tenant: tn, hall: h }))
+      shuffleBookingItems(
+        visibleTenants.flatMap((tn) =>
+          tn.halls.filter((h) => hallFilter === 'ALL' || h.id === hallFilter).map((h) => ({ tenant: tn, hall: h }))
+        )
       ),
     [visibleTenants, hallFilter]
   );
@@ -1260,7 +1273,10 @@ export default function ThreeMonthBookingEngine({
     : venueSlug === 'ALL'
       ? undefined
       : tenants.find((x) => x.slug === venueSlug);
-  const hallChoices = venueForHalls ? venueForHalls.halls : visibleTenants.flatMap((x) => x.halls);
+  const hallChoices = useMemo(
+    () => shuffleBookingItems(venueForHalls ? venueForHalls.halls : visibleTenants.flatMap((x) => x.halls)),
+    [venueForHalls, visibleTenants, calendar]
+  );
 
   const renderMonth = (m: Date) => {
     const first = new Date(m.getFullYear(), m.getMonth(), 1);

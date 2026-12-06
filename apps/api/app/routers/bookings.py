@@ -1,3 +1,5 @@
+import random
+import random
 import enum
 import logging
 import secrets
@@ -247,6 +249,7 @@ async def _compute_addons(
 
 @router.get("/public/halls/availability")
 async def get_public_availability_and_calendar(
+    response: Response,
     request: Request,
     hall_id: Optional[uuid.UUID] = Query(default=None),
     hall_ids: Optional[str] = Query(default=None),
@@ -338,6 +341,14 @@ async def get_public_availability_and_calendar(
     quote["merged_hall_addon"] = float(merged_hall_addon)
     quote["additional_halls"] = additional_halls
 
+    if isinstance(avail, dict):
+        for k in ("tenants", "venues", "halls"):
+            if isinstance(avail.get(k), list):
+                random.SystemRandom().shuffle(avail[k])
+            if k == "tenants" and isinstance(avail.get("tenants"), list):
+                for tn in avail["tenants"]:
+                    if isinstance(tn, dict) and isinstance(tn.get("halls"), list):
+                        random.SystemRandom().shuffle(tn["halls"])
     return {"availability": avail, "quote": quote, "occupied_slots": calendar_blocks}
 
 
@@ -1087,7 +1098,16 @@ async def get_three_month_calendar(
             raise HTTPException(status_code=404, detail="Venue workspace not found or inactive")
         tenants = [resolved]
     else:
-        tenants = (await db.execute(select(Tenant).where(Tenant.is_active == True).order_by(Tenant.name))).scalars().all()  # noqa: E712
+        raw_tenants = (await db.execute(select(Tenant).where(Tenant.is_active == True).order_by(Tenant.name))).scalars().all()  # noqa: E712
+        tenants = []
+        for t in raw_tenants:
+            t_settings = t.settings if isinstance(t.settings, dict) else {}
+            meta = t_settings.get("storefront_meta") if isinstance(t_settings.get("storefront_meta"), dict) else {}
+            if meta.get("showOnHomepage") is False:
+                continue
+            if getattr(t, "show_on_homepage", None) is False:
+                continue
+            tenants.append(t)
     tenant_ids = [t.id for t in tenants]
 
     all_tenant_halls, halls, brandings, rules, events = [], [], {}, [], []

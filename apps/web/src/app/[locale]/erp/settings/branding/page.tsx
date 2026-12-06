@@ -140,6 +140,7 @@ export default function TenantBrandingSettingsPage() {
   const [heroSubtitleAr, setHeroSubtitleAr] = useState('');
   const [heroSubtitleEn, setHeroSubtitleEn] = useState('');
   const [heroBannerUrl, setHeroBannerUrl] = useState('');
+  const [showOnHomepage, setShowOnHomepage] = useState(true);
   const [heroVideoUrl, setHeroVideoUrl] = useState('');
   const [contactPhone, setContactPhone] = useState('');
   const [whatsappNumber, setWhatsappNumber] = useState('');
@@ -210,6 +211,7 @@ export default function TenantBrandingSettingsPage() {
           setHeroSubtitleAr(String(m.heroSubtitleAr || ''));
           setHeroSubtitleEn(String(m.heroSubtitleEn || ''));
           setHeroBannerUrl(String(m.heroBannerUrl || ''));
+          setShowOnHomepage(m.showOnHomepage !== false);
           setHeroVideoUrl(String(m.heroVideoUrl || ''));
           setContactPhone(String(m.contactPhone || ''));
           setWhatsappNumber(String(m.whatsappNumber || ''));
@@ -513,6 +515,7 @@ export default function TenantBrandingSettingsPage() {
           heroSubtitleAr: heroSubtitleAr.trim() || null,
           heroSubtitleEn: heroSubtitleEn.trim() || null,
           heroBannerUrl: heroBannerUrl.trim() || null,
+          showOnHomepage,
           heroVideoUrl: heroVideoUrl.trim() || null,
           contactPhone: contactPhone.trim() || null,
           whatsappNumber: whatsappNumber.trim() || null,
@@ -1327,7 +1330,7 @@ export default function TenantBrandingSettingsPage() {
 
         {activeTab === 'GPS_LOCATION' && (
           <SpotlightCard className="space-y-4 text-start">
-            <div className="flex items-center gap-2 font-bold">
+<div className="flex items-center gap-2 font-bold">
               <MapPin className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
               <span>{tr('موقع المنشأة وإحداثيات خرائط جوجل (GPS)', 'Venue Location & Google Maps Pin')}</span>
             </div>
@@ -1359,7 +1362,37 @@ export default function TenantBrandingSettingsPage() {
         )}
 
         {activeTab === 'PUBLIC_AGENDA' && (
-          <PublicAgendaControlPanel locale={locale} />
+          <div className="space-y-4">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 text-xs">
+              <label className="flex flex-1 items-center gap-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={showOnHomepage}
+                  onChange={(e) => {
+                    const nextVal = e.target.checked;
+                    isDirtyRef.current = true;
+                    setShowOnHomepage(nextVal);
+                    setIsDirty(true);
+                  }}
+                  className="h-4 w-4 accent-amber-500 rounded"
+                />
+                <span className="font-bold">
+                  {isRtl
+                    ? 'إظهار المنشأة في دليل الصفحة الرئيسية للمنصة (ترتيب عشوائي)'
+                    : 'Show Organization on Platform Homepage Directory (Randomized Order)'}
+                </span>
+              </label>
+              <button
+                type="button"
+                disabled={isBusy('save-storefront')}
+                onClick={() => handleSaveStorefront()}
+                className="min-h-[36px] rounded-xl bg-[var(--brand-primary,#D4AF37)] px-4 py-1.5 text-xs font-bold text-slate-950 disabled:opacity-50"
+              >
+                {tr('حفظ إعدادات الظهور', 'Save Visibility')}
+              </button>
+            </div>
+            <PublicAgendaControlPanel locale={locale} />
+          </div>
         )}
       </main>
       <ConfirmActionModal
