@@ -819,6 +819,23 @@ export default function SaasOwnerPortalPage() {
                 'Automatically provisions your subdomain, default double-entry Chart of Accounts, AccountingConfig, and OWNER account.'
               )}
             </p>
+            <div
+              data-testid="trial-30d-banner"
+              className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 space-y-1"
+            >
+              <p className="font-bold">
+                {tr(
+                  'فترة تجريبية مجانية لمدة شهر واحد (30 يوماً)',
+                  '1-Month (30-Day) Free Trial Included'
+                )}
+              </p>
+              <p className="text-[11px] opacity-90">
+                {tr(
+                  'يبدأ حساب الصالة بتجربة مجانية 30 يوماً؛ وعند انتهاء المدة دون سداد يُعلّق الحساب مؤقتاً (SUSPENDED) حتى تأكيد الدفع.',
+                  'Includes a 30-day free trial; if unpaid after 30 days, access pauses (SUSPENDED) until payment is confirmed.'
+                )}
+              </p>
+            </div>
             <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300">
               <div className="flex items-center gap-2">
                 <Building2 className="h-4 w-4 shrink-0 text-amber-500" />

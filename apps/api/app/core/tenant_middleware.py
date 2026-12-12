@@ -1,13 +1,28 @@
+from datetime import datetime
 from fastapi import Request
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.models.tenant import Tenant
+from app.models.tenant import SubscriptionStatus, Tenant
 
 ROOT_DOMAIN = settings.ROOT_DOMAIN.split(":")[0].lower()
+TRIAL_EXPIRED_CODE = "TRIAL_EXPIRED_PAYMENT_REQUIRED"
+EXEMPT_PATHS = (
+    "/api/health",
+    "/health",
+    "/api/v1/auth",
+    "/api/v1/public",
+    "/api/v1/billing",
+    "/api/v1/subscriptions",
+    "/api/v1/payments",
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+)
 
 
 async def resolve_active_tenant_by_slug(db: AsyncSession, raw_slug: str) -> Tenant | None:
@@ -15,7 +30,15 @@ async def resolve_active_tenant_by_slug(db: AsyncSession, raw_slug: str) -> Tena
     if not clean or clean == "tenant":
         return None
     res = await db.execute(select(Tenant).where(Tenant.slug == clean, Tenant.is_active == True))  # noqa: E712
-    return res.scalar_one_or_none()
+    tenant = res.scalar_one_or_none()
+    if tenant and tenant.subscription_status == SubscriptionStatus.TRIAL and tenant.trial_ends_at:
+        now = datetime.utcnow()
+        if now >= tenant.trial_ends_at:
+            tenant.subscription_status = SubscriptionStatus.SUSPENDED
+            tenant.suspended_at = tenant.suspended_at or now
+            tenant.suspension_reason = tenant.suspension_reason or TRIAL_EXPIRED_CODE
+            await db.commit()
+    return tenant
 
 
 class TenantResolverMiddleware(BaseHTTPMiddleware):
@@ -60,7 +83,27 @@ class TenantResolverMiddleware(BaseHTTPMiddleware):
                     tenant = res.scalar_one_or_none()
 
             if tenant:
+                if tenant.subscription_status == SubscriptionStatus.TRIAL and tenant.trial_ends_at:
+                    now = datetime.utcnow()
+                    if now >= tenant.trial_ends_at:
+                        tenant.subscription_status = SubscriptionStatus.SUSPENDED
+                        tenant.suspended_at = tenant.suspended_at or now
+                        tenant.suspension_reason = tenant.suspension_reason or TRIAL_EXPIRED_CODE
+                        await db.commit()
                 request.state.tenant = tenant
                 request.state.tenant_mode = "TENANT_WORKSPACE"
+
+        path = request.url.path or ""
+        if request.state.tenant is not None and request.state.tenant.subscription_status == SubscriptionStatus.SUSPENDED:
+            if not any(path.startswith(prefix) for prefix in EXEMPT_PATHS):
+                return JSONResponse(
+                    status_code=402,
+                    content={
+                        "detail": {
+                            "code": TRIAL_EXPIRED_CODE,
+                            "message": "30-day free trial has expired. Please select a plan and complete payment to reactivate.",
+                        }
+                    },
+                )
 
         return await call_next(request)

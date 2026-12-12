@@ -50,7 +50,12 @@ class Tenant(UUIDPkMixin, Base):
     subscription_status: Mapped[SubscriptionStatus] = mapped_column(
         Enum(SubscriptionStatus), default=SubscriptionStatus.ACTIVE
     )
+    trial_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     trial_ends_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    trial_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    selected_plan: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    suspended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    suspension_reason: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     max_halls: Mapped[int] = mapped_column(Integer, default=1)
     max_staff_users: Mapped[int] = mapped_column(Integer, default=5)
     max_monthly_bookings: Mapped[int] = mapped_column(Integer, default=50)

@@ -20,7 +20,7 @@ from app.core.validators import (
 )
 from app.models.accounting import AccountingConfig, AccountType, ChartOfAccount, default_normal_balance
 from app.models.base import utcnow
-from app.models.tenant import PlatformInvoice, RecordLifecycle, SubscriptionTier, SystemLookup, Tenant, TenantBranding
+from app.models.tenant import PlatformInvoice, RecordLifecycle, SubscriptionStatus, SubscriptionTier, SystemLookup, Tenant, TenantBranding
 from app.models.users import StaffProfile, StaffRole, User, UserType
 from app.models.venue import CateringMenuItem, Hall, InventoryItem, PricingRule
 from app.services.accounting_service import DoubleEntryService
@@ -332,6 +332,13 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
         currency=payload.currency,
         billing_currency=bill_curr,
         subscription_tier=payload.subscription_tier,
+        selected_plan=payload.subscription_tier.value,
+        subscription_status=SubscriptionStatus.TRIAL,
+        trial_started_at=utcnow(),
+        trial_ends_at=utcnow() + timedelta(days=30),
+        trial_used_at=utcnow(),
+        suspended_at=None,
+        suspension_reason=None,
         public_agenda_enabled=True,
         public_agenda_requires_approval=True,
         settings={
