@@ -140,6 +140,9 @@ export default function SaasOwnerPortalPage() {
     owner_password: '',
     currency: 'YER',
     subscription_tier: 'PRO' as SubscriptionTier,
+    registration_mode: 'trial_30d' as 'trial_30d' | 'paid_permanent',
+    billing_cycle: 'monthly' as 'monthly' | 'yearly',
+    default_currency: 'YER' as 'YER' | 'SAR' | 'USD',
     selected_platform_payment_method: '',
     payment_transfer_reference: '',
   });
@@ -177,6 +180,19 @@ export default function SaasOwnerPortalPage() {
   useAutoDismiss(statusMsg, () => setStatusMsg(null), 4000);
 
   const rate = CURRENCY_RATES[displayCurrency];
+
+  const calculatedPermanentFee = React.useMemo(() => {
+    const liveMatch = livePlans.find((p) => p.tier === regForm.subscription_tier);
+    const tierDef = TIERS.find((t) => t.code === regForm.subscription_tier) || TIERS[1];
+    const billCur = regForm.default_currency;
+    let monthlyAmt: number;
+    if (liveMatch?.prices && typeof liveMatch.prices[billCur] === 'number') {
+      monthlyAmt = Number(liveMatch.prices[billCur]);
+    } else {
+      monthlyAmt = Math.round(tierDef.baseUsd * CURRENCY_RATES[billCur].mult);
+    }
+    return regForm.billing_cycle === 'yearly' ? monthlyAmt * 10 : monthlyAmt;
+  }, [livePlans, regForm.subscription_tier, regForm.default_currency, regForm.billing_cycle]);
 
   useEffect(() => {
     let alive = true;
@@ -279,6 +295,12 @@ export default function SaasOwnerPortalPage() {
     setRegBusy(true);
     setRegError(null);
     try {
+      const isPaid = regForm.registration_mode === 'paid_permanent';
+      const tierMap: Record<SubscriptionTier, string> = {
+        BASIC: 'starter',
+        PRO: 'pro',
+        ENTERPRISE: 'enterprise',
+      };
       const res = await apiFetch<{ slug: string; access_token: string; user: AuthUser }>(
         '/api/v1/public/tenants/register',
         {
@@ -292,9 +314,16 @@ export default function SaasOwnerPortalPage() {
             slug: cleanSlug,
             owner_email: regForm.owner_email.trim() || null,
             preferred_lang: locale,
-            billing_currency: displayCurrency,
-            selected_platform_payment_method: regForm.selected_platform_payment_method || null,
-            payment_transfer_reference: regForm.payment_transfer_reference.trim() || null,
+            registration_mode: regForm.registration_mode,
+            plan_tier: tierMap[regForm.subscription_tier] || 'pro',
+            billing_cycle: isPaid ? regForm.billing_cycle : 'monthly',
+            default_currency: isPaid ? regForm.default_currency : regForm.currency === 'AED' ? 'USD' : regForm.currency,
+            billing_currency: isPaid ? regForm.default_currency : displayCurrency,
+            payment_method: isPaid ? regForm.selected_platform_payment_method || 'kuraimi' : null,
+            selected_platform_payment_method: isPaid ? regForm.selected_platform_payment_method || 'KURAIMI' : null,
+            payment_reference: isPaid ? regForm.payment_transfer_reference.trim() || null : null,
+            payment_transfer_reference: isPaid ? regForm.payment_transfer_reference.trim() || null : null,
+            ...(isPaid ? { payment_amount: calculatedPermanentFee } : {}),
           },
         }
       );
@@ -824,16 +853,26 @@ export default function SaasOwnerPortalPage() {
               className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 space-y-1"
             >
               <p className="font-bold">
-                {tr(
-                  'فترة تجريبية مجانية لمدة شهر واحد (30 يوماً)',
-                  '1-Month (30-Day) Free Trial Included'
-                )}
+                {regForm.registration_mode === 'paid_permanent'
+                  ? tr(
+                      'اشتراك دائم ودفع مباشر — تفعيل فوري بدون انتهاء تجريبي',
+                      'Permanent Direct Registration & Payment — No Trial Expiry'
+                    )
+                  : tr(
+                      'فترة تجريبية مجانية لمدة شهر واحد (30 يوماً) — بدون دفع مسبق',
+                      '1-Month (30-Day) Free Trial Included — Zero Upfront Payment'
+                    )}
               </p>
               <p className="text-[11px] opacity-90">
-                {tr(
-                  'يبدأ حساب الصالة بتجربة مجانية 30 يوماً؛ وعند انتهاء المدة دون سداد يُعلّق الحساب مؤقتاً (SUSPENDED) حتى تأكيد الدفع.',
-                  'Includes a 30-day free trial; if unpaid after 30 days, access pauses (SUSPENDED) until payment is confirmed.'
-                )}
+                {regForm.registration_mode === 'paid_permanent'
+                  ? tr(
+                      'اختر الباقة ودورة الفوترة والعملة ووسيلة الدفع (كريمي / تحويل بنكي / نقدي) مع إمكانية إدخال رقم مرجع الحوالة.',
+                      'Choose your plan tier, billing cycle, currency, and payment method (Kuraimi / Bank Transfer / Cash) with optional transfer reference.'
+                    )
+                  : tr(
+                      'يبدأ حساب الصالة بتجربة مجانية 30 يوماً؛ وعند انتهاء المدة دون سداد يُعلّق الحساب مؤقتاً (SUSPENDED) حتى تأكيد الدفع.',
+                      'Includes a 30-day free trial; if unpaid after 30 days, access pauses (SUSPENDED) until payment is confirmed.'
+                    )}
               </p>
             </div>
             <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300">
@@ -903,6 +942,138 @@ export default function SaasOwnerPortalPage() {
 
           <SpotlightCard className="text-start lg:col-span-3">
             <form onSubmit={handleRegisterVenue} className="space-y-4">
+              {/* Dual-Mode Registration Switch: 30-Day Free Trial vs Permanent Direct Payment */}
+              <div className="space-y-2">
+                <span className={labelCls}>{tr('اختر مسار التسجيل والتفعيل', 'Choose Registration & Activation Mode')}</span>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    data-testid="reg-mode-trial-30d"
+                    onClick={() => setRegForm({ ...regForm, registration_mode: 'trial_30d' })}
+                    className={`rounded-xl border-2 p-3 text-start transition ${
+                      regForm.registration_mode === 'trial_30d'
+                        ? 'border-emerald-500 bg-emerald-500/10'
+                        : 'border-slate-200 hover:border-emerald-500/50 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-900 dark:text-white">
+                        {tr('تجربة مجانية 30 يوماً', '30-Day Free Trial')}
+                      </span>
+                      <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-600 tabular-nums dark:text-emerald-300">
+                        {tr('0 رسوم الآن', '0 Upfront')}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                      {tr('تفعيل فوري لمدة 30 يوماً بدون دفع مسبق.', 'Instant 30-day workspace activation with zero upfront fee.')}
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="reg-mode-paid-permanent"
+                    onClick={() => setRegForm({ ...regForm, registration_mode: 'paid_permanent' })}
+                    className={`rounded-xl border-2 p-3 text-start transition ${
+                      regForm.registration_mode === 'paid_permanent'
+                        ? 'border-amber-500 bg-amber-500/10'
+                        : 'border-slate-200 hover:border-amber-500/50 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-900 dark:text-white">
+                        {tr('اشتراك دائم ودفع مباشر', 'Permanent Registration & Direct Payment')}
+                      </span>
+                      <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                        {tr('دائم', 'Permanent')}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                      {tr('اختر الباقة والفوترة والعملة ووسيلة الدفع وسجل المرجع.', 'Select plan tier, billing cycle, currency, payment method & reference.')}
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {regForm.registration_mode === 'paid_permanent' && (
+                <div
+                  data-testid="paid-permanent-config"
+                  className="space-y-3 rounded-xl border border-amber-500/35 bg-amber-500/5 p-3.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2 dark:border-slate-800">
+                    <span className="font-bold text-slate-900 dark:text-white">
+                      {tr('إعدادات الباقة والدفع المباشر', 'Plan & Direct Payment Configuration')}
+                    </span>
+                    <span
+                      data-testid="calculated-plan-fee"
+                      dir="ltr"
+                      className="font-mono text-sm font-extrabold text-amber-600 tabular-nums dark:text-amber-300"
+                    >
+                      {`${CURRENCY_RATES[regForm.default_currency].symbol}${calculatedPermanentFee.toLocaleString('en-US')} ${regForm.default_currency}`}
+                    </span>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className={labelCls}>{tr('الباقة', 'Plan Tier')}</label>
+                      <select
+                        className={inputCls}
+                        value={regForm.subscription_tier}
+                        onChange={(e) => setRegForm({ ...regForm, subscription_tier: e.target.value as SubscriptionTier })}
+                      >
+                        <option value="BASIC">{tr('الأساسية (Starter / Basic)', 'Starter / Basic')}</option>
+                        <option value="PRO">{tr('الاحترافية (Pro)', 'Pro')}</option>
+                        <option value="ENTERPRISE">{tr('المؤسسات (Enterprise)', 'Enterprise')}</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className={labelCls}>{tr('دورة الفوترة', 'Billing Cycle')}</label>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setRegForm({ ...regForm, billing_cycle: 'monthly' })}
+                          className={`min-h-[42px] rounded-lg border text-xs font-bold ${
+                            regForm.billing_cycle === 'monthly'
+                              ? 'border-amber-500 bg-amber-500 text-slate-950'
+                              : 'border-slate-300 dark:border-slate-700'
+                          }`}
+                        >
+                          {tr('شهري', 'Monthly')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRegForm({ ...regForm, billing_cycle: 'yearly' })}
+                          className={`min-h-[42px] rounded-lg border text-xs font-bold ${
+                            regForm.billing_cycle === 'yearly'
+                              ? 'border-amber-500 bg-amber-500 text-slate-950'
+                              : 'border-slate-300 dark:border-slate-700'
+                          }`}
+                        >
+                          {tr('سنوي', 'Annual')}
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className={labelCls}>{tr('عملة الفوترة', 'Billing Currency')}</label>
+                      <select
+                        className={inputCls}
+                        value={regForm.default_currency}
+                        onChange={(e) =>
+                          setRegForm({
+                            ...regForm,
+                            default_currency: e.target.value as 'YER' | 'SAR' | 'USD',
+                            currency: e.target.value,
+                          })
+                        }
+                      >
+                        <option value="YER">YER</option>
+                        <option value="SAR">SAR</option>
+                        <option value="USD">USD</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs">
                 <span>{tr('الباقة المختارة:', 'Selected Subscription Tier:')}</span>
                 <strong className="font-mono text-amber-500">{regForm.subscription_tier}</strong>
@@ -973,26 +1144,32 @@ export default function SaasOwnerPortalPage() {
                   <input type="password" required minLength={8} className={inputCls} value={regForm.owner_password} onChange={(e) => setRegForm({ ...regForm, owner_password: e.target.value })} />
                 </div>
               </div>
-              {platformMethods.length > 0 && (
+              {regForm.registration_mode === 'paid_permanent' && (
                 <div className="grid gap-4 sm:grid-cols-2">
                   <div>
                     <label className={labelCls}>{tr('وسيلة سداد اشتراك المنصة', 'Platform Payment Channel')}</label>
                     <select
                       className={inputCls}
-                      value={regForm.selected_platform_payment_method}
+                      value={regForm.selected_platform_payment_method || 'kuraimi'}
                       onChange={(e) => setRegForm({ ...regForm, selected_platform_payment_method: e.target.value })}
                     >
-                      {platformMethods.map((pm) => (
-                        <option key={pm.code} value={pm.code}>
-                          {isRtl ? pm.label_ar : pm.label_en}
-                        </option>
-                      ))}
+                      <option value="kuraimi">{tr('بنك الكريمي (Kuraimi)', 'Kuraimi Bank')}</option>
+                      <option value="bank_transfer">{tr('تحويل بنكي (Bank Transfer)', 'Bank Transfer')}</option>
+                      <option value="cash">{tr('نقدي مباشر (Cash)', 'Cash')}</option>
+                      {platformMethods
+                        .filter((pm) => !['kuraimi', 'bank_transfer', 'cash'].includes(pm.code.toLowerCase()))
+                        .map((pm) => (
+                          <option key={pm.code} value={pm.code}>
+                            {isRtl ? pm.label_ar : pm.label_en}
+                          </option>
+                        ))}
                     </select>
                   </div>
                   <div>
                     <label className={labelCls}>{tr('مرجع الحوالة (اختياري الآن)', 'Transfer Reference (optional now)')}</label>
                     <input
                       dir="ltr"
+                      data-testid="payment-reference-input"
                       className={inputCls}
                       value={regForm.payment_transfer_reference}
                       onChange={(e) => setRegForm({ ...regForm, payment_transfer_reference: e.target.value })}
@@ -1006,7 +1183,11 @@ export default function SaasOwnerPortalPage() {
                 disabled={regBusy}
                 className="min-h-[44px] w-full rounded-xl bg-[var(--brand-primary,#D4AF37)] py-3 text-sm font-bold text-slate-950 shadow transition hover:opacity-90 disabled:opacity-50"
               >
-                {regBusy ? tr('جاري إنشاء المنشأة...', 'Provisioning Venue...') : tr('تفعيل المنصة والدخول إلى ERP', 'Provision Venue & Launch ERP')}
+                {regBusy
+                  ? tr('جاري إنشاء المنشأة...', 'Provisioning Venue...')
+                  : regForm.registration_mode === 'paid_permanent'
+                    ? tr('تأكيد الدفع وتفعيل المنشأة الدائمة', 'Confirm Payment & Launch Permanent Venue')
+                    : tr('تفعيل التجربة المجانية 30 يوماً والدخول إلى ERP', 'Start 30-Day Free Trial & Launch ERP')}
               </button>
             </form>
           </SpotlightCard>

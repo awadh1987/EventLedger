@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -221,7 +221,24 @@ async def seed_tenant_defaults(db: AsyncSession, tenant_id) -> None:
         await CommsService.ensure_tenant_comm_settings(db, tenant)
 
 
+REGISTRATION_MODES = {"trial_30d", "paid_permanent"}
+PLAN_TIER_TO_ENUM = {
+    "starter": SubscriptionTier.BASIC,
+    "basic": SubscriptionTier.BASIC,
+    "pro": SubscriptionTier.PRO,
+    "enterprise": SubscriptionTier.ENTERPRISE,
+}
+ENUM_TO_PLAN_TIER = {
+    SubscriptionTier.BASIC: "starter",
+    SubscriptionTier.PRO: "pro",
+    SubscriptionTier.ENTERPRISE: "enterprise",
+}
+ALLOWED_BILLING_CYCLES = {"monthly", "yearly", "annual"}
+
+
 class TenantRegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     venue_name: str = Field(..., min_length=2, max_length=120)
     slug: str = Field(..., min_length=3, max_length=40)
     owner_name: str = Field(..., min_length=2, max_length=120)
@@ -234,6 +251,21 @@ class TenantRegisterRequest(BaseModel):
     selected_platform_payment_method: Optional[str] = Field(default=None, max_length=60)
     payment_transfer_reference: Optional[str] = Field(default=None, max_length=120)
     billing_currency: Optional[str] = Field(default=None, max_length=10)
+    registration_mode: Optional[str] = Field(default=None, max_length=32)
+    plan_tier: Optional[str] = Field(default=None, max_length=32)
+    billing_cycle: Optional[str] = Field(default=None, max_length=32)
+    default_currency: Optional[str] = Field(default=None, max_length=10)
+    payment_method: Optional[str] = Field(default=None, max_length=60)
+    payment_reference: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("payment_reference", "transfer_reference"),
+        max_length=120,
+    )
+    payment_amount: Optional[float] = Field(
+        default=None,
+        validation_alias=AliasChoices("payment_amount", "amount"),
+        ge=0,
+    )
 
     @field_validator("venue_name", "owner_name")
     @classmethod
@@ -320,23 +352,65 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
     if (await db.execute(select(Tenant).where(Tenant.slug == clean_slug))).scalar_one_or_none():
         raise HTTPException(status_code=409, detail="Subdomain slug is already taken")
 
-    bill_curr = (payload.billing_currency or "USD").strip().upper()
+    raw_mode = (payload.registration_mode or "").strip().lower()
+    if raw_mode and raw_mode not in REGISTRATION_MODES:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid registration_mode; expected 'trial_30d' or 'paid_permanent'",
+        )
+    registration_mode = raw_mode or "trial_30d"
+
+    if payload.plan_tier is not None and payload.plan_tier.strip():
+        tier_key = payload.plan_tier.strip().lower()
+        if tier_key not in PLAN_TIER_TO_ENUM:
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid plan_tier; expected 'starter', 'basic', 'pro', or 'enterprise'",
+            )
+        resolved_tier = PLAN_TIER_TO_ENUM[tier_key]
+    else:
+        resolved_tier = payload.subscription_tier
+
+    raw_cycle = (payload.billing_cycle or "").strip().lower()
+    if raw_cycle and raw_cycle not in ALLOWED_BILLING_CYCLES:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid billing_cycle; expected 'monthly', 'yearly', or 'annual'",
+        )
+    resolved_cycle = "yearly" if raw_cycle in {"yearly", "annual"} else "monthly"
+
+    bill_curr = (payload.default_currency or payload.billing_currency or payload.currency or "USD").strip().upper()
     if bill_curr not in FX_RATES:
         bill_curr = "USD"
-    tier_usd = TIER_CATALOG[payload.subscription_tier]["price_monthly_usd"]
-    bill_amount = convert_usd_amount(tier_usd, bill_curr)
+    tenant_currency = (payload.default_currency or payload.currency or "YER").strip().upper()
+
+    tier_usd = TIER_CATALOG[resolved_tier]["price_monthly_usd"]
+    cycle_usd = tier_usd * Decimal("10") if resolved_cycle == "yearly" else tier_usd
+    bill_amount = convert_usd_amount(cycle_usd, bill_curr)
+    if payload.payment_amount is not None and payload.payment_amount > 0:
+        bill_amount = Decimal(str(payload.payment_amount)).quantize(Decimal("0.01"))
+
+    now = utcnow()
+    ref_clean = (payload.payment_reference or payload.payment_transfer_reference or "").strip()[:120] or None
+    pm_raw = (payload.payment_method or payload.selected_platform_payment_method or "").strip()
+    pm_clean = pm_raw.upper()[:60] or None
+
+    is_trial = registration_mode == "trial_30d"
+    trial_started_at = now if is_trial else None
+    trial_ends_at = (now + timedelta(days=30)) if is_trial else None
+    trial_used_at = now if is_trial else None
 
     tenant = Tenant(
         name=payload.venue_name,
         slug=clean_slug,
-        currency=payload.currency,
+        currency=tenant_currency,
         billing_currency=bill_curr,
-        subscription_tier=payload.subscription_tier,
-        selected_plan=payload.subscription_tier.value,
-        subscription_status=SubscriptionStatus.TRIAL,
-        trial_started_at=utcnow(),
-        trial_ends_at=utcnow() + timedelta(days=30),
-        trial_used_at=utcnow(),
+        subscription_tier=resolved_tier,
+        selected_plan=resolved_tier.value,
+        subscription_status=SubscriptionStatus.TRIAL if is_trial else SubscriptionStatus.ACTIVE,
+        trial_started_at=trial_started_at,
+        trial_ends_at=trial_ends_at,
+        trial_used_at=trial_used_at,
         suspended_at=None,
         suspension_reason=None,
         public_agenda_enabled=True,
@@ -363,7 +437,7 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
             "defaultSecurityDeposit": 100000,
         },
     )
-    apply_tier_defaults(tenant, payload.subscription_tier, sync_settings=True)
+    apply_tier_defaults(tenant, resolved_tier, sync_settings=True)
     db.add(tenant)
     await db.flush()
     db.add(TenantBranding(tenant_id=tenant.id))
@@ -390,22 +464,60 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
         )
     )
 
-    now = utcnow()
-    ref_clean = (payload.payment_transfer_reference or "").strip()[:120] or None
-    pm_clean = (payload.selected_platform_payment_method or "").strip().upper()[:60] or None
-    plat_inv = PlatformInvoice(
-        tenant_id=tenant.id,
-        invoice_number=f"SUB-{now.year}-{secrets.randbelow(9000) + 1000}",
-        subscription_tier=payload.subscription_tier.value,
-        billing_cycle="MONTHLY",
-        amount=bill_amount,
-        currency=bill_curr,
-        status="UNDER_REVIEW" if ref_clean else "ISSUED",
-        payment_method_code=pm_clean,
-        transfer_reference=ref_clean,
-        issued_at=now,
-        due_date=now + timedelta(days=7),
-    )
+    inv_cycle = "YEARLY" if resolved_cycle == "yearly" else "MONTHLY"
+    if is_trial:
+        legacy_payment_supplied = (
+            payload.registration_mode is None
+            and (payload.payment_transfer_reference is not None or payload.selected_platform_payment_method is not None)
+        )
+        resolved_billing_status = "trial"
+        if legacy_payment_supplied:
+            plat_inv = PlatformInvoice(
+                tenant_id=tenant.id,
+                invoice_number=f"SUB-{now.year}-{secrets.randbelow(9000) + 1000}",
+                subscription_tier=resolved_tier.value,
+                billing_cycle=inv_cycle,
+                amount=bill_amount,
+                currency=bill_curr,
+                status="UNDER_REVIEW" if ref_clean else "ISSUED",
+                payment_method_code=pm_clean,
+                transfer_reference=ref_clean,
+                issued_at=now,
+                due_date=now + timedelta(days=7),
+            )
+        else:
+            plat_inv = PlatformInvoice(
+                tenant_id=tenant.id,
+                invoice_number=f"SUB-{now.year}-{secrets.randbelow(9000) + 1000}",
+                subscription_tier=resolved_tier.value,
+                billing_cycle="MONTHLY",
+                amount=Decimal("0.00"),
+                currency=bill_curr,
+                status="TRIAL_FREE",
+                payment_method_code=None,
+                transfer_reference=None,
+                notes="30-day free trial registration",
+                issued_at=now,
+                due_date=trial_ends_at,
+            )
+    else:
+        resolved_billing_status = "paid_pending_verification" if ref_clean else "active"
+        pm_final = pm_clean or "KURAIMI"
+        plat_inv = PlatformInvoice(
+            tenant_id=tenant.id,
+            invoice_number=f"SUB-{now.year}-{secrets.randbelow(9000) + 1000}",
+            subscription_tier=resolved_tier.value,
+            billing_cycle=inv_cycle,
+            amount=bill_amount,
+            currency=bill_curr,
+            status="UNDER_REVIEW" if ref_clean else "PAID",
+            payment_method_code=pm_final,
+            transfer_reference=ref_clean,
+            notes=f"Direct permanent registration ({resolved_tier.value}/{resolved_cycle})",
+            issued_at=now,
+            due_date=now + timedelta(days=365 if resolved_cycle == "yearly" else 30),
+            paid_at=None if ref_clean else now,
+        )
     db.add(plat_inv)
     await db.flush()
     await CommsService.send_tenant_onboarded_notifications(db, tenant, owner, plat_inv)
@@ -419,10 +531,20 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
         "workspace_url": f"https://{tenant.slug}.{root_domain}",
         "owner_id": str(owner.id),
         "access_token": token,
+        "registration_mode": registration_mode,
+        "plan_tier": ENUM_TO_PLAN_TIER[resolved_tier],
+        "subscription_tier": resolved_tier.value,
+        "billing_cycle": resolved_cycle,
+        "billing_status": resolved_billing_status,
+        "trial_ends_at": tenant.trial_ends_at.isoformat() if tenant.trial_ends_at else None,
+        "default_currency": bill_curr,
+        "payment_method": (plat_inv.payment_method_code or "none").lower(),
+        "payment_reference": plat_inv.transfer_reference,
         "platform_invoice": {
             "id": str(plat_inv.id),
             "invoice_number": plat_inv.invoice_number,
             "subscription_tier": plat_inv.subscription_tier,
+            "billing_cycle": plat_inv.billing_cycle,
             "amount": float(plat_inv.amount),
             "currency": plat_inv.currency,
             "status": plat_inv.status,
