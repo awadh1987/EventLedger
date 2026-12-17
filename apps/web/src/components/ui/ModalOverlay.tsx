@@ -92,7 +92,7 @@ export function ModalOverlay({
   const panelCls =
     variant === 'drawer'
       ? `h-full max-h-screen w-full max-w-[min(42rem,calc(100vw-1rem))] min-w-0 overflow-y-auto overflow-x-clip border-s p-4 pt-4 shadow-2xl sm:p-6 sm:pt-5 ${panelToneCls}`
-      : `w-full max-w-[calc(100vw-1.5rem)] ${maxWidthClass} max-h-[calc(100vh-5.5rem)] min-w-0 overflow-y-auto overflow-x-clip rounded-2xl border p-4 shadow-2xl sm:p-5 ${panelToneCls}`;
+      : `sm-modal-pop w-full max-w-[calc(100vw-1.5rem)] ${maxWidthClass} max-h-[calc(100vh-5.5rem)] min-w-0 overflow-y-auto overflow-x-clip rounded-2xl border p-4 shadow-2xl sm:p-5 ${panelToneCls}`;
 
   return (
     <div

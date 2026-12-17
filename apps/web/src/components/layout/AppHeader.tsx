@@ -29,6 +29,7 @@ import { useTenantBranding, PLATFORM_ICON_PNG, PLATFORM_LOGO, PLATFORM_LOGO_LIGH
 import { UserAvatar } from '@/components/profile/UserAvatar';
 import { UserProfileQuickModal } from '@/components/profile/UserProfileQuickModal';
 import { BackButton } from '@/components/ui/BackButton';
+import { MotionModeToggle } from '@/components/ui/SlideMotion';
 import { apiFetch, deriveUserRealm, getAccessToken, getExplicitTenantSlugFromLocation, localizedVenueName, resolveRouteRealm, tenantPath } from '@/lib/api';
 import { resolveCustomBrandAssetUrl } from '@/lib/media';
 
@@ -518,6 +519,8 @@ export function AppHeader({ locale: propLocale, title }: { locale?: 'ar' | 'en';
               <span className="h-4 w-4" />
             )}
           </button>
+
+          <MotionModeToggle locale={locale} />
 
           <Link
             href={switchedPath}

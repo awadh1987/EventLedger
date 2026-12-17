@@ -22,6 +22,7 @@ import ThreeMonthBookingEngine from '@/components/booking/ThreeMonthBookingEngin
 import { AppHeader } from '@/components/layout/AppHeader';
 import { NativeAppDownloadsSection } from '@/components/downloads/NativeAppDownloadsSection';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
+import { SlideIn, Tilt3DCard, type SlideDirection } from '@/components/ui/SlideMotion';
 import { ApiError, apiFetch, localizedVenueCity, localizedVenueName, tenantPath } from '@/lib/api';
 
 interface PublicDirectoryTenant {
@@ -208,64 +209,77 @@ export default function SaasMarketingLandingPage() {
         {/* Hero Section + Public Document / QR Verification */}
         <section className="grid grid-cols-1 items-center gap-10 lg:grid-cols-2">
           <div className="min-w-0 space-y-6 text-start">
-            <span className="inline-flex items-center gap-2 rounded-full border border-amber-500/40 bg-amber-500/10 px-4 py-1 text-xs font-bold text-amber-500 dark:text-amber-400">
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>{tr('احجز قاعتك عبر أرقى المنشآت المسجلة', 'Instant Multi-Venue Availability & Reservation')}</span>
-            </span>
+            <SlideIn direction="drop-bounce" immediate delayMs={40} durationMs={560}>
+              <span className="inline-flex items-center gap-2 rounded-full border border-amber-500/40 bg-amber-500/10 px-4 py-1 text-xs font-bold text-amber-500 dark:text-amber-400">
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{tr('احجز قاعتك عبر أرقى المنشآت المسجلة', 'Instant Multi-Venue Availability & Reservation')}</span>
+              </span>
+            </SlideIn>
 
-            <SpotlightHeading as="h1" className="text-start text-3xl leading-tight sm:text-5xl">
-              {tr('منصة حجز قاعات الأفراح والمؤتمرات الفاخرة', 'Discover & Reserve Premier Wedding Halls & Conference Venues')}
-            </SpotlightHeading>
+            <SlideIn direction="curtain-up" immediate delayMs={120} durationMs={680}>
+              <SpotlightHeading as="h1" className="text-start text-3xl leading-tight sm:text-5xl">
+                {tr('منصة حجز قاعات الأفراح والمؤتمرات الفاخرة', 'Discover & Reserve Premier Wedding Halls & Conference Venues')}
+              </SpotlightHeading>
+            </SlideIn>
 
-            <p className="text-start text-sm text-slate-600 dark:text-slate-400 sm:text-base">
-              {tr(
-                'استعرض التوفر الفوري لثلاثة أشهر عبر جميع القاعات المسجلة، احسب التكلفة بالضيافة والتجهيزات، وثبّت حجزك المبدئي خلال ثوانٍ.',
-                'Browse 3 months of live availability across all registered venues, calculate catering and decor packages, and lock your event date in seconds.'
-              )}
-            </p>
+            <SlideIn direction="blur-rise" immediate delayMs={190} durationMs={640}>
+              <p className="text-start text-sm text-slate-600 dark:text-slate-400 sm:text-base">
+                {tr(
+                  'استعرض التوفر الفوري لثلاثة أشهر عبر جميع القاعات المسجلة، احسب التكلفة بالضيافة والتجهيزات، وثبّت حجزك المبدئي خلال ثوانٍ.',
+                  'Browse 3 months of live availability across all registered venues, calculate catering and decor packages, and lock your event date in seconds.'
+                )}
+              </p>
+            </SlideIn>
 
-            <div className="flex flex-wrap gap-3">
-              <a
-                href="#booking-calendar"
-                onClick={() => setLandingScheduleTab('CALENDAR')}
-                className="inline-flex min-h-[44px] items-center rounded-xl bg-[var(--brand-primary,#D4AF37)] px-6 py-3 text-sm font-bold text-slate-950 shadow-lg transition hover:opacity-90"
-              >
-                {tr('تصفح تقويم الحجز لثلاثة أشهر', 'Browse 3-Month Booking Calendar')}
-              </a>
-              <a
-                href="#venues"
-                className="inline-flex min-h-[44px] items-center rounded-xl border border-slate-300 bg-white px-6 py-3 text-sm font-semibold text-slate-800 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-              >
-                {tr('استكشاف القاعات النشطة', 'Explore Active Venues')}
-              </a>
-            </div>
-            <div className="pt-1 text-start">
-              <Link
-                href={`/${locale}/saas-portal`}
-                className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--brand-primary,#D4AF37)] hover:underline"
-              >
-                <span>
-                  {tr(
-                    'هل تملك قاعة أو مركز مؤتمرات؟ افتح بوابة عملاء إيفنت ليدجر ←',
-                    'Own a venue or conference center? Open EventLedger Client Portal →'
-                  )}
-                </span>
-              </Link>
-            </div>
+            <SlideIn direction="from-bottom" immediate delayMs={250} durationMs={580}>
+              <div className="flex flex-wrap gap-3">
+                <a
+                  href="#booking-calendar"
+                  onClick={() => setLandingScheduleTab('CALENDAR')}
+                  className="inline-flex min-h-[44px] items-center rounded-xl bg-[var(--brand-primary,#D4AF37)] px-6 py-3 text-sm font-bold text-slate-950 shadow-lg transition hover:opacity-90"
+                >
+                  {tr('تصفح تقويم الحجز لثلاثة أشهر', 'Browse 3-Month Booking Calendar')}
+                </a>
+                <a
+                  href="#venues"
+                  className="inline-flex min-h-[44px] items-center rounded-xl border border-slate-300 bg-white px-6 py-3 text-sm font-semibold text-slate-800 transition hover:border-[var(--brand-primary,#D4AF37)] dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  {tr('استكشاف القاعات النشطة', 'Explore Active Venues')}
+                </a>
+              </div>
+              <div className="pt-3 text-start">
+                <Link
+                  href={`/${locale}/saas-portal`}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--brand-primary,#D4AF37)] hover:underline"
+                >
+                  <span>
+                    {tr(
+                      'هل تملك قاعة أو مركز مؤتمرات؟ افتح بوابة عملاء إيفنت ليدجر ←',
+                      'Own a venue or conference center? Open EventLedger Client Portal →'
+                    )}
+                  </span>
+                </Link>
+              </div>
+            </SlideIn>
           </div>
 
           <div className="space-y-4">
-            <SpotlightCard className="overflow-hidden p-2">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src="/images/hero_grand_ballroom.jpg"
-                alt="EventLedger Grand Ballroom"
-                className="h-[260px] w-full rounded-lg object-cover"
-              />
-            </SpotlightCard>
+            <SlideIn direction="perspective-rise" immediate delayMs={150} durationMs={700}>
+              <Tilt3DCard maxTiltDeg={5}>
+                <SpotlightCard className="overflow-hidden p-2">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/images/hero_grand_ballroom.jpg"
+                    alt="EventLedger Grand Ballroom"
+                    className="h-[260px] w-full rounded-lg object-cover"
+                  />
+                </SpotlightCard>
+              </Tilt3DCard>
+            </SlideIn>
 
             {/* Public Document / Invoice / Gate Pass Verification Widget */}
-            <SpotlightCard className="space-y-3 text-start">
+            <SlideIn direction="swivel-3d" immediate delayMs={240} durationMs={660}>
+              <SpotlightCard className="space-y-3 text-start">
               <div className="flex items-center gap-2 text-sm font-bold">
                 <Shield className="h-4 w-4 text-[var(--brand-primary,#D4AF37)]" />
                 <span>
@@ -329,64 +343,84 @@ export default function SaasMarketingLandingPage() {
                   </div>
                 </div>
               )}
-            </SpotlightCard>
+              </SpotlightCard>
+            </SlideIn>
           </div>
         </section>
 
         {/* Event Experience Showcase */}
         <section id="experience" className="scroll-mt-20 space-y-6">
-          <div className="text-start">
-            <SpotlightHeading as="h2" className="text-2xl sm:text-3xl">
-              {tr('تجارب استثنائية لكل مناسبة', 'Tailored Experiences for Every Occasion')}
-            </SpotlightHeading>
-          </div>
+          <SlideIn direction="curtain-side">
+            <div className="text-start">
+              <SpotlightHeading as="h2" className="text-2xl sm:text-3xl">
+                {tr('تجارب استثنائية لكل مناسبة', 'Tailored Experiences for Every Occasion')}
+              </SpotlightHeading>
+            </div>
+          </SlideIn>
           <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
-            {experiences.map((exp) => (
-              <SpotlightCard key={exp.title} className="flex flex-col justify-between gap-4 overflow-hidden !p-0 text-start">
-                <div>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={exp.img} alt={exp.title} className="h-44 w-full object-cover" />
-                  <div className="space-y-2 p-5">
-                    <h3 className="text-base font-bold text-slate-900 dark:text-white">{exp.title}</h3>
-                    <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">{exp.desc}</p>
-                  </div>
-                </div>
-                <div className="px-5 pb-5">
-                  <a
-                    href="#booking-calendar"
-                    onClick={() => setLandingScheduleTab('CALENDAR')}
-                    className="inline-flex items-center gap-1 text-xs font-bold text-[var(--brand-primary,#D4AF37)] hover:underline"
-                  >
-                    <span>{tr('تحقق من التوفر في التقويم', 'Check availability in calendar')}</span>
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </a>
-                </div>
-              </SpotlightCard>
-            ))}
+            {experiences.map((exp, idx) => {
+              const expDirs: SlideDirection[] = ['flip-3d-y', 'zoom-out-settle', 'flip-3d-x'];
+              return (
+                <SlideIn key={exp.title} direction={expDirs[idx % expDirs.length]} delayMs={idx * 95} className="h-full">
+                  <Tilt3DCard maxTiltDeg={5} className="h-full">
+                    <SpotlightCard className="flex h-full flex-col justify-between gap-4 overflow-hidden !p-0 text-start">
+                      <div>
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={exp.img} alt={exp.title} className="h-44 w-full object-cover" />
+                        <div className="space-y-2 p-5">
+                          <h3 className="text-base font-bold text-slate-900 dark:text-white">{exp.title}</h3>
+                          <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">{exp.desc}</p>
+                        </div>
+                      </div>
+                      <div className="px-5 pb-5">
+                        <a
+                          href="#booking-calendar"
+                          onClick={() => setLandingScheduleTab('CALENDAR')}
+                          className="inline-flex items-center gap-1 text-xs font-bold text-[var(--brand-primary,#D4AF37)] hover:underline"
+                        >
+                          <span>{tr('تحقق من التوفر في التقويم', 'Check availability in calendar')}</span>
+                          <ArrowUpRight className="h-3.5 w-3.5" />
+                        </a>
+                      </div>
+                    </SpotlightCard>
+                  </Tilt3DCard>
+                </SlideIn>
+              );
+            })}
           </div>
         </section>
 
         {/* 3-Step Effortless Booking Journey */}
         <section className="space-y-6">
-          <SpotlightHeading as="h2" className="text-start text-2xl sm:text-3xl">
-            {tr('رحلة حجز سلسة من ٣ خطوات', '3-Step Effortless Booking Journey')}
-          </SpotlightHeading>
+          <SlideIn direction="curtain-up">
+            <SpotlightHeading as="h2" className="text-start text-2xl sm:text-3xl">
+              {tr('رحلة حجز سلسة من ٣ خطوات', '3-Step Effortless Booking Journey')}
+            </SpotlightHeading>
+          </SlideIn>
           <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
-            {journeySteps.map((s) => (
-              <SpotlightCard key={s.num} className="space-y-2 text-start">
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-lg font-extrabold text-[var(--brand-primary,#D4AF37)]">{s.num}</span>
-                  <CalendarCheck className="h-4 w-4 text-emerald-500" />
-                </div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">{s.title}</h3>
-                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">{s.desc}</p>
-              </SpotlightCard>
-            ))}
+            {journeySteps.map((s, idx) => {
+              const stepDirs: SlideDirection[] = ['from-bottom-left', 'zoom-in', 'from-bottom-right'];
+              return (
+                <SlideIn key={s.num} direction={stepDirs[idx % stepDirs.length]} delayMs={idx * 90} className="h-full">
+                  <Tilt3DCard maxTiltDeg={4} className="h-full">
+                    <SpotlightCard className="h-full space-y-2 text-start">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-lg font-extrabold text-[var(--brand-primary,#D4AF37)]">{s.num}</span>
+                        <CalendarCheck className="h-4 w-4 text-emerald-500" />
+                      </div>
+                      <h3 className="text-base font-bold text-slate-900 dark:text-white">{s.title}</h3>
+                      <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">{s.desc}</p>
+                    </SpotlightCard>
+                  </Tilt3DCard>
+                </SlideIn>
+              );
+            })}
           </div>
         </section>
 
         {/* Cross-Venue 3-Month Rolling Booking Calendar & Optional Public Agenda */}
-        <section id="booking-calendar" className="scroll-mt-20 space-y-6">
+        <SlideIn direction="blur-rise" durationMs={660}>
+          <section id="booking-calendar" className="scroll-mt-20 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div
               role="tablist"
@@ -433,18 +467,21 @@ export default function SaasMarketingLandingPage() {
               onBookSlotClick={() => setLandingScheduleTab('CALENDAR')}
             />
           )}
-        </section>
+          </section>
+        </SlideIn>
 
         {/* Active Venue Workspaces Directory */}
         <section id="venues" className="scroll-mt-20 space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <SpotlightHeading as="h2" className="text-start text-2xl sm:text-3xl">
-              {tr('دليل القاعات والمنشآت النشطة', 'Active Venue Workspaces Directory')}
-            </SpotlightHeading>
-            <span className="text-xs text-slate-500 dark:text-slate-400">
-              {isRtl ? `${tenants.length} منشأة نشطة` : `${tenants.length} active venues`}
-            </span>
-          </div>
+          <SlideIn direction="curtain-side">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <SpotlightHeading as="h2" className="text-start text-2xl sm:text-3xl">
+                {tr('دليل القاعات والمنشآت النشطة', 'Active Venue Workspaces Directory')}
+              </SpotlightHeading>
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                {isRtl ? `${tenants.length} منشأة نشطة` : `${tenants.length} active venues`}
+              </span>
+            </div>
+          </SlideIn>
 
           {tenantsLoading ? (
             <p className="text-sm text-slate-500">{tr('جارٍ تحميل القاعات...', 'Loading active venues...')}</p>
@@ -462,39 +499,51 @@ export default function SaasMarketingLandingPage() {
                   String(t.city_ar || "").toLowerCase().includes(q) ||
                   String(t.city_en || "").toLowerCase().includes(q)
                 );
-              }).map((t) => {
+              }).map((t, idx) => {
                 const tagline = isRtl ? t.branding.heroTaglineAr : t.branding.heroTaglineEn;
+                const venueDirs: SlideDirection[] = [
+                  'from-bottom-left',
+                  'zoom-in',
+                  'from-bottom-right',
+                  'flip-3d-y',
+                  'swivel-3d',
+                  'flip-3d-x',
+                ];
                 return (
-                  <Link key={t.id} href={tenantPath(locale, t.slug, '/venue')} className="group block">
-                    <SpotlightCard interactive className="flex h-full flex-col justify-between gap-4 text-start transition group-hover:border-[var(--brand-primary,#D4AF37)]/70">
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            dir="ltr"
-                            className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300"
-                          >
-                            /{t.slug}
-                          </span>
-                          <span className="rounded-md bg-[var(--brand-primary,#D4AF37)]/15 px-2 py-0.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
-                            {t.halls_count} {isRtl ? 'قاعة' : t.halls_count === 1 ? 'Hall' : 'Halls'} · {t.currency}
-                          </span>
-                        </div>
-                        <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                          {localizedVenueName(t.name, locale) || t.name}
-                        </h3>
-                        {localizedVenueCity(t, locale) && (
-                          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                            {localizedVenueCity(t, locale)}
-                          </p>
-                        )}
-                        {tagline && <p className="line-clamp-2 text-xs text-slate-600 dark:text-slate-400">{tagline}</p>}
-                      </div>
-                      <div className="flex items-center justify-between border-t border-slate-200 pt-3 text-xs font-semibold text-[var(--brand-primary,#D4AF37)] dark:border-slate-800">
-                        <span>{tr('فتح واجهة الحجز', 'Open Venue Storefront')}</span>
-                        <ArrowUpRight className="h-4 w-4" />
-                      </div>
-                    </SpotlightCard>
-                  </Link>
+                  <SlideIn key={t.id} direction={venueDirs[idx % venueDirs.length]} delayMs={Math.min(320, (idx % 6) * 55)} className="h-full">
+                    <Tilt3DCard maxTiltDeg={4.5} className="h-full">
+                      <Link href={tenantPath(locale, t.slug, '/venue')} className="group block h-full">
+                        <SpotlightCard interactive className="flex h-full flex-col justify-between gap-4 text-start transition group-hover:border-[var(--brand-primary,#D4AF37)]/70">
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span
+                                dir="ltr"
+                                className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                              >
+                                /{t.slug}
+                              </span>
+                              <span className="rounded-md bg-[var(--brand-primary,#D4AF37)]/15 px-2 py-0.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                                {t.halls_count} {isRtl ? 'قاعة' : t.halls_count === 1 ? 'Hall' : 'Halls'} · {t.currency}
+                              </span>
+                            </div>
+                            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                              {localizedVenueName(t.name, locale) || t.name}
+                            </h3>
+                            {localizedVenueCity(t, locale) && (
+                              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                {localizedVenueCity(t, locale)}
+                              </p>
+                            )}
+                            {tagline && <p className="line-clamp-2 text-xs text-slate-600 dark:text-slate-400">{tagline}</p>}
+                          </div>
+                          <div className="flex items-center justify-between border-t border-slate-200 pt-3 text-xs font-semibold text-[var(--brand-primary,#D4AF37)] dark:border-slate-800">
+                            <span>{tr('فتح واجهة الحجز', 'Open Venue Storefront')}</span>
+                            <ArrowUpRight className="h-4 w-4" />
+                          </div>
+                        </SpotlightCard>
+                      </Link>
+                    </Tilt3DCard>
+                  </SlideIn>
                 );
               })}
             </div>
@@ -503,53 +552,66 @@ export default function SaasMarketingLandingPage() {
 
         {/* Client Protection & Trust Guarantees */}
         <section className="space-y-6">
-          <SpotlightHeading as="h2" className="text-start text-2xl sm:text-3xl">
-            {tr('ضمانات الحماية والثقة للعملاء', 'Client Protection & Trust Guarantees')}
-          </SpotlightHeading>
+          <SlideIn direction="curtain-up">
+            <SpotlightHeading as="h2" className="text-start text-2xl sm:text-3xl">
+              {tr('ضمانات الحماية والثقة للعملاء', 'Client Protection & Trust Guarantees')}
+            </SpotlightHeading>
+          </SlideIn>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {guarantees.map((g) => {
+            {guarantees.map((g, idx) => {
               const Icon = g.icon;
+              const gDirs: SlideDirection[] = ['from-top-left', 'from-bottom', 'from-top', 'from-top-right'];
               return (
-                <SpotlightCard key={g.title} className="space-y-2 text-start">
-                  <Icon className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">{g.title}</h3>
-                  <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">{g.desc}</p>
-                </SpotlightCard>
+                <SlideIn key={g.title} direction={gDirs[idx % gDirs.length]} delayMs={idx * 80} className="h-full">
+                  <Tilt3DCard maxTiltDeg={4} className="h-full">
+                    <SpotlightCard className="h-full space-y-2 text-start">
+                      <Icon className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">{g.title}</h3>
+                      <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">{g.desc}</p>
+                    </SpotlightCard>
+                  </Tilt3DCard>
+                </SlideIn>
               );
             })}
           </div>
         </section>
 
         {/* Prominent Venue Owner Portal CTA */}
-        <section className="rounded-2xl border border-[var(--brand-primary,#D4AF37)]/40 bg-[var(--brand-primary,#D4AF37)]/10 p-6 text-start">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1">
-              <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-                {tr('هل تدير قاعة أفراح أو مركز مؤتمرات؟', 'Managing a wedding hall or conference center?')}
-              </h2>
-              <p className="text-xs text-slate-600 dark:text-slate-300">
-                {tr(
-                  'انضم إلى EventLedger SaaS واحصل على موقعك المستقل ونظام الحجز، المحاسبة، وبوابة الأمن خلال دقائق.',
-                  'Join EventLedger SaaS to launch your white-label storefront, ERP accounting, and smart QR gate control in minutes.'
-                )}
-              </p>
-            </div>
-            <Link
-              href={`/${locale}/saas-portal`}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--brand-primary,#D4AF37)] px-5 py-2.5 text-xs font-bold text-slate-950 shadow"
-            >
-              <span>
-                {tr(
-                  'هل تملك قاعة أو مركز مؤتمرات؟ افتح بوابة عملاء EventLedger ←',
-                  'Own a venue or conference center? Open EventLedger Client Portal →'
-                )}
-              </span>
-            </Link>
-          </div>
-        </section>
+        <SlideIn direction="perspective-rise" durationMs={680}>
+          <Tilt3DCard maxTiltDeg={3}>
+            <section className="rounded-2xl border border-[var(--brand-primary,#D4AF37)]/40 bg-[var(--brand-primary,#D4AF37)]/10 p-6 text-start">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+                    {tr('هل تدير قاعة أفراح أو مركز مؤتمرات؟', 'Managing a wedding hall or conference center?')}
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    {tr(
+                      'انضم إلى EventLedger SaaS واحصل على موقعك المستقل ونظام الحجز، المحاسبة، وبوابة الأمن خلال دقائق.',
+                      'Join EventLedger SaaS to launch your white-label storefront, ERP accounting, and smart QR gate control in minutes.'
+                    )}
+                  </p>
+                </div>
+                <Link
+                  href={`/${locale}/saas-portal`}
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[var(--brand-primary,#D4AF37)] px-5 py-2.5 text-xs font-bold text-slate-950 shadow"
+                >
+                  <span>
+                    {tr(
+                      'هل تملك قاعة أو مركز مؤتمرات؟ افتح بوابة عملاء EventLedger ←',
+                      'Own a venue or conference center? Open EventLedger Client Portal →'
+                    )}
+                  </span>
+                </Link>
+              </div>
+            </section>
+          </Tilt3DCard>
+        </SlideIn>
 
         {/* Official Desktop (.exe) & Mobile (.apk) Releases */}
-        <NativeAppDownloadsSection locale={locale} mode="PLATFORM" />
+        <SlideIn direction="curtain-up" durationMs={640}>
+          <NativeAppDownloadsSection locale={locale} mode="PLATFORM" />
+        </SlideIn>
 
         {/* Subtle Footer with Venue Owner Entry Point */}
         <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 pt-8 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">

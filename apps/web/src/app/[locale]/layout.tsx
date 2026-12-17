@@ -13,6 +13,7 @@ import { WorkspaceSidebar } from '@/components/layout/WorkspaceSidebar';
 import { AgentDockProvider } from '@/components/agent/AgentDockProvider';
 import { AgentFloatingTrigger } from '@/components/agent/AgentFloatingTrigger';
 import { AgentWorkspaceDrawer } from '@/components/agent/AgentWorkspaceDrawer';
+import { SlideMotionProvider } from '@/components/ui/SlideMotion';
 
 export function generateStaticParams() {
   return [{ locale: 'ar' }, { locale: 'en' }];
@@ -80,17 +81,19 @@ export default function LocaleLayout({
       <LocaleDirSync locale={locale} />
       <IntlProvider locale={locale} messages={messages}>
         <ThemeBrandingProvider>
-          <AuthProvider>
-            <NavigationHistoryProvider>
-              <AgentDockProvider locale={locale}>
-                <WorkspaceSidebar locale={locale}>{children}</WorkspaceSidebar>
-                <AgentFloatingTrigger locale={locale} />
-                <AgentWorkspaceDrawer locale={locale} />
-                <SessionKeepaliveModal />
-                <GlobalActionProgressModal />
-              </AgentDockProvider>
-            </NavigationHistoryProvider>
-          </AuthProvider>
+          <SlideMotionProvider>
+            <AuthProvider>
+              <NavigationHistoryProvider>
+                <AgentDockProvider locale={locale}>
+                  <WorkspaceSidebar locale={locale}>{children}</WorkspaceSidebar>
+                  <AgentFloatingTrigger locale={locale} />
+                  <AgentWorkspaceDrawer locale={locale} />
+                  <SessionKeepaliveModal />
+                  <GlobalActionProgressModal />
+                </AgentDockProvider>
+              </NavigationHistoryProvider>
+            </AuthProvider>
+          </SlideMotionProvider>
         </ThemeBrandingProvider>
       </IntlProvider>
     </div>
