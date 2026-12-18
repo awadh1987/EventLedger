@@ -1,12 +1,18 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { usePathname, useRouter } from 'next/navigation';
 import {
   Archive,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  Cpu,
   EyeOff,
   FileDown,
+  GraduationCap,
   ImagePlus,
   Loader2,
   MapPin,
@@ -394,6 +400,109 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
 
   const isRtl = locale === 'ar';
   const tr = (ar: string, en: string) => (isRtl ? ar : en);
+  const pathname = usePathname() || `/${locale}`;
+  const router = useRouter();
+
+  type ElAccent = 'msa' | 'ye-sanaani' | 'ye-adeni' | 'ye-hadhrami' | 'ye-taizzi';
+  const EL_ACCENTS: Array<{ id: ElAccent; ar: string; en: string }> = [
+    { id: 'msa', ar: 'فصحى (معتدل)', en: 'MSA' },
+    { id: 'ye-sanaani', ar: 'يمني · صنعاني', en: "Yemeni · Sana'ani" },
+    { id: 'ye-adeni', ar: 'يمني · عدني', en: 'Yemeni · Adeni' },
+    { id: 'ye-hadhrami', ar: 'يمني · حضرمي', en: 'Yemeni · Hadhrami' },
+    { id: 'ye-taizzi', ar: 'يمني · تعزي', en: "Yemeni · Ta'izzi" },
+  ];
+  const [selectedAccent, setSelectedAccent] = useState<ElAccent>('ye-sanaani');
+  const [contextBadge, setContextBadge] = useState<{ ar: string; en: string } | null>(null);
+  const [teacherOpen, setTeacherOpen] = useState(false);
+  const [teacherBusy, setTeacherBusy] = useState(false);
+  const [teacherTraceOpen, setTeacherTraceOpen] = useState(false);
+  const [teacherCard, setTeacherCard] = useState<{
+    reply: string;
+    followUpChips: Array<{ labelAr: string; labelEn: string; promptAr: string; promptEn: string; subagent?: string }>;
+    actionChips: Array<{ id: string; kind: string; labelAr: string; labelEn: string; targetRoute?: string; promptAr?: string; promptEn?: string }>;
+    executionTrace?: {
+      intent: string;
+      subagentLabelAr: string;
+      subagentLabelEn: string;
+      targetRouteOrModal: string;
+      safetyTier: string;
+      identityScope: string;
+      workspaceScope: string;
+    };
+  } | null>(null);
+
+  const readAuthBearer = useCallback((): string | null => {
+    if (typeof window === 'undefined') return null;
+    try {
+      return (
+        window.localStorage.getItem('el_access_token') ||
+        window.localStorage.getItem('eventledger_token') ||
+        null
+      );
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let active = true;
+    const tok = readAuthBearer();
+    const params = new URLSearchParams({ route: pathname, lang: locale, accent: selectedAccent });
+    fetch(`/api/ai/context?${params.toString()}`, {
+      cache: 'no-store',
+      headers: tok ? { Authorization: `Bearer ${tok}` } : {},
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !data?.contextEnvelope) return;
+        setContextBadge({ ar: data.contextEnvelope.badgeAr, en: data.contextEnvelope.badgeEn });
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [isAuthenticated, pathname, locale, selectedAccent, readAuthBearer]);
+
+  const askTeacherAi = useCallback(
+    async (promptText: string, subagentOverride = 'teacher_ai') => {
+      setTeacherOpen(true);
+      setTeacherBusy(true);
+      try {
+        const tok = readAuthBearer();
+        const res = await fetch('/api/ai/concierge-chat', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+          },
+          body: JSON.stringify({
+            message: promptText,
+            uiLang: locale,
+            voiceAccent: selectedAccent,
+            activeRoute: pathname,
+            teacherMode: true,
+            subagent: subagentOverride,
+          }),
+        });
+        const data = await res.json();
+        if (data?.contextEnvelope) {
+          setContextBadge({ ar: data.contextEnvelope.badgeAr, en: data.contextEnvelope.badgeEn });
+        }
+        if (data?.reply) {
+          setTeacherCard({
+            reply: String(data.reply),
+            followUpChips: Array.isArray(data.followUpChips) ? data.followUpChips.slice(0, 3) : [],
+            actionChips: Array.isArray(data.actionChips) ? data.actionChips.slice(0, 3) : [],
+            executionTrace: data.executionTrace,
+          });
+        }
+      } catch {
+        // ignore
+      } finally {
+        setTeacherBusy(false);
+      }
+    },
+    [locale, pathname, readAuthBearer, selectedAccent]
+  );
 
   const [tab, setTab] = useState<DrawerTab>('CHAT');
   const [messages, setMessages] = useState<AgentMessageItem[]>([]);
@@ -949,9 +1058,44 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                 <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${realmBadge.cls}`}>
                   {realmBadge.label}
                 </span>
-                <span dir="ltr" className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                  {sessionProfile?.preferences?.preferred_dialect || 'AUTO'}
-                </span>
+                <select
+                  value={selectedAccent}
+                  onChange={(e) => {
+                    const next = e.target.value as ElAccent;
+                    setSelectedAccent(next);
+                    try { window.localStorage.setItem('eventledger_ai_concierge_accent', next); } catch { /* ignore */ }
+                  }}
+                  aria-label={tr('اللهجة الصوتية', 'Voice dialect')}
+                  className="max-w-[96px] truncate rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200"
+                >
+                  {EL_ACCENTS.map((a) => (
+                    <option key={a.id} value={a.id}>{isRtl ? a.ar : a.en}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (teacherOpen && teacherCard) {
+                      setTeacherOpen(false);
+                    } else {
+                      void askTeacherAi(
+                        tr(
+                          'علّمني خطوة بخطوة حجز القاعات وتعارض التواريخ وبوابة الضيوف والتسويات.',
+                          'Teach me step by step how hall bookings, date conflicts, gate clearance, and settlements work.'
+                        ),
+                        'teacher_ai'
+                      );
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                    teacherOpen
+                      ? 'border-amber-400 bg-amber-400 text-slate-950'
+                      : 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                  }`}
+                >
+                  <GraduationCap className="h-3 w-3" />
+                  <span>{tr('المعلم الذكي', 'Teacher AI')}</span>
+                </button>
                 {!isOnline && (
                   <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
                     <WifiOff className="h-3 w-3" />
@@ -962,6 +1106,11 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
               <h2 className="mt-1.5 truncate text-sm font-bold text-white">
                 {sessionProfile?.persona_title || tr('مساعد القاعة الذكي', 'Smart Hall Assistant')}
               </h2>
+              <p className="truncate text-[10px] font-semibold text-amber-300">
+                {contextBadge
+                  ? tr(contextBadge.ar, contextBadge.en)
+                  : `${realmBadge.label} · ${effectiveSlug || 'EventLedger'}`}
+              </p>
             </div>
 
             <div className="relative flex shrink-0 items-center gap-1">
@@ -1262,6 +1411,92 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                   </div>
                 )}
 
+                {teacherOpen && (
+                  <div className="mb-3 rounded-2xl border border-amber-400/50 bg-amber-50/90 p-3 text-xs text-slate-900 shadow-sm dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-slate-100">
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-bold text-amber-800 dark:text-amber-300">
+                        <GraduationCap className="h-3.5 w-3.5" />
+                        <span>{tr('المعلم الذكي · مرشد تفاعلي', 'Teacher AI · Guided Co-Pilot')}</span>
+                      </span>
+                      <button type="button" onClick={() => setTeacherOpen(false)} className="text-slate-500 hover:text-slate-900 dark:hover:text-white">
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    {teacherBusy ? (
+                      <div className="inline-flex items-center gap-2 py-1 text-[11px] text-slate-600 dark:text-slate-300">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600" />
+                        <span>{tr('يفكّر ويكتب الرد...', 'Thinking...')}</span>
+                      </div>
+                    ) : teacherCard ? (
+                      <div className="space-y-2">
+                        <div dir="auto" style={{ unicodeBidi: 'plaintext' }}>
+                          <FormattedAssistantText content={teacherCard.reply} />
+                        </div>
+                        {teacherCard.executionTrace && (
+                          <div className="border-t border-amber-300/40 pt-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setTeacherTraceOpen((v) => !v)}
+                              className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 dark:text-amber-300 hover:underline"
+                            >
+                              {teacherTraceOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                              <Cpu className="h-3 w-3" />
+                              <span>{tr('تتبع الاستدلال والتنفيذ', 'Reasoning / Execution Trace')}</span>
+                            </button>
+                            {teacherTraceOpen && (
+                              <div className="mt-1 rounded-lg bg-white/80 p-2 font-mono text-[10px] text-slate-700 dark:bg-slate-900/80 dark:text-slate-300">
+                                <div>Intent: {teacherCard.executionTrace.intent}</div>
+                                <div>Subagent: {tr(teacherCard.executionTrace.subagentLabelAr, teacherCard.executionTrace.subagentLabelEn)}</div>
+                                <div>Target: {teacherCard.executionTrace.targetRouteOrModal}</div>
+                                <div>Safety: {teacherCard.executionTrace.safetyTier}</div>
+                                <div>Identity: {teacherCard.executionTrace.identityScope}</div>
+                                <div>Workspace: {teacherCard.executionTrace.workspaceScope}</div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        {teacherCard.actionChips.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {teacherCard.actionChips.map((ac) => (
+                              <button
+                                key={ac.id}
+                                type="button"
+                                onClick={() => {
+                                  if (ac.kind === 'open_screen' && ac.targetRoute) {
+                                    setDrawerOpen(false);
+                                    router.push(ac.targetRoute);
+                                    return;
+                                  }
+                                  void askTeacherAi(tr(ac.promptAr || ac.labelAr, ac.promptEn || ac.labelEn), 'teacher_ai');
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-amber-600 dark:bg-amber-500 dark:text-slate-950"
+                              >
+                                <Compass className="h-3 w-3" />
+                                <span>{tr(ac.labelAr, ac.labelEn)}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {teacherCard.followUpChips.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {teacherCard.followUpChips.map((ch, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => void askTeacherAi(tr(ch.promptAr, ch.promptEn), ch.subagent || 'teacher_ai')}
+                                className="inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-white/80 px-2.5 py-1 text-[10px] font-semibold text-amber-900 hover:bg-amber-100 dark:bg-slate-900 dark:text-amber-200"
+                              >
+                                <Sparkles className="h-2.5 w-2.5" />
+                                <span>{tr(ch.labelAr, ch.labelEn)}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
                 {messages.map((msg) => {
                   const isUser = msg.role === 'user';
                   const isThisMsgSpeaking =
@@ -1280,9 +1515,11 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                           }`}
                       >
                         {isUser ? (
-                          <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                          <div dir="auto" style={{ unicodeBidi: 'plaintext' }} className="whitespace-pre-wrap break-words">{msg.content}</div>
                         ) : (
-                          <FormattedAssistantText content={msg.content} />
+                          <div dir="auto" style={{ unicodeBidi: 'plaintext' }}>
+                            <FormattedAssistantText content={msg.content} />
+                          </div>
                         )}
                         {toolRes && <ScreenDataBlock data={toolRes} locale={locale} />}
                         <div className="mt-1.5 flex items-center justify-between gap-2 text-[9px]">

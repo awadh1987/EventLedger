@@ -331,7 +331,7 @@ export function UserProfileSettingsPanel({
     activeRealm === 'PLATFORM'
       ? tr('إدارة منصة EventLedger', 'EventLedger Platform Admin')
       : activeRealm === 'STAFF'
-        ? tr('موظف / مالك المنشأة', 'Tenant Staff / Owner')
+        ? tr('موظف / مالك مساحة العمل', 'Workspace Staff / Owner')
         : tr('حساب عميل البوابة', 'Client Portal Account');
 
   const showProfileCard = !compact || compactTab === 'PROFILE';

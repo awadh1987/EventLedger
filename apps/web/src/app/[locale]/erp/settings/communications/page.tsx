@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { AppHeader } from '@/components/layout/AppHeader';
 import { MobileBottomNav } from '@/components/layout/MobileBottomNav';
+import { WorkspaceWebhooksDomainsPanel } from '@/components/settings/WorkspaceWebhooksDomainsPanel';
 import { useAuthSession } from '@/components/providers/auth-provider';
 import { BackButton } from '@/components/ui/BackButton';
 import { ResponsiveDataList } from '@/components/ui/ResponsiveDataList';
@@ -1040,6 +1041,7 @@ export default function TenantCommunicationsSettingsPage() {
             )}
           </SpotlightCard>
         )}
+        <WorkspaceWebhooksDomainsPanel locale={locale} />
       </main>
       <MobileBottomNav persona="ERP_STAFF" locale={locale} />
     </div>
