@@ -197,5 +197,7 @@ async def health_check():
     }
 
 from app.routers import media as media_router
+from app.routers import ai_concierge as ai_concierge_router
 app.include_router(media_router.router, prefix="/api/v1")
 app.include_router(media_router.public_media_router)
+app.include_router(ai_concierge_router.router)

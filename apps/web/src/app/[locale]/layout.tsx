@@ -13,6 +13,7 @@ import { WorkspaceSidebar } from '@/components/layout/WorkspaceSidebar';
 import { AgentDockProvider } from '@/components/agent/AgentDockProvider';
 import { AgentFloatingTrigger } from '@/components/agent/AgentFloatingTrigger';
 import { AgentWorkspaceDrawer } from '@/components/agent/AgentWorkspaceDrawer';
+import { EventLedgerAiConciergeWidget } from '@/components/agent/EventLedgerAiConciergeWidget';
 import { SlideMotionProvider } from '@/components/ui/SlideMotion';
 
 export function generateStaticParams() {
@@ -88,6 +89,7 @@ export default function LocaleLayout({
                   <WorkspaceSidebar locale={locale}>{children}</WorkspaceSidebar>
                   <AgentFloatingTrigger locale={locale} />
                   <AgentWorkspaceDrawer locale={locale} />
+                  <EventLedgerAiConciergeWidget locale={locale} />
                   <SessionKeepaliveModal />
                   <GlobalActionProgressModal />
                 </AgentDockProvider>
