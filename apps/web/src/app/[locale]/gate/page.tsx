@@ -677,7 +677,7 @@ export default function SecurityGatePage() {
                   aria-label={isRtl ? 'نطاق الفعالية' : 'Event scope filter'}
                   className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                 >
-                  <option value="">{isRtl ? 'كل فعاليات المنشأة' : 'All Tenant Events'}</option>
+                  <option value="">{isRtl ? 'كل فعاليات المنشأة' : 'All Venue Events'}</option>
                   {manifestEvents.map((ev) => (
                     <option key={ev.id} value={ev.id}>
                       {ev.event_code} {ev.title ? `— ${ev.title}` : ''}

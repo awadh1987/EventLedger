@@ -3,8 +3,8 @@ from typing import Any
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-DEFAULT_GEMINI_MODEL = "gemini-4-argon"
-DEFAULT_GEMINI_FALLBACK_MODELS = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_FALLBACK_MODELS = "gemini-2.5-pro,gemini-2.5-flash"
 
 
 class Settings(BaseSettings):
@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     GEMINI_THINKING_LEVEL: str = "low"
     # Optional comma list limiting which models receive thinkingConfig (empty = all candidates).
     GEMINI_THINKING_MODELS: str = ""
-    # Optional per-model attempt caps, e.g. "gemini-4-argon=12,gemini-3.5-flash-lite=8".
+    # Optional per-model attempt caps, e.g. "gemini-2.5-pro=12,gemini-2.5-flash=8".
     GEMINI_MODEL_TIMEOUTS: str = ""
     # Hard wall-clock budget across the whole failover cascade for one turn.
     GEMINI_TOTAL_BUDGET_SECONDS: float = 30.0
@@ -53,8 +53,8 @@ class Settings(BaseSettings):
     # Successful replies slower than this are logged at WARNING so slow primaries are visible on qat.
     GEMINI_SLOW_REPLY_MS: int = 8000
     # Cloud neural TTS models (used by web clients when browser has no native male/Arabic voice)
-    GEMINI_TTS_MODEL: str = "gemini-3.8-flash-lite-tts"
-    GEMINI_TTS_FALLBACK_MODELS: str = "gemini-3.8-flash-tts,gemini-2.5-flash-preview-tts"
+    GEMINI_TTS_MODEL: str = "gemini-2.5-flash-preview-tts"
+    GEMINI_TTS_FALLBACK_MODELS: str = "gemini-2.5-pro-preview-tts"
     GEMINI_TTS_TIMEOUT_SECONDS: float = 9.0
     OPENAI_API_KEY: str = ""
     AGENT_MAX_ATTACHMENT_MB: int = 15

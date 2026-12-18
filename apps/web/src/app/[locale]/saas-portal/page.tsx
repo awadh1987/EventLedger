@@ -882,7 +882,7 @@ export default function SaasOwnerPortalPage() {
               </div>
               <div className="flex items-center gap-2">
                 <Shield className="h-4 w-4 shrink-0 text-emerald-500" />
-                <span>{tr('عزل كامل لبيانات كل منشأة (Strict tenant_id)', 'Strict multi-tenant database isolation')}</span>
+                <span>{tr('عزل كامل لبيانات كل منشأة وقاعة', 'Strict per-organization isolated workspace database')}</span>
               </div>
             </div>
 

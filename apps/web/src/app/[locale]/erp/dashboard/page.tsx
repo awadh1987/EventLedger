@@ -397,7 +397,7 @@ export default function ErpDashboardPage() {
             favicon_url: branding.favicon_url || null,
           },
         });
-        setNotice(tr('تم حفظ الهوية البصرية للمنشأة', 'Tenant branding updated'));
+        setNotice(tr('تم حفظ الهوية البصرية للمنشأة', 'Venue branding updated'));
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Branding update failed');
       }
@@ -570,7 +570,7 @@ export default function ErpDashboardPage() {
               remarks: tenantGovForm.remarks.trim() || null,
             },
           });
-          setNotice(tr('تم رفع طلب تعديل بيانات المنشأة لمدير المنصة', 'Tenant change request submitted for Super Admin approval'));
+          setNotice(tr('تم رفع طلب تعديل بيانات المنشأة لمدير المنصة', 'Organization change request submitted for Super Admin approval'));
         }
         setTenantGovForm({ name: '', slug: '', custom_domain: '', currency: '', tax_rate: '', remarks: '' });
         await load();
@@ -592,7 +592,7 @@ export default function ErpDashboardPage() {
     { id: 'SECURITY', labelAr: 'الأمن والتأمين والإغلاق', labelEn: 'Security & Close' },
     { id: 'CLIENTS', labelAr: 'إدارة العملاء', labelEn: 'Clients' },
     { id: 'GOVERNANCE', labelAr: 'الحوكمة والاعتمادات', labelEn: 'Governance' },
-    { id: 'BRANDING', labelAr: 'الهوية البصرية', labelEn: 'Tenant Branding' },
+    { id: 'BRANDING', labelAr: 'الهوية البصرية', labelEn: 'Venue Branding' },
   ];
 
   const capacityPct =
@@ -611,7 +611,7 @@ export default function ErpDashboardPage() {
       <main className="mx-auto max-w-7xl min-w-0 space-y-6 px-4 py-6 sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-3 text-start">
           <SpotlightHeading as="h1" className="text-start text-2xl">
-            {tr('لوحة تحكم إدارة القاعة (ERP)', 'Tenant Operations & Venue Control Panel')}
+            {tr('لوحة تحكم إدارة القاعة (ERP)', 'Workspace Operations & Venue Control Panel')}
           </SpotlightHeading>
           <div className="relative w-full sm:w-64">
             <Search className="pointer-events-none absolute top-3 start-3 h-4 w-4 text-slate-400" />
@@ -858,11 +858,11 @@ export default function ErpDashboardPage() {
                 <SpotlightCard className="space-y-4 text-start">
                   <SpotlightHeading as="h2" className="flex items-center gap-2 text-lg">
                     <ShieldCheck className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
-                    <span>{tr('اعتمادات تعديل بيانات العملاء والفعاليات', 'Tenant-Admin Approval Queue')}</span>
+                    <span>{tr('اعتمادات تعديل بيانات العملاء والفعاليات', 'Workspace Admin Approval Queue')}</span>
                   </SpotlightHeading>
                   {governanceReqs.filter((g) => g.scope === 'TENANT_ADMIN').length === 0 ? (
                     <p className="text-xs text-slate-500">
-                      {tr('لا توجد طلبات حوكمة على مستوى المنشأة حالياً.', 'No tenant-level governance change requests yet.')}
+                      {tr('لا توجد طلبات حوكمة على مستوى المنشأة حالياً.', 'No organization-level governance change requests yet.')}
                     </p>
                   ) : (
                     <div className="space-y-3">
@@ -935,8 +935,8 @@ export default function ErpDashboardPage() {
                     <Send className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
                     <span>
                       {resubmitTenantId
-                        ? tr('تعديل وإعادة إرسال طلب هوية المنشأة', 'Amend & Resubmit Tenant Change Request')
-                        : tr('طلب تعديل بيانات المنشأة (يتطلب اعتماد مدير المنصة)', 'Request Tenant Identity Change (Super-Admin Approval)')}
+                        ? tr('تعديل وإعادة إرسال طلب هوية المنشأة', 'Amend & Resubmit Organization Change Request')
+                        : tr('طلب تعديل بيانات المنشأة (يتطلب اعتماد مدير المنصة)', 'Request Organization Identity Change (Super-Admin Approval)')}
                     </span>
                   </SpotlightHeading>
                   <form onSubmit={submitTenantGovRequest} className="grid gap-3 text-xs sm:grid-cols-2">
@@ -1061,7 +1061,7 @@ export default function ErpDashboardPage() {
                 <div className="flex items-center justify-between">
                   <SpotlightHeading as="h2" className="flex items-center gap-2 text-lg">
                     <Palette className="h-5 w-5 text-[var(--brand-primary,#D4AF37)]" />
-                    <span>{tr('الهوية البصرية للمنشأة', 'Tenant White-Label Branding')}</span>
+                    <span>{tr('الهوية البصرية للمنشأة', 'Venue White-Label Branding')}</span>
                   </SpotlightHeading>
                   <Link href={tenantPath(locale, tenantSlug, '/erp/settings/branding')} className="text-xs font-bold text-[var(--brand-primary,#D4AF37)] underline">
                     {tr('الإعدادات المتقدمة', 'Full Branding Studio')}

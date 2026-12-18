@@ -683,7 +683,7 @@ async def eventledger_concierge_chat(request: Request, db: AsyncSession = Depend
         ensure_ascii=False,
     ).encode("utf-8")
 
-    for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+    for model in ("gemini-2.5-flash", "gemini-2.5-pro"):
         try:
             req = urllib.request.Request(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
