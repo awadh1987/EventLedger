@@ -42,6 +42,21 @@ function escapeHtml(val: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function humanizePassType(raw: string | undefined, isRtl: boolean): string {
+  const key = (raw || '').trim().toUpperCase();
+  const map: Record<string, { ar: string; en: string }> = {
+    VIP_PASS: { ar: 'بطاقة كبار الشخصيات', en: 'VIP Pass' },
+    ATTENDEE_PASS: { ar: 'بطاقة حضور', en: 'Attendee Pass' },
+    GUEST_PASS: { ar: 'بطاقة ضيف', en: 'Guest Pass' },
+    STAFF_PASS: { ar: 'تصريح طاقم', en: 'Staff Pass' },
+    VENDOR_PASS: { ar: 'تصريح مورد', en: 'Vendor Pass' },
+    MEDIA_PASS: { ar: 'تصريح إعلامي', en: 'Media Pass' },
+  };
+  const found = map[key];
+  if (!found) return raw || '';
+  return isRtl ? `${found.ar} • ${found.en}` : found.en;
+}
+
 function formatValidityTimestamp(iso?: string | null): string {
   if (!iso) return '-';
   const clean = iso.trim();
@@ -115,7 +130,8 @@ export function GatePassQrModal({
   const validitySummary = computePassValiditySummary(pass, isRtl);
   const validFromLabel = formatValidityTimestamp(pass.validFrom);
   const validUntilLabel = formatValidityTimestamp(pass.validUntil);
-  const allowanceLabel = isRtl ? 'دخول لمرة واحدة (Single Entry)' : 'Single Entry (SINGLE_ENTRY)';
+  const allowanceLabel = isRtl ? 'دخول لمرة واحدة • Single Entry' : 'Single Entry';
+  const passTypeHuman = humanizePassType(pass.passType, isRtl);
 
   const handleCopy = async () => {
     try {
@@ -154,7 +170,7 @@ export function GatePassQrModal({
     const svgMarkup = svgEl ? svgEl.outerHTML : '';
     const dir = isRtl ? 'rtl' : 'ltr';
     const titleText = isRtl ? 'تصريح دخول القاعة — رمز QR' : 'Gate Pass & VIP QR Ticket';
-    const typeLabel = pass.passType ? `${pass.holderName} · ${pass.passType}` : pass.holderName;
+    const typeLabel = passTypeHuman ? `${pass.holderName} · ${passTypeHuman}` : pass.holderName;
 
     const { headerHtml, footerHtml } = buildPrintLetterheadHtml({
       scope: 'TENANT',
@@ -338,7 +354,7 @@ export function GatePassQrModal({
             </h3>
             <p className="text-xs text-slate-300">
               {pass.holderName}
-              {pass.passType ? ` · ${pass.passType}` : ''}
+              {passTypeHuman ? ` · ${passTypeHuman}` : ''}
             </p>
           </div>
           <button

@@ -6,9 +6,10 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
@@ -444,6 +445,9 @@ async def list_all_tenants(
                 .limit(1)
             )
         ).scalar_one_or_none()
+        branding = (
+            await db.execute(select(TenantBranding).where(TenantBranding.tenant_id == t.id))
+        ).scalar_one_or_none()
         wa_quota = int((t.settings or {}).get("whatsapp_monthly_quota", t.monthly_whatsapp_quota))
         total_events_all += events_count
         total_gmv_all += gmv
@@ -452,6 +456,8 @@ async def list_all_tenants(
                 "id": str(t.id),
                 "name": t.name,
                 "slug": t.slug,
+                "logo_url": (branding.logo_light_url or branding.logo_dark_url) if branding else None,
+                "primary_color": branding.primary_color if branding else "#D4AF37",
                 "custom_domain": t.custom_domain,
                 "custom_domain_verified": t.custom_domain_verified,
                 "subscription_tier": t.subscription_tier.value,
@@ -485,6 +491,71 @@ async def list_all_tenants(
         },
         "tenants": items,
     }
+
+
+@router.post("/admin/tenants/{tenant_id}/logo")
+async def upload_tenant_logo_admin(
+    tenant_id: uuid.UUID,
+    request: Request,
+    file: UploadFile = File(...),
+    auth: AuthContext = Depends(require_roles({UserType.SUPER_ADMIN})),
+    db: AsyncSession = Depends(get_db),
+):
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    raw = await file.read()
+    if not raw or len(raw) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Logo must be between 1 byte and 2 MB.")
+
+    ext = None
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext = "png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        ext = "jpeg"
+    elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        ext = "webp"
+    else:
+        head = raw[:1024].lstrip().decode("utf-8", errors="ignore").lower()
+        if head.startswith("<svg") and "<script" not in head and "javascript:" not in head:
+            ext = "svg"
+    if not ext:
+        raise HTTPException(status_code=400, detail="Unsupported or unsafe logo format. Use PNG, JPEG, WEBP, or SVG.")
+
+    brand_dir = Path("/opt/eventledger/media") / tenant.slug / "branding"
+    brand_dir.mkdir(parents=True, exist_ok=True)
+    fname = f"{uuid.uuid4().hex}.{ext}"
+    (brand_dir / fname).write_bytes(raw)
+    public_url = f"/media/{tenant.slug}/branding/{fname}"
+
+    branding = (
+        await db.execute(select(TenantBranding).where(TenantBranding.tenant_id == tenant.id))
+    ).scalar_one_or_none()
+    if branding is None:
+        branding = TenantBranding(
+            tenant_id=tenant.id,
+            logo_light_url=public_url,
+            logo_dark_url=public_url,
+            favicon_url=public_url,
+        )
+        db.add(branding)
+    else:
+        branding.logo_light_url = public_url
+        branding.logo_dark_url = public_url
+        if not branding.favicon_url:
+            branding.favicon_url = public_url
+
+    await log_platform_audit(
+        db,
+        actor_user_id=auth.user_id,
+        action="TENANT_LOGO_UPLOADED",
+        target_tenant_id=tenant.id,
+        details={"slug": tenant.slug, "logo_url": public_url},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    return {"ok": True, "tenant_id": str(tenant.id), "logo_url": public_url}
 
 
 @router.patch("/admin/tenants/{tenant_id}")

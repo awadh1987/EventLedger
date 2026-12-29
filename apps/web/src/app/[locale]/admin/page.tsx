@@ -24,6 +24,7 @@ import {
   Sliders,
   Trash2,
   TrendingUp,
+  Upload,
   UserPlus,
   Users,
   Wallet,
@@ -41,6 +42,7 @@ import { useActionLock } from '@/hooks/useActionLock';
 import { useAutoDismiss } from '@/hooks/useAutoDismiss';
 import { SpotlightCard, SpotlightHeading } from '@/components/ui/spotlight-elements';
 import { apiFetch, downloadAuthorizedFile, getAccessToken, tenantPath } from '@/lib/api';
+import { resolveCustomBrandAssetUrl } from '@/lib/media';
 import { clampNumber, sanitizePhoneInput, sanitizeSlugInput, validatePhoneClient } from '@/lib/validation';
 import type {
   CommunicationLogItem,
@@ -61,6 +63,8 @@ interface AdminTenantRow {
   id: string;
   name: string;
   slug: string;
+  logo_url?: string | null;
+  primary_color?: string | null;
   custom_domain: string | null;
   custom_domain_verified: boolean;
   subscription_tier: SubscriptionTier;
@@ -1732,27 +1736,39 @@ export default function SuperAdminConsolePage() {
                 key: 'venue',
                 headerAr: 'المنشأة والمالك',
                 headerEn: 'Venue & Owner',
-                render: (r) => (
-                  <div className="space-y-1 text-start">
-                    <div className="font-semibold">{r.name}</div>
-                    {r.owner_name && (
-                      <div className="text-[11px] text-slate-500">
-                        {r.owner_name} · <span dir="ltr">{r.owner_email || r.owner_phone}</span>
+                render: (r) => {
+                  const resolvedLogo = resolveCustomBrandAssetUrl(r.logo_url);
+                  return (
+                    <div className="flex items-start gap-2.5 text-start">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
+                        {resolvedLogo ? (
+                          <img src={resolvedLogo} alt={r.name} className="h-full w-full object-contain p-0.5" />
+                        ) : (
+                          <Building2 className="h-4 w-4 text-amber-500" />
+                        )}
                       </div>
-                    )}
-                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                      <span dir="ltr" className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-amber-600 dark:bg-slate-800 dark:text-amber-400">
-                        /{r.slug}
-                      </span>
-                      <Link href={tenantPath(locale, r.slug, '/venue')} className="text-[var(--brand-primary,#D4AF37)] underline">
-                        {tr('الواجهة', 'Storefront')}
-                      </Link>
-                      <Link href={tenantPath(locale, r.slug, '/erp/dashboard')} className="text-sky-500 underline">
-                        ERP
-                      </Link>
+                      <div className="min-w-0 space-y-1">
+                        <div className="font-semibold">{r.name}</div>
+                        {r.owner_name && (
+                          <div className="text-[11px] text-slate-500">
+                            {r.owner_name} · <span dir="ltr">{r.owner_email || r.owner_phone}</span>
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <span dir="ltr" className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-amber-600 dark:bg-slate-800 dark:text-amber-400">
+                            /{r.slug}
+                          </span>
+                          <Link href={tenantPath(locale, r.slug, '/venue')} className="text-[var(--brand-primary,#D4AF37)] underline">
+                            {tr('الواجهة', 'Storefront')}
+                          </Link>
+                          <Link href={tenantPath(locale, r.slug, '/erp/dashboard')} className="text-sky-500 underline">
+                            ERP
+                          </Link>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                ),
+                  );
+                },
               },
               {
                 key: 'tier',
@@ -1811,6 +1827,36 @@ export default function SuperAdminConsolePage() {
                 headerEn: 'Controls',
                 render: (r) => (
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-600 hover:bg-amber-500/20 dark:text-amber-300">
+                      <Upload className="h-3 w-3" />
+                      <span>{tr('الشعار', 'Logo')}</span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                        className="hidden"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          try {
+                            const fd = new FormData();
+                            fd.append('file', file);
+                            const token = getAccessToken();
+                            const res = await fetch(`/api/v1/admin/tenants/${encodeURIComponent(r.id)}/logo`, {
+                              method: 'POST',
+                              body: fd,
+                              headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+                            });
+                            const data = await res.json().catch(() => ({}));
+                            if (!res.ok) throw new Error(data.detail || 'Upload failed');
+                            setNotice(tr(`تم تحديث شعار المنشأة (${r.slug}) بنجاح`, `Updated logo for ${r.slug}`));
+                            await load();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : tr('تعذر رفع الشعار', 'Logo upload failed'));
+                          }
+                        }}
+                      />
+                    </label>
                     <button
                       type="button"
                       onClick={() => openEditor(r)}

@@ -25,32 +25,52 @@ function safeColor(hex?: string | null, fallback = '#D4AF37'): string {
 }
 
 export const PRINT_LETTERHEAD_CSS = `
+  bdi { unicode-bidi: isolate; }
   .el-lh-header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 10px;
+    display: table;
+    width: 100%;
+    border-collapse: separate;
     padding-bottom: 10px;
     margin-bottom: 12px;
     border-bottom: 2px solid var(--lh-primary, #d4af37);
     text-align: start;
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+  .el-lh-cell {
+    display: table-cell;
+    vertical-align: middle;
+  }
+  .el-lh-brand-cell {
+    width: 68%;
+    padding-inline-end: 16pt;
   }
   .el-lh-brand {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    min-width: 0;
+    display: table;
+    border-collapse: separate;
+  }
+  .el-lh-logo-cell {
+    display: table-cell;
+    vertical-align: middle;
+    padding-inline-end: 14pt;
+  }
+  .el-lh-text-cell {
+    display: table-cell;
+    vertical-align: middle;
   }
   .el-lh-logo {
-    width: 36px;
-    height: 36px;
+    display: block;
+    max-width: 64px;
+    max-height: 44px;
+    width: auto;
+    height: auto;
     object-fit: contain;
-    border-radius: 7px;
-    flex-shrink: 0;
+    background: transparent;
+    border: none;
   }
   .el-lh-monogram {
-    width: 36px;
-    height: 36px;
+    width: 38px;
+    height: 38px;
     border-radius: 8px;
     display: flex;
     align-items: center;
@@ -59,7 +79,6 @@ export const PRINT_LETTERHEAD_CSS = `
     font-size: 14px;
     background: var(--lh-primary, #d4af37);
     color: #0f172a;
-    flex-shrink: 0;
   }
   .el-lh-name {
     font-size: 14px;
@@ -85,10 +104,11 @@ export const PRINT_LETTERHEAD_CSS = `
     color: #926c06;
   }
   .el-lh-meta {
+    width: 32%;
     text-align: end;
     font-size: 10px;
     color: #64748b;
-    flex-shrink: 0;
+    padding-inline-start: 16pt;
   }
   .el-lh-footer {
     margin-top: 14px;
@@ -100,6 +120,13 @@ export const PRINT_LETTERHEAD_CSS = `
   }
 `;
 
+export function formatRtlBalancedCodes(raw: string): string {
+  const text = String(raw || '');
+  return text.replace(/\(([A-Za-z0-9×x+\-._/:,\s]{1,48})\)/g, (m, inner) =>
+    /[A-Za-z0-9]/.test(inner) ? `<bdi dir="ltr">${escapeHtml(m)}</bdi>` : escapeHtml(m)
+  );
+}
+
 export function buildPrintLetterheadHtml(opts: PrintLetterheadOptions): {
   headerHtml: string;
   footerHtml: string;
@@ -109,25 +136,30 @@ export function buildPrintLetterheadHtml(opts: PrintLetterheadOptions): {
   const primaryColor = safeColor(opts.primaryColor, '#D4AF37');
   const ts = opts.exportedAtIso || new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
   const ref = (opts.referenceId || '-').trim();
+  const tsMetaHtml = isAr
+    ? `<div dir="rtl">تاريخ الإصدار: <bdi dir="ltr">${escapeHtml(ts)}</bdi></div>`
+    : `<div dir="ltr">${escapeHtml(ts)}</div>`;
 
   if (opts.scope === 'PLATFORM') {
     const scopeLabel = isAr ? 'منصة إيفنت ليدجر السيادية' : 'EventLedger Sovereign Platform';
-    const svgCrest = `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 40 40" style="flex-shrink:0"><rect x="1" y="1" width="38" height="38" rx="9" fill="#0F172A" stroke="${primaryColor}" stroke-width="2"/><path d="M12 11h16v4H16v3.5h10v3.8H16V26h12v4H12V11z" fill="${primaryColor}"/></svg>`;
+    const svgCrest = `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 40 40"><rect x="1" y="1" width="38" height="38" rx="9" fill="#0F172A" stroke="${primaryColor}" stroke-width="2"/><path d="M12 11h16v4H16v3.5h10v3.8H16V26h12v4H12V11z" fill="${primaryColor}"/></svg>`;
     const headerHtml = `<div class="el-lh-header" style="--lh-primary:${primaryColor};">
-      <div class="el-lh-brand">
-        ${svgCrest}
-        <div>
-          <div class="el-lh-name">${escapeHtml(isAr ? 'إيفنت ليدجر | EventLedger' : 'EventLedger | إيفنت ليدجر')}</div>
-          <div class="el-lh-sub">${escapeHtml(opts.documentTitle)}</div>
-          <div class="el-lh-attr">${escapeHtml(scopeLabel)}</div>
+      <div class="el-lh-cell el-lh-brand-cell">
+        <div class="el-lh-brand">
+          <div class="el-lh-logo-cell">${svgCrest}</div>
+          <div class="el-lh-text-cell">
+            <div class="el-lh-name"><bdi dir="rtl">إيفنت ليدجر</bdi> &nbsp;•&nbsp; <bdi dir="ltr">EventLedger</bdi></div>
+            <div class="el-lh-sub">${escapeHtml(opts.documentTitle)}</div>
+            <div class="el-lh-attr">${escapeHtml(scopeLabel)}</div>
+          </div>
         </div>
       </div>
-      <div class="el-lh-meta" dir="ltr">
-        <div>#${escapeHtml(ref)}</div>
-        <div>${escapeHtml(ts)}</div>
+      <div class="el-lh-cell el-lh-meta">
+        <div><bdi dir="ltr">#${escapeHtml(ref)}</bdi></div>
+        ${tsMetaHtml}
       </div>
     </div>`;
-    const footerHtml = `<div class="el-lh-footer">${escapeHtml(scopeLabel)} · <span dir="ltr">${escapeHtml(ref)} · ${escapeHtml(ts)}</span></div>`;
+    const footerHtml = `<div class="el-lh-footer">${escapeHtml(scopeLabel)} · <bdi dir="ltr">${escapeHtml(ref)} · ${escapeHtml(ts)}</bdi></div>`;
     return { headerHtml, footerHtml, primaryColor };
   }
 
@@ -137,27 +169,29 @@ export function buildPrintLetterheadHtml(opts: PrintLetterheadOptions): {
   const markHtml = safeLogo
     ? `<img src="${escapeHtml(safeLogo)}" alt="${escapeHtml(venue)}" class="el-lh-logo" onerror="this.style.display='none'" />`
     : `<div class="el-lh-monogram">${escapeHtml(initial)}</div>`;
-  const attrLine = isAr ? 'مدعوم من إيفنت ليدجر · Powered by EventLedger' : 'Powered by EventLedger · مدعوم من إيفنت ليدجر';
+  const attrHtml = `<bdi dir="rtl">مدعوم من إيفنت ليدجر</bdi> &nbsp;•&nbsp; <bdi dir="ltr">Powered by EventLedger</bdi>`;
   const contactParts: string[] = [];
   if (opts.addressLine?.trim()) contactParts.push(escapeHtml(opts.addressLine.trim()));
-  if (opts.phoneLine?.trim()) contactParts.push(`<span dir="ltr">${escapeHtml(opts.phoneLine.trim())}</span>`);
+  if (opts.phoneLine?.trim()) contactParts.push(`<bdi dir="ltr">${escapeHtml(opts.phoneLine.trim())}</bdi>`);
   const contactHtml = contactParts.length > 0 ? `<div class="el-lh-contact">${contactParts.join(' · ')}</div>` : '';
 
   const headerHtml = `<div class="el-lh-header" style="--lh-primary:${primaryColor};">
-    <div class="el-lh-brand">
-      ${markHtml}
-      <div>
-        <div class="el-lh-name">${escapeHtml(venue)}</div>
-        <div class="el-lh-sub">${escapeHtml(opts.documentTitle)}</div>
-        ${contactHtml}
-        <div class="el-lh-attr">${escapeHtml(attrLine)}</div>
+    <div class="el-lh-cell el-lh-brand-cell">
+      <div class="el-lh-brand">
+        <div class="el-lh-logo-cell">${markHtml}</div>
+        <div class="el-lh-text-cell">
+          <div class="el-lh-name">${escapeHtml(venue)}</div>
+          <div class="el-lh-sub">${escapeHtml(opts.documentTitle)}</div>
+          ${contactHtml}
+          <div class="el-lh-attr">${attrHtml}</div>
+        </div>
       </div>
     </div>
-    <div class="el-lh-meta" dir="ltr">
-      <div>#${escapeHtml(ref)}</div>
-      <div>${escapeHtml(ts)}</div>
+    <div class="el-lh-cell el-lh-meta">
+      <div><bdi dir="ltr">#${escapeHtml(ref)}</bdi></div>
+      ${tsMetaHtml}
     </div>
   </div>`;
-  const footerHtml = `<div class="el-lh-footer">${escapeHtml(venue)} · <strong>${escapeHtml(attrLine)}</strong> · <span dir="ltr">${escapeHtml(ts)}</span></div>`;
+  const footerHtml = `<div class="el-lh-footer">${escapeHtml(venue)} · <strong>${attrHtml}</strong> · <bdi dir="ltr">${escapeHtml(ts)}</bdi></div>`;
   return { headerHtml, footerHtml, primaryColor };
 }

@@ -160,40 +160,164 @@ class ImportExportService:
         return {"entity_type": "guests", "imported_rows": imported, "skipped_rows": skipped, "errors": errors}
 
     @staticmethod
+    def _sniff_image_mime(raw: bytes, fallback_mime: Optional[str] = None) -> Optional[str]:
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if raw.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            return "image/webp"
+        if raw.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        head = raw[:1024].lstrip().decode("utf-8", errors="ignore").lower()
+        if head.startswith("<svg") or ("<svg" in head and "xmlns" in head):
+            if "<script" in head or "<foreignobject" in head or "javascript:" in head:
+                return None
+            return "image/svg+xml"
+        if fallback_mime and fallback_mime.startswith("image/"):
+            return fallback_mime
+        return None
+
+    @staticmethod
+    def _encode_image_data_uri(raw: bytes, fallback_mime: Optional[str] = None) -> Optional[str]:
+        if not raw or len(raw) > 2 * 1024 * 1024:
+            return None
+        mime = ImportExportService._sniff_image_mime(raw, fallback_mime)
+        if not mime:
+            return None
+        if mime == "image/webp":
+            try:
+                from PIL import Image  # type: ignore
+
+                with Image.open(io.BytesIO(raw)) as img:
+                    buf = io.BytesIO()
+                    img.convert("RGBA").save(buf, format="PNG")
+                    raw = buf.getvalue()
+                    mime = "image/png"
+            except Exception:
+                pass
+        return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+    @staticmethod
     def _resolve_logo_data_uri(branding: Optional[TenantBranding]) -> Optional[str]:
         if not branding:
             return None
-        raw_url = (branding.logo_light_url or branding.logo_dark_url or "").strip()
-        if not raw_url:
+        candidates: list[str] = []
+        for attr in ("logo_light_url", "logo_dark_url", "favicon_url"):
+            val = (getattr(branding, attr, None) or "").strip()
+            if val and val not in candidates:
+                candidates.append(val)
+        if not candidates:
             return None
-        if _SAFE_INLINE_IMAGE_RE.match(raw_url) and len(raw_url) <= 512 * 1024:
-            return raw_url
+
         roots: list[tuple[str, Path]] = [
             ("/media/", MEDIA_ROOT),
             ("/uploads/", Path(settings.UPLOAD_DIR)),
             ("/", _PUBLIC_ASSETS_ROOT),
         ]
-        for prefix, root_dir in roots:
-            if not raw_url.startswith(prefix):
+
+        for raw_url in candidates:
+            if _SAFE_INLINE_IMAGE_RE.match(raw_url) and len(raw_url) <= 1024 * 1024:
+                header, _, payload = raw_url.partition(",")
+                try:
+                    decoded = base64.b64decode(payload, validate=False)
+                    fallback = header[5:].split(";", 1)[0].strip().lower()
+                    encoded = ImportExportService._encode_image_data_uri(decoded, fallback)
+                    if encoded:
+                        return encoded
+                except Exception:
+                    continue
                 continue
-            try:
-                rel = raw_url[len(prefix) :].lstrip("/").split("?", 1)[0]
-                if not rel or ".." in Path(rel).parts:
-                    return None
-                root_resolved = root_dir.resolve()
-                candidate = (root_resolved / rel).resolve()
-                if root_resolved not in candidate.parents or not candidate.is_file():
+
+            normalized = raw_url
+            if raw_url.lower().startswith(("http://", "https://")):
+                from urllib.parse import urlparse
+
+                normalized = urlparse(raw_url).path or ""
+
+            for prefix, root_dir in roots:
+                if not normalized.startswith(prefix):
                     continue
-                mime, _ = mimetypes.guess_type(str(candidate))
-                if not mime or not mime.startswith("image/"):
+                try:
+                    rel = normalized[len(prefix) :].lstrip("/").split("?", 1)[0]
+                    if not rel or ".." in Path(rel).parts:
+                        continue
+                    root_resolved = root_dir.resolve()
+                    candidate = (root_resolved / rel).resolve()
+                    if root_resolved not in candidate.parents or not candidate.is_file():
+                        continue
+                    guessed_mime, _ = mimetypes.guess_type(str(candidate))
+                    raw = candidate.read_bytes()
+                    encoded = ImportExportService._encode_image_data_uri(raw, guessed_mime)
+                    if encoded:
+                        return encoded
+                except Exception:
                     continue
-                raw = candidate.read_bytes()
-                if len(raw) > 2 * 1024 * 1024:
-                    continue
-                return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-            except Exception:
-                return None
         return None
+
+    @staticmethod
+    def _format_rtl_balanced_codes(raw: str) -> str:
+        """RTL/Bidi Fix #1: Wrap parenthesized LTR codes including both parens in <bdi dir='ltr'>."""
+        text = str(raw or "")
+        out: list[str] = []
+        last = 0
+        for m in re.finditer(r"\(([A-Za-z0-9×x+\-._/:,\s]{1,48})\)", text):
+            if m.start() > last:
+                out.append(html.escape(text[last : m.start()]))
+            if re.search(r"[A-Za-z0-9]", m.group(1)):
+                out.append(f"<bdi dir='ltr'>{html.escape(m.group(0))}</bdi>")
+            else:
+                out.append(html.escape(m.group(0)))
+            last = m.end()
+        if last < len(text):
+            out.append(html.escape(text[last:]))
+        return "".join(out)
+
+    @staticmethod
+    def _render_bilingual_pill(ar_label: str, en_label: str) -> str:
+        """RTL/Bidi Fix #2: Non-splitting bilingual pill badge."""
+        return f"<bdi dir='rtl'>{html.escape(ar_label)}</bdi> &nbsp;•&nbsp; <bdi dir='ltr'>{html.escape(en_label)}</bdi>"
+
+    @staticmethod
+    def _format_rtl_label_value(label_ar: str, value: str) -> str:
+        """RTL/Bidi Fix #3: Proper RTL label-before-value order."""
+        return f"<span dir='rtl'>{html.escape(label_ar)}: <bdi dir='ltr'>{html.escape(str(value or '-'))}</bdi></span>"
+
+    @staticmethod
+    def _humanize_enum_pill(raw: Optional[str], locale: str = "ar") -> str:
+        key = str(raw or "").strip().upper()
+        table = {
+            "VALID": ("ساري للدخول", "Valid"),
+            "USED": ("مستخدم مسبقاً", "Used"),
+            "EXPIRED": ("منتهي الصلاحية", "Expired"),
+            "NOT_YET_VALID": ("لم يبدأ بعد", "Not Yet Valid"),
+            "APPROVED": ("معتمد", "Approved"),
+            "REVOKED": ("ملغي", "Revoked"),
+            "PENDING": ("قيد الانتظار", "Pending"),
+            "CONFIRMED": ("مؤكد", "Confirmed"),
+            "POSTED": ("معتمد ومرحل", "Posted"),
+            "DRAFT": ("مسودة", "Draft"),
+            "PAID": ("مدفوع", "Paid"),
+            "UNPAID": ("غير مدفوع", "Unpaid"),
+            "PARTIAL": ("مدفوع جزئياً", "Partial"),
+            "ACTIVE": ("نشط", "Active"),
+            "CLEAR": ("خالص", "Clear"),
+            "VIP_PASS": ("بطاقة كبار الشخصيات", "VIP Pass"),
+            "ATTENDEE_PASS": ("بطاقة حضور", "Attendee Pass"),
+            "GUEST_PASS": ("بطاقة ضيف", "Guest Pass"),
+            "STAFF_PASS": ("تصريح طاقم", "Staff Pass"),
+            "VENDOR_PASS": ("تصريح مورد", "Vendor Pass"),
+            "MEDIA_PASS": ("تصريح إعلامي", "Media Pass"),
+            "VIP": ("كبار الشخصيات", "VIP"),
+            "GENERAL": ("عام", "General"),
+            "SINGLE_ENTRY": ("دخول لمرة واحدة", "Single Entry"),
+        }
+        entry = table.get(key)
+        if not entry:
+            return f"<bdi dir='ltr'>{html.escape(str(raw or '-'))}</bdi>"
+        if locale == "ar":
+            return ImportExportService._render_bilingual_pill(entry[0], entry[1])
+        return f"<bdi dir='ltr'>{html.escape(entry[1])}</bdi>"
 
     @staticmethod
     def _safe_hex_color(value: Optional[str], default: str) -> str:
@@ -348,28 +472,38 @@ class ImportExportService:
         if loc_line:
             contact_pieces.append(html.escape(loc_line))
         if phone_line:
-            contact_pieces.append(f"<span dir='ltr'>{html.escape(phone_line)}</span>")
+            contact_pieces.append(f"<bdi dir='ltr'>{html.escape(phone_line)}</bdi>")
         contact_html = (
             f"<div class='lh-contact'>{' · '.join(contact_pieces)}</div>" if contact_pieces else ""
         )
-        badge_html = f"<div class='badge'>{html.escape(status_badge)}</div>" if status_badge else ""
+        badge_html = (
+            f"<div class='badge'>{ImportExportService._humanize_enum_pill(status_badge, locale)}</div>"
+            if status_badge
+            else ""
+        )
+        issue_meta = (
+            ImportExportService._format_rtl_label_value("تاريخ الإصدار", ts_str)
+            if is_rtl
+            else f"Issued: <bdi dir='ltr'>{html.escape(ts_str)}</bdi>"
+        )
         header_html = (
             "<div class='banner'>"
+            "<div class='lh-cell lh-brand-cell'>"
             "<div class='brand'>"
-            f"{brand_mark_html}"
-            "<div>"
-            f"<div class='title'>{html.escape(tenant_label)}</div>"
-            f"<div class='subtitle'>{html.escape(doc_title)} · <span dir='ltr'>#{html.escape(ref_clean)}</span> · <span dir='ltr'>{html.escape(ts_str)}</span></div>"
+            f"<div class='brand-logo-cell'>{brand_mark_html}</div>"
+            "<div class='brand-text-cell'>"
+            f"<div class='title'>{ImportExportService._format_rtl_balanced_codes(tenant_label)}</div>"
+            f"<div class='subtitle'>{ImportExportService._format_rtl_balanced_codes(doc_title)} · <bdi dir='ltr'>#{html.escape(ref_clean)}</bdi> · {issue_meta}</div>"
             f"{contact_html}"
-            f"<div class='lh-attribution'>{html.escape(attr_text)}</div>"
-            "</div></div>"
-            f"<div class='lh-meta'>{badge_html}<div class='lh-ts' dir='ltr'>/{html.escape(tenant.slug)}</div></div>"
+            f"<div class='lh-attribution'>{ImportExportService._render_bilingual_pill('مدعوم من إيفنت ليدجر', 'Powered by EventLedger')}</div>"
+            "</div></div></div>"
+            f"<div class='lh-cell lh-meta'>{badge_html}<div class='lh-ts'><bdi dir='ltr'>/{html.escape(tenant.slug)}</bdi></div></div>"
             "</div>"
         )
-        extra_html = f"<div>{html.escape(extra_footer)}</div>" if extra_footer else ""
+        extra_html = f"<div>{ImportExportService._format_rtl_balanced_codes(extra_footer)}</div>" if extra_footer else ""
         footer_html = (
             f"<div class='footer'>{extra_html}"
-            f"<div>{html.escape(tenant_label)} · <strong>{html.escape(attr_text)}</strong> · <span dir='ltr'>{html.escape(ref_clean)} · {html.escape(ts_str)}</span></div>"
+            f"<div>{ImportExportService._format_rtl_balanced_codes(tenant_label)} · <strong>{ImportExportService._render_bilingual_pill('مدعوم من إيفنت ليدجر', 'Powered by EventLedger')}</strong> · <bdi dir='ltr'>{html.escape(ref_clean)} · {html.escape(ts_str)}</bdi></div>"
             "</div>"
         )
         fallback_lines = [
@@ -385,23 +519,29 @@ class ImportExportService:
         safe_primary = ImportExportService._safe_hex_color(primary, "#D4AF37")
         safe_accent = ImportExportService._safe_hex_color(accent, "#0F172A")
         return (
-            f"@page {{ size: A4; margin: 16mm; }} "
+            f"@page {{ size: A4; margin: 14mm; }} "
+            f"bdi {{ unicode-bidi: isolate; }} "
             f"body {{ font-family: 'DejaVu Sans', sans-serif; color: #0f172a; font-size: 12px; line-height: 1.55; direction: {direction}; }} "
-            f".banner {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; border-bottom: 3px solid {safe_primary}; padding-bottom: 12px; margin-bottom: 16px; }} "
-            f".brand {{ display: flex; align-items: center; gap: 10px; }} "
-            f".logo {{ max-height: 50px; max-width: 120px; border-radius: 6px; object-fit: contain; }} "
-            f".lh-monogram {{ width: 40px; height: 40px; border-radius: 9px; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 16px; }} "
-            f".lh-meta {{ text-align: end; }} "
+            f".banner {{ display: table; width: 100%; border-collapse: separate; border-bottom: 3px solid {safe_primary}; padding-bottom: 12px; margin-bottom: 14px; page-break-inside: avoid; }} "
+            f".lh-cell {{ display: table-cell; vertical-align: middle; }} "
+            f".lh-brand-cell {{ width: 70%; padding-inline-end: 16pt; }} "
+            f".lh-meta {{ width: 30%; text-align: end; padding-inline-start: 16pt; }} "
+            f".brand {{ display: table; border-collapse: separate; }} "
+            f".brand-logo-cell {{ display: table-cell; vertical-align: middle; padding-inline-end: 14pt; }} "
+            f".brand-text-cell {{ display: table-cell; vertical-align: middle; }} "
+            f".logo {{ display: block; max-height: 54px; max-width: 110px; width: auto; height: auto; object-fit: contain; background: transparent; border: none; }} "
+            f".lh-monogram {{ width: 42px; height: 42px; border-radius: 9px; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 16px; }} "
             f".lh-contact {{ color: #475569; font-size: 10px; margin-top: 2px; }} "
             f".lh-attribution {{ color: #926c06; font-size: 10px; font-weight: bold; margin-top: 3px; }} "
             f".lh-ts {{ color: #64748b; font-size: 10px; margin-top: 4px; }} "
-            f".title {{ color: {safe_primary}; font-size: 18px; font-weight: bold; margin: 0; }} "
-            f".subtitle {{ color: #475569; font-size: 11px; margin-top: 2px; }} "
-            f".badge {{ display: inline-block; background: {safe_accent}; color: #fff; padding: 4px 10px; border-radius: 999px; font-size: 10px; font-weight: bold; }} "
-            f".grid {{ display: table; width: 100%; border-collapse: separate; border-spacing: 8px; margin-bottom: 12px; }} "
+            f".title {{ color: {safe_primary}; font-size: 17px; font-weight: bold; margin: 0; }} "
+            f".subtitle {{ color: #475569; font-size: 10.5px; margin-top: 2px; }} "
+            f".badge {{ display: inline-block; background: {safe_accent}; color: #fff; padding: 4px 11px; border-radius: 999px; font-size: 10px; font-weight: bold; white-space: nowrap; }} "
+            f".grid {{ display: table; width: 100%; border-collapse: separate; border-spacing: 8px; margin-bottom: 12px; page-break-inside: avoid; }} "
             f".box {{ display: table-cell; width: 50%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; background: #f8fafc; vertical-align: top; }} "
             f".box h4 {{ margin: 0 0 6px 0; font-size: 11px; color: {safe_primary}; text-transform: uppercase; }} "
-            f".qr-wrap {{ text-align: center; border: 2px solid {safe_primary}; border-radius: 12px; padding: 14px; background: #ffffff; margin: 12px 0; }} "
+            f".qr-wrap {{ text-align: center; border: 2px solid {safe_primary}; border-radius: 12px; padding: 12px; background: #ffffff; margin: 10px 0; page-break-inside: avoid; }} "
+            f".badge-page {{ page-break-inside: avoid; break-inside: avoid; }} "
             f"table.data {{ width: 100%; border-collapse: collapse; margin-top: 12px; }} "
             f"table.data th, table.data td {{ border: 1px solid #cbd5e1; padding: 8px 10px; text-align: start; font-size: 11px; }} "
             f"table.data th {{ background-color: #f1f5f9; font-weight: bold; color: #1e293b; }} "
@@ -1140,7 +1280,10 @@ class ImportExportService:
             else "-"
         )
         hall_label = ((hall.name_ar if is_rtl else hall.name) if hall else "-")
-        allowance_label = "دخول لمرة واحدة (SINGLE_ENTRY)" if is_rtl else "Single Entry (SINGLE_ENTRY)"
+        allowance_html = ImportExportService._humanize_enum_pill("SINGLE_ENTRY", locale)
+        pass_tier_html = ImportExportService._humanize_enum_pill(gp.pass_type, locale)
+        category_html = ImportExportService._humanize_enum_pill(gp.clearance_category, locale)
+        validity_pill_html = ImportExportService._humanize_enum_pill(validity_state, locale)
         doc_title = "بطاقة وتصريح دخول البوابة QR" if is_rtl else "Gate Pass & VIP QR Entry Ticket"
         header_html, footer_html, base_fallback = ImportExportService.build_brand_letterhead(
             scope="TENANT",
@@ -1163,25 +1306,26 @@ class ImportExportService:
         html_content = (
             f'<!DOCTYPE html><html lang="{locale}" dir="{direction}"><head><meta charset="utf-8" />'
             f"<style>{ImportExportService._base_styles(direction, primary, accent)}</style></head><body>"
+            f"<div class='badge-page'>"
             f"{header_html}"
             f"<div class='qr-wrap'>"
             f"{qr_svg}"
-            f"<div dir='ltr' style='margin-top:10px;font-family:monospace;font-size:13px;font-weight:bold;color:#0F172A;'>{html.escape(gp.qr_token)}</div>"
+            f"<div dir='ltr' style='margin-top:8px;font-family:monospace;font-size:13px;font-weight:bold;color:#0F172A;'><bdi dir='ltr'>{html.escape(gp.qr_token)}</bdi></div>"
             f"</div>"
             f"<div class='grid'>"
             f"<div class='box'><h4>{'بيانات حامل التصريح' if is_rtl else 'Pass Holder Details'}</h4>"
-            f"<div><strong>{html.escape(gp.holder_name)}</strong></div>"
-            f"<div>{'الفئة:' if is_rtl else 'Pass Tier:'} <span dir='ltr'>{html.escape(gp.pass_type)} ({html.escape(gp.clearance_category)})</span></div>"
-            f"<div>{'الجهة:' if is_rtl else 'Organization:'} {html.escape(gp.organization or '-')}</div>"
-            f"<div>{'حصة الدخول:' if is_rtl else 'Entry Allowance:'} {html.escape(allowance_label)}</div></div>"
+            f"<div><strong>{ImportExportService._format_rtl_balanced_codes(gp.holder_name)}</strong></div>"
+            f"<div>{'الفئة:' if is_rtl else 'Pass Tier:'} {pass_tier_html} · {category_html}</div>"
+            f"<div>{'الجهة:' if is_rtl else 'Organization:'} {ImportExportService._format_rtl_balanced_codes(gp.organization or '-')}</div>"
+            f"<div>{'حصة الدخول:' if is_rtl else 'Entry Allowance:'} {allowance_html}</div></div>"
             f"<div class='box'><h4>{'نطاق صلاحية التصريح والفعالية' if is_rtl else 'Pass Validity Window & Event'}</h4>"
-            f"<div><strong>{html.escape(event.event_code if event else '-')}</strong>{(' — ' + html.escape(event.title)) if (event and event.title) else ''}</div>"
-            f"<div>{'القاعة:' if is_rtl else 'Hall:'} {html.escape(hall_label)}</div>"
-            f"<div>{'تاريخ الفعالية:' if is_rtl else 'Event Date & Time:'} <span dir='ltr'>{html.escape(event_date_str)} · {html.escape(event_window_str)}</span></div>"
-            f"<div>{'صالح من:' if is_rtl else 'Valid From:'} <span dir='ltr'>{html.escape(valid_from_str)}</span></div>"
-            f"<div>{'صالح حتى:' if is_rtl else 'Valid Until:'} <span dir='ltr'>{html.escape(valid_until_str)}</span></div>"
-            f"<div>{'الحالة الحالية:' if is_rtl else 'Current Status:'} <strong>{html.escape(validity_label)}</strong></div></div>"
+            f"<div><bdi dir='ltr'><strong>{html.escape(event.event_code if event else '-')}</strong></bdi>{(' — ' + ImportExportService._format_rtl_balanced_codes(event.title)) if (event and event.title) else ''}</div>"
+            f"<div>{'القاعة:' if is_rtl else 'Hall:'} {ImportExportService._format_rtl_balanced_codes(hall_label)}</div>"
+            f"<div>{ImportExportService._format_rtl_label_value('تاريخ الفعالية', f'{event_date_str} · {event_window_str}') if is_rtl else f'Event Date & Time: <bdi dir=\"ltr\">{html.escape(event_date_str)} · {html.escape(event_window_str)}</bdi>'}</div>"
+            f"<div>{ImportExportService._format_rtl_label_value('صالح من', valid_from_str) if is_rtl else f'Valid From: <bdi dir=\"ltr\">{html.escape(valid_from_str)}</bdi>'}</div>"
+            f"<div>{ImportExportService._format_rtl_label_value('صالح حتى', valid_until_str) if is_rtl else f'Valid Until: <bdi dir=\"ltr\">{html.escape(valid_until_str)}</bdi>'}</div>"
+            f"<div>{'الحالة الحالية:' if is_rtl else 'Current Status:'} <strong>{validity_pill_html}</strong></div></div>"
             f"</div>"
-            f"{footer_html}</body></html>"
+            f"{footer_html}</div></body></html>"
         )
         return ImportExportService._html_to_pdf_bytes(html_content, fallback_lines=fallback_lines)
