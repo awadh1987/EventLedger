@@ -13,6 +13,7 @@ import app.models.events_extensions  # noqa: F401
 import app.models.governance  # noqa: F401
 import app.models.backups  # noqa: F401
 import app.models.agent  # noqa: F401
+import app.models.invitations  # noqa: F401
 from app.routers import (
     admin,
     agent,
@@ -24,6 +25,7 @@ from app.routers import (
     contracts_ai,
     finance,
     governance,
+    invitations,
     lifecycle_ops,
     offline_sync,
     phase6_ops,
@@ -132,6 +134,7 @@ app.include_router(comms_settings.router)
 app.include_router(users_rbac.router)
 app.include_router(governance.router)
 app.include_router(offline_sync.router)
+app.include_router(invitations.router)
 
 
 _PROTECTED_CACHE_PREFIXES = (

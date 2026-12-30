@@ -22,6 +22,7 @@ import {
   LayoutTemplate,
   Loader2,
   Lock,
+  MailOpen,
   MessageSquare,
   QrCode,
   RefreshCw,
@@ -914,6 +915,12 @@ export default function ClientPortalDashboard() {
       : tenantPath(locale, tenantSlug, `/portal/events/${activeEvent.id}/floor-plan`)
     : '#';
 
+  const invitationHref = activeEvent
+    ? isNativeBuild()
+      ? tenantPath(locale, tenantSlug, `/invitation/_/?eventId=${encodeURIComponent(activeEvent.id)}`)
+      : tenantPath(locale, tenantSlug, `/invitation/${activeEvent.id}`)
+    : '#';
+
   const tabs: { id: PortalTab; labelAr: string; labelEn: string }[] = [
     { id: 'EVENTS_APPROVALS', labelAr: 'الفعاليات والاعتمادات', labelEn: 'Events & Approvals' },
     { id: 'INVOICES_PAYMENTS', labelAr: 'الفواتير والدفعات', labelEn: 'Invoices & Payments' },
@@ -1027,6 +1034,18 @@ export default function ClientPortalDashboard() {
                 <CalendarPlus className="h-4 w-4" />
                 <span>{tr('إضافة للتقويم (.ics)', 'Add to Calendar (.ics)')}</span>
               </button>
+            )}
+
+            {activeEvent && (
+              <a
+                href={invitationHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex min-h-[44px] items-center gap-2 rounded-xl border border-emerald-600/40 bg-emerald-50 px-4 py-2 text-xs font-bold text-emerald-900 transition hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-950/50 dark:text-emerald-200 dark:hover:bg-emerald-900/60"
+              >
+                <MailOpen className="h-4 w-4" />
+                <span>{tr('معاينة ومشاركة دعوة الزفاف', 'Preview & Share Wedding Invitation')}</span>
+              </a>
             )}
 
             {activeEvent && (

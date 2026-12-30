@@ -370,8 +370,13 @@ export function EventLedgerAiConciergeWidget({ locale }: { locale: "ar" | "en" }
     };
   }, []);
 
-  // Yield completely when authenticated (zero duplicate widgets!)
-  if (isAuthenticated) return null;
+  // Yield completely when authenticated (zero duplicate widgets!) or on public invitation pages
+  if (
+    isAuthenticated ||
+    /^\/(?:(?:ar|en)(?:\/t\/[a-z0-9-]+)?)?\/invitation(?:\/|$)/i.test(pathname)
+  ) {
+    return null;
+  }
 
   const stopSpeech = () => {
     sessionRef.current += 1;

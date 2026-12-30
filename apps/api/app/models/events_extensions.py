@@ -54,6 +54,9 @@ class EventGuest(UUIDPkMixin, TenantOwnedMixin, Base):
     dietary_notes: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     table_label: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     rsvp_status: Mapped[RsvpStatus] = mapped_column(Enum(RsvpStatus), default=RsvpStatus.INVITED)
+    email: Mapped[Optional[str]] = mapped_column(String(160), nullable=True, index=True)
+    pass_code: Mapped[Optional[str]] = mapped_column(String(60), nullable=True, index=True)
+    invitation_meta_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     gate_pass_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         ForeignKey("gate_passes.id", ondelete="SET NULL"), nullable=True
     )

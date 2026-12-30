@@ -17,6 +17,7 @@ import app.models.governance  # noqa: F401
 import app.models.accounting  # noqa: F401
 import app.models.backups  # noqa: F401
 import app.models.agent  # noqa: F401
+import app.models.invitations  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

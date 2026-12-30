@@ -1,10 +1,14 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import { EyeOff, Sparkles, Volume2, WifiOff } from 'lucide-react';
 import { useAgentDock } from '@/components/agent/AgentDockProvider';
 
+const INVITATION_ROUTE_RE = /^\/(?:(?:ar|en)(?:\/t\/[a-z0-9-]+)?)?\/invitation(?:\/|$)/i;
+
 export function AgentFloatingTrigger({ locale }: { locale: 'ar' | 'en' }) {
+  const pathname = usePathname() || '';
   const {
     isAuthenticated,
     isLauncherHidden,
@@ -34,8 +38,8 @@ export function AgentFloatingTrigger({ locale }: { locale: 'ar' | 'en' }) {
     return () => document.removeEventListener('pointerdown', onPointer);
   }, [hideMenuOpen]);
 
-  // Strict privacy & zero-DOM-footprint rule: when hidden or unauthenticated or drawer is open, render NOTHING.
-  if (!isAuthenticated || isLauncherHidden || drawerOpen) {
+  // Strict privacy & zero-DOM-footprint rule: when hidden, unauthenticated, drawer open, or on public invitation page, render NOTHING.
+  if (!isAuthenticated || isLauncherHidden || drawerOpen || INVITATION_ROUTE_RE.test(pathname)) {
     return null;
   }
 

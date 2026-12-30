@@ -4,8 +4,9 @@
   "private": true,
   "scripts": {
     "dev": "next dev -p 3000",
-    "build": "next build",
-    "build:native": "cross-env BUILD_TARGET=NATIVE NEXT_PUBLIC_BUILD_TARGET=NATIVE next build",
+    "build:invitation": "node scripts/build-invitation.mjs",
+    "build": "node scripts/build-invitation.mjs && next build",
+    "build:native": "node scripts/build-invitation.mjs && cross-env BUILD_TARGET=NATIVE NEXT_PUBLIC_BUILD_TARGET=NATIVE next build",
     "start": "next start -p 3000",
     "lint": "tsc --noEmit"
   },
