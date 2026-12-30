@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Optional
@@ -14,6 +15,7 @@ from app.models.tenant import Tenant
 
 router = APIRouter(prefix="/api/v1/public/releases", tags=["Public Native Releases"])
 
+_LOGGER = logging.getLogger(__name__)
 _RELEASES_DIR = Path(__file__).resolve().parents[4] / "apps" / "web" / "public" / "releases"
 _SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}$")
 
@@ -48,8 +50,8 @@ def _load_manifest() -> dict:
             data = json.loads(manifest_file.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("artifacts"), dict):
                 return data
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.warning("Failed to parse releases manifest: %s", type(exc).__name__)
     artifacts: dict = {}
     for plat, info in _DEFAULT_FILES.items():
         fp = _RELEASES_DIR / info["filename"]
@@ -143,9 +145,10 @@ async def download_release_artifact(
 
     manifest = _load_manifest()
     art = (manifest.get("artifacts") or {}).get(key) or {}
-    filename = art.get("filename") or _DEFAULT_FILES[key]["filename"]
-    file_path = _RELEASES_DIR / filename
-    if not file_path.is_file():
+    filename = Path(str(art.get("filename") or _DEFAULT_FILES[key]["filename"])).name
+    releases_root = _RELEASES_DIR.resolve()
+    file_path = (releases_root / filename).resolve()
+    if not file_path.is_relative_to(releases_root) or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Release package not available yet")
 
     sha = art.get("sha256") or _sha256_file(file_path)

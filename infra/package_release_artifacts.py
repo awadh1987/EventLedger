@@ -1,3 +1,4 @@
+import sys
 #!/usr/bin/env python3
 """Package verifiable EventLedger Windows (.exe) and Android (.apk) release artifacts.
 
@@ -229,7 +230,11 @@ def build_android_artifact(out_path: Path, capacitor_raw: str, built_at: str) ->
         jarsigner_bin = shutil.which("jarsigner")
         signed_by = "unsigned-zip"
         if keytool_bin and jarsigner_bin:
-            store_pw = "EventLedgerTempSign2026"
+            store_pw = os.environ.get("EL_KEYSTORE_PASSWORD", "")
+
+            if not store_pw:
+
+                raise SystemExit("EL_KEYSTORE_PASSWORD environment variable is required to sign artifacts")
             subprocess.run(
                 [
                     keytool_bin,
@@ -292,6 +297,8 @@ def build_android_artifact(out_path: Path, capacitor_raw: str, built_at: str) ->
 
 
 def main() -> None:
+    if "--allow-stub-overwrite" not in sys.argv:
+        raise SystemExit("Refusing to generate stub release artifacts without --allow-stub-overwrite (AUD-OPS-004).")
     RELEASES_DIR.mkdir(parents=True, exist_ok=True)
     built_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     tauri_meta = json.loads(TAURI_CONF.read_text(encoding="utf-8")) if TAURI_CONF.exists() else {}

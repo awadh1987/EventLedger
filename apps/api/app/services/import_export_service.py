@@ -46,20 +46,34 @@ class ImportExportService:
         return (raw_name or "").strip()
 
     @staticmethod
+    def _sanitize_csv_cell(val: object) -> object:
+        if isinstance(val, str):
+            if val.lstrip()[:1] in ("=", "+", "-", "@", "\t", "\r"):
+                return "'" + val
+        return val
+
+    @staticmethod
     def encode_csv_utf8_bom(rows: list[dict], fieldnames: list[str]) -> bytes:
         buf = io.StringIO()
         buf.write("\ufeff")
         writer = csv.DictWriter(buf, fieldnames=fieldnames)
         writer.writeheader()
         for r in rows:
-            writer.writerow({k: r.get(k, "") for k in fieldnames})
+            writer.writerow({k: ImportExportService._sanitize_csv_cell(r.get(k, "")) for k in fieldnames})
         return buf.getvalue().encode("utf-8")
 
     @staticmethod
-    def parse_csv_utf8_sig(file_bytes: bytes) -> list[dict]:
+    def parse_csv_utf8_sig(file_bytes: bytes, *, max_bytes: int = 5 * 1024 * 1024, max_rows: int = 5000) -> list[dict]:
+        if len(file_bytes) > max_bytes:
+            raise HTTPException(status_code=413, detail="CSV file exceeds maximum allowed size (5 MB)")
         text = file_bytes.decode("utf-8-sig")
         reader = csv.DictReader(io.StringIO(text))
-        return [dict(row) for row in reader]
+        rows: list[dict] = []
+        for idx, row in enumerate(reader):
+            if idx >= max_rows:
+                raise HTTPException(status_code=400, detail=f"CSV file exceeds maximum allowed rows ({max_rows})")
+            rows.append(dict(row))
+        return rows
 
     @staticmethod
     async def import_chart_of_accounts_csv(db: AsyncSession, tenant_id: uuid.UUID, file_bytes: bytes) -> dict:
@@ -107,13 +121,17 @@ class ImportExportService:
                 if not name:
                     skipped += 1
                     continue
+                stock = int(row.get("total_stock") or 0)
+                price = Decimal(str(row.get("unit_addon_price") or "0.00"))
+                if stock < 0 or price < Decimal("0.00"):
+                    raise ValueError("total_stock and unit_addon_price must be non-negative")
                 db.add(
                     InventoryItem(
                         tenant_id=tenant_id,
                         name=name,
                         category=(row.get("category") or "GENERAL").strip().upper(),
-                        total_stock=int(row.get("total_stock") or 0),
-                        unit_addon_price=Decimal(str(row.get("unit_addon_price") or "0.00")),
+                        total_stock=stock,
+                        unit_addon_price=price,
                     )
                 )
                 imported += 1
@@ -140,7 +158,9 @@ class ImportExportService:
                 if not holder_name:
                     skipped += 1
                     continue
-                qr_token = f"QR-{event.event_code}-{uuid.uuid4().hex[:8].upper()}"
+                import secrets
+
+                qr_token = f"QR-{event.event_code}-{secrets.token_hex(12).upper()}"
                 db.add(
                     GatePass(
                         tenant_id=tenant_id,
@@ -169,13 +189,8 @@ class ImportExportService:
             return "image/webp"
         if raw.startswith((b"GIF87a", b"GIF89a")):
             return "image/gif"
-        head = raw[:1024].lstrip().decode("utf-8", errors="ignore").lower()
-        if head.startswith("<svg") or ("<svg" in head and "xmlns" in head):
-            if "<script" in head or "<foreignobject" in head or "javascript:" in head:
-                return None
-            return "image/svg+xml"
-        if fallback_mime and fallback_mime.startswith("image/"):
-            return fallback_mime
+        if fallback_mime and fallback_mime.lower() in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+            return None
         return None
 
     @staticmethod
@@ -363,46 +378,10 @@ class ImportExportService:
 
     @staticmethod
     def _qr_svg_markup(token: str) -> str:
-        """Render a crisp deterministic 21x21 QR-like finder-pattern SVG matrix without external libs."""
-        size = 21
-        digest = hashlib.sha256((token or "EVENTLEDGER").encode("utf-8")).digest()
-        grid = [[False] * size for _ in range(size)]
+        """Render a real scannable ISO/IEC 18004 QR code SVG (Byte mode, ECC-M)."""
+        from app.core.qr_svg import qr_svg_markup
 
-        def _draw_finder(ox: int, oy: int) -> None:
-            for y in range(7):
-                for x in range(7):
-                    border = x in (0, 6) or y in (0, 6)
-                    core = 2 <= x <= 4 and 2 <= y <= 4
-                    grid[oy + y][ox + x] = border or core
-
-        _draw_finder(0, 0)
-        _draw_finder(size - 7, 0)
-        _draw_finder(0, size - 7)
-        for y in range(size):
-            for x in range(size):
-                in_tl = x < 8 and y < 8
-                in_tr = x >= size - 8 and y < 8
-                in_bl = x < 8 and y >= size - 8
-                if in_tl or in_tr or in_bl:
-                    continue
-                idx = y * size + x
-                byte = digest[idx % len(digest)]
-                bit = (byte >> ((idx + x + y) % 8)) & 1
-                grid[y][x] = bool(bit)
-
-        rects = [
-            f"<rect x='{x + 2}' y='{y + 2}' width='1' height='1' fill='#0F172A'/>"
-            for y in range(size)
-            for x in range(size)
-            if grid[y][x]
-        ]
-        vb = size + 4
-        return (
-            f"<svg xmlns='http://www.w3.org/2000/svg' width='168' height='168' viewBox='0 0 {vb} {vb}'>"
-            f"<rect x='0' y='0' width='{vb}' height='{vb}' rx='2' fill='#FFFFFF'/>"
-            + "".join(rects)
-            + "</svg>"
-        )
+        return qr_svg_markup((token or "EVENTLEDGER").strip(), size=168, margin=4)
 
     @staticmethod
     def build_brand_letterhead(
@@ -553,11 +532,23 @@ class ImportExportService:
         )
 
     @staticmethod
+    def _safe_weasyprint_url_fetcher(url: str) -> dict:
+        raw = (url or "").strip()
+        if re.match(r"^data:image/(?:png|jpeg|jpg|gif|webp);base64,", raw, flags=re.IGNORECASE):
+            from weasyprint import default_url_fetcher
+
+            return default_url_fetcher(raw)
+        raise ValueError(f"Blocked external or unsafe URL in PDF render: {raw[:60]}")
+
+    @staticmethod
     def _html_to_pdf_bytes(html_content: str, fallback_lines: Optional[list[str]] = None) -> bytes:
         try:
             from weasyprint import HTML
 
-            return HTML(string=html_content).write_pdf()
+            return HTML(
+                string=html_content,
+                url_fetcher=ImportExportService._safe_weasyprint_url_fetcher,
+            ).write_pdf()
         except Exception:
             plain = re.sub(r"<style[^>]*>.*?</style>", " ", html_content, flags=re.DOTALL | re.IGNORECASE)
             plain = re.sub(r"<svg[^>]*>.*?</svg>", " ", plain, flags=re.DOTALL | re.IGNORECASE)

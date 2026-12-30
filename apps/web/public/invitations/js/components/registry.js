@@ -1,6 +1,6 @@
 import { INITIAL_GIFTS, } from '../data/weddingData.js';
 import { STORAGE_KEYS, escapeHtml, filterGifts, getRegistryStats, mergeStoredRegistry, releaseGift, reserveGift, } from '../lib/weddingStore.js';
-import { fetchEventLedgerRegistry, syncRegistryRelease, syncRegistryReserve, } from '../lib/eventLedgerClient.js';
+import { fetchEventLedgerRegistry, getGiftManageToken, isHostStaffMode, syncRegistryRelease, syncRegistryReserve, } from '../lib/eventLedgerClient.js';
 import { getCurrentLanguage, getT } from '../lib/i18n.js';
 const CATEGORIES = [
     'All',
@@ -161,7 +161,9 @@ export function initRegistryPage(mount, opts) {
                       </div>
 
                       ${isReserved
-                    ? `<button type="button" class="gift-release-btn" data-release-gift="${escapeHtml(gift.id)}" aria-label="${escapeHtml(t.registry.releaseBtn)} ${escapeHtml(title)}">${escapeHtml(t.registry.releaseBtn)}</button>`
+                    ? getGiftManageToken(gift.id) || isHostStaffMode()
+                        ? `<button type="button" class="gift-release-btn" data-release-gift="${escapeHtml(gift.id)}" aria-label="${escapeHtml(t.registry.releaseBtn)} ${escapeHtml(title)}">${escapeHtml(t.registry.releaseBtn)}</button>`
+                        : ''
                     : `<button type="button" class="gift-reserve-btn" data-open-reserve="${escapeHtml(gift.id)}" aria-expanded="${isDrawingOpen}" aria-label="${escapeHtml(t.registry.reserveBtn)} ${escapeHtml(title)}">${escapeHtml(isDrawingOpen ? t.registry.cancelBtn : t.registry.reserveBtn)}</button>`}
                     </div>
 
@@ -282,7 +284,25 @@ export function initRegistryPage(mount, opts) {
                 }
                 gifts = res.gifts;
                 writeGifts(gifts);
-                void syncRegistryReserve(giftId, nameInput?.value.trim() ?? '', noteInput?.value.trim() ?? '');
+                const targetGift = gifts.find((g) => g.id === giftId);
+                void syncRegistryReserve(giftId, nameInput?.value.trim() ?? '', noteInput?.value.trim() ?? '', targetGift
+                    ? {
+                        title: targetGift.title,
+                        category: targetGift.category,
+                        priceLabel: `$${targetGift.price}`,
+                        imageUrl: targetGift.image,
+                    }
+                    : undefined).then((syncRes) => {
+                    if (syncRes.conflict) {
+                        gifts = releaseGift(gifts, giftId);
+                        writeGifts(gifts);
+                        reserveError = isAr
+                            ? 'تم حجز هذه الهدية بالفعل من قبل ضيف آخر. تم تحديث القائمة.'
+                            : 'This gift was already reserved by another guest. Please refresh.';
+                        openReserveId = giftId;
+                        render();
+                    }
+                });
                 openReserveId = null;
                 reserveError = '';
                 render();
@@ -291,10 +311,18 @@ export function initRegistryPage(mount, opts) {
         mount.querySelectorAll('[data-release-gift]').forEach((btn) => {
             btn.addEventListener('click', () => {
                 const giftId = btn.dataset.releaseGift || '';
-                gifts = releaseGift(gifts, giftId);
-                writeGifts(gifts);
-                void syncRegistryRelease(giftId);
-                render();
+                void syncRegistryRelease(giftId).then((syncRes) => {
+                    if (!syncRes.ok && syncRes.status === 401) {
+                        reserveError = isAr
+                            ? 'لا تملك صلاحية إلغاء حجز هذه الهدية.'
+                            : 'You are not authorized to release this reservation.';
+                        render();
+                        return;
+                    }
+                    gifts = releaseGift(gifts, giftId);
+                    writeGifts(gifts);
+                    render();
+                });
             });
         });
     }

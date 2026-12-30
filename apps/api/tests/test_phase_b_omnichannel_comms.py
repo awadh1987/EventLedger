@@ -328,8 +328,25 @@ async def test_whatsapp_2fa_otp_and_password_reset_and_retry():
         assert r_rst.status_code == 200
         assert r_rst.json()["status"] == "PASSWORD_RESET"
 
-        # Disable 2FA via authenticated call & verify new password works cleanly
-        assert (await client.post("/api/v1/auth/2fa", headers=cl_hdr, json={"enabled": False})).status_code == 200
+        # AUD-SEC-017: Prior JWT must be revoked after password reset
+        assert (await client.post("/api/v1/auth/2fa", headers=cl_hdr, json={"enabled": False, "current_password": "NewStrongPass9!"})).status_code == 401
+
+        # Re-login with new password + 2FA OTP, then require current_password to disable 2FA
+        r_relogin = await client.post(
+            "/api/v1/auth/login",
+            headers={"X-Tenant-Slug": slug},
+            json={"identifier": cl_phone, "password": "NewStrongPass9!", "tenant_slug": slug},
+        )
+        assert r_relogin.status_code == 200 and r_relogin.json()["status"] == "OTP_REQUIRED"
+        r_reotp = await client.post(
+            "/api/v1/auth/otp-login",
+            headers={"X-Tenant-Slug": slug},
+            json={"identifier": cl_phone, "otp_code": r_relogin.json()["dev_otp"], "tenant_slug": slug},
+        )
+        assert r_reotp.status_code == 200
+        cl_hdr_new = {"Authorization": f"Bearer {r_reotp.json()['access_token']}", "X-Tenant-Slug": slug}
+        assert (await client.post("/api/v1/auth/2fa", headers=cl_hdr_new, json={"enabled": False})).status_code == 401
+        assert (await client.post("/api/v1/auth/2fa", headers=cl_hdr_new, json={"enabled": False, "current_password": "NewStrongPass9!"})).status_code == 200
         r_new_login = await client.post(
             "/api/v1/auth/login",
             headers={"X-Tenant-Slug": slug},

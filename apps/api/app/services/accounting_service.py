@@ -71,9 +71,25 @@ class DoubleEntryService:
             )
         ).scalar_one_or_none()
         if not counter:
-            counter = SequenceCounter(tenant_id=tenant_id, doc_type=clean_type, year=y, last_number=0)
-            db.add(counter)
-            await db.flush()
+            # AUD-BIZ-006: Guard cold-start counter creation against concurrent inserts.
+            try:
+                async with db.begin_nested():
+                    counter = SequenceCounter(tenant_id=tenant_id, doc_type=clean_type, year=y, last_number=0)
+                    db.add(counter)
+                    await db.flush()
+            except IntegrityError:
+                pass
+            counter = (
+                await db.execute(
+                    select(SequenceCounter)
+                    .where(
+                        SequenceCounter.tenant_id == tenant_id,
+                        SequenceCounter.doc_type == clean_type,
+                        SequenceCounter.year == y,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one()
         counter.last_number += 1
         await db.flush()
         return f"{clean_type}-{y}-{str(counter.last_number).zfill(6)}"
@@ -95,30 +111,41 @@ class DoubleEntryService:
         if existing:
             return existing
 
-        fy = FiscalYear(
-            tenant_id=tenant_id,
-            year_label=str(year),
-            start_date=datetime(year, 1, 1, 0, 0, 0),
-            end_date=datetime(year, 12, 31, 23, 59, 59),
-            status=PeriodStatus.OPEN,
-        )
-        db.add(fy)
-        await db.flush()
-        for month in range(1, 13):
-            last_day = calendar.monthrange(year, month)[1]
-            db.add(
-                AccountingPeriod(
+        try:
+            async with db.begin_nested():
+                fy = FiscalYear(
                     tenant_id=tenant_id,
-                    fiscal_year_id=fy.id,
-                    period_number=month,
-                    name=f"{year}-{str(month).zfill(2)}",
-                    start_date=datetime(year, month, 1, 0, 0, 0),
-                    end_date=datetime(year, month, last_day, 23, 59, 59),
+                    year_label=str(year),
+                    start_date=datetime(year, 1, 1, 0, 0, 0),
+                    end_date=datetime(year, 12, 31, 23, 59, 59),
                     status=PeriodStatus.OPEN,
                 )
-            )
-        await db.flush()
-        return fy
+                db.add(fy)
+                await db.flush()
+                for month in range(1, 13):
+                    last_day = calendar.monthrange(year, month)[1]
+                    db.add(
+                        AccountingPeriod(
+                            tenant_id=tenant_id,
+                            fiscal_year_id=fy.id,
+                            period_number=month,
+                            name=f"{year}-{str(month).zfill(2)}",
+                            start_date=datetime(year, month, 1, 0, 0, 0),
+                            end_date=datetime(year, month, last_day, 23, 59, 59),
+                            status=PeriodStatus.OPEN,
+                        )
+                    )
+                await db.flush()
+                return fy
+        except IntegrityError:
+            return (
+                await db.execute(
+                    select(FiscalYear).where(
+                        FiscalYear.tenant_id == tenant_id,
+                        FiscalYear.year_label == str(year),
+                    )
+                )
+            ).scalar_one()
 
     @staticmethod
     async def _resolve_open_period(
@@ -365,6 +392,7 @@ class DoubleEntryService:
         user_id: uuid.UUID,
         entry_id: uuid.UUID,
         reason: Optional[str] = None,
+        commit: bool = True,
     ) -> dict:
         entry = (
             await db.execute(
@@ -443,7 +471,10 @@ class DoubleEntryService:
             )
         )
         try:
-            await db.commit()
+            if commit:
+                await db.commit()
+            else:
+                await db.flush()
         except IntegrityError as exc:
             await db.rollback()
             logger.warning("IntegrityError during reverse_entry for %s: %s", entry_id, exc)
@@ -537,6 +568,7 @@ class DoubleEntryService:
         ).scalar_one_or_none()
 
         if effective_deposit:
+            milestone.is_security_deposit = True
             invoice.deposit_status = DepositStatus.HELD
         else:
             all_milestones = (

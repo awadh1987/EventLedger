@@ -1,5 +1,6 @@
 import os
-from typing import Any
+import re
+from typing import Any, Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -17,10 +18,12 @@ class Settings(BaseSettings):
     JWT_SECRET: str = "change-this-to-a-64-char-random-secret-key-for-eventledger"
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 10080
-    DEBUG: bool = True
+    JWT_EXPIRES_IN: Optional[str] = None
+    DEBUG: bool = False
     UPLOAD_DIR: str = "uploads"
     MEDIA_DIR: str = "/opt/eventledger/media"
     BACKUP_DIR: str = ""
+    BACKUP_ENCRYPTION_KEY: str = ""
     BACKUP_RETENTION_DAYS: int = 7
     BACKUP_MAX_PER_SCOPE: int = 30
     BACKUP_MIN_FREE_DISK_MB: int = 128
@@ -73,8 +76,29 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
+    @property
+    def allow_debug_otp(self) -> bool:
+        return bool(self.DEBUG and self.APP_ENV.strip().lower() in {"development", "test"})
+
     def model_post_init(self, __context: Any) -> None:
-        if self.APP_ENV.lower() == "test" and "GEMINI_API_KEY" not in os.environ:
+        if self.JWT_EXPIRES_IN:
+            raw_ttl = self.JWT_EXPIRES_IN.strip().lower()
+            m = re.fullmatch(r"(\d+)\s*([smhd]?)", raw_ttl)
+            if m:
+                val = int(m.group(1))
+                unit = m.group(2) or "m"
+                mins = max(1, val // 60) if unit == "s" else val if unit == "m" else val * 60 if unit == "h" else val * 1440
+                self.JWT_EXPIRE_MINUTES = mins
+        env = self.APP_ENV.strip().lower()
+        if env == "production":
+            self.DEBUG = False
+            if (
+                not self.JWT_SECRET
+                or len(self.JWT_SECRET) < 32
+                or "change-this" in self.JWT_SECRET.lower()
+            ):
+                raise ValueError("JWT_SECRET must be a strong random secret (>=32 chars) in production")
+        if env == "test" and "GEMINI_API_KEY" not in os.environ:
             self.GEMINI_API_KEY = ""
 
 

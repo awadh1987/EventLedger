@@ -33,6 +33,14 @@ from app.models.events import AuditLog, Event
 from app.models.events_extensions import DamageInspection, InspectionStatus
 from app.models.tenant import Tenant
 from app.models.users import StaffProfile, StaffRole, User, UserType
+
+FINANCE_READ_ROLES = {
+    StaffRole.OWNER,
+    StaffRole.ADMIN,
+    StaffRole.FINANCE,
+    StaffRole.OPS_MANAGER,
+    StaffRole.SALES_MANAGER,
+}
 from app.models.venue import Hall
 from app.services.accounting_service import DoubleEntryService
 from app.services.availability_service import AvailabilityService
@@ -117,7 +125,7 @@ class CreateEventExpenseBody(BaseModel):
 
 @router.get("/finance/accounts")
 async def list_chart_of_accounts(
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_READ_ROLES, required_perm=("finance", "view"))),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -252,7 +260,7 @@ async def get_account_ledger(
     account_id: uuid.UUID,
     from_date: Optional[datetime] = Query(default=None),
     to_date: Optional[datetime] = Query(default=None),
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_READ_ROLES, required_perm=("finance", "view"))),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -262,7 +270,7 @@ async def get_account_ledger(
 
 @router.get("/finance/fiscal-years")
 async def list_fiscal_years(
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_READ_ROLES, required_perm=("finance", "view"))),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -357,7 +365,7 @@ async def update_accounting_period(
 @router.get("/finance/journal-entries")
 async def list_journal_entries(
     limit: int = Query(default=50, le=200),
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_READ_ROLES, required_perm=("finance", "view"))),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -498,7 +506,7 @@ async def reverse_journal_entry(
 async def get_trial_balance(
     from_date: Optional[datetime] = Query(default=None),
     to_date: Optional[datetime] = Query(default=None),
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_READ_ROLES, required_perm=("finance", "view"))),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -510,7 +518,7 @@ async def get_trial_balance(
 async def get_financial_statements(
     from_date: Optional[datetime] = Query(default=None),
     to_date: Optional[datetime] = Query(default=None),
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_READ_ROLES, required_perm=("finance", "view"))),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -520,7 +528,7 @@ async def get_financial_statements(
 
 @router.get("/finance/invoices")
 async def list_invoices(
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_READ_ROLES, required_perm=("finance", "view"))),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -803,7 +811,7 @@ async def adjust_invoice_discount_percent(
     tax_delta = (new_tax - old_tax).quantize(Decimal("0.01"))
     net_delta = (total_delta - tax_delta).quantize(Decimal("0.01"))
 
-    inv.subtotal = gross_base
+    inv.subtotal = new_taxable
     inv.discount_percent = pct
     inv.discount_amount = new_discount
     inv.tax_amount = new_tax
@@ -899,7 +907,7 @@ async def adjust_invoice_discount_percent(
 @router.get("/finance/events/{event_id}/pnl")
 async def get_event_pnl(
     event_id: uuid.UUID,
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_READ_ROLES, required_perm=("finance", "view"))),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -1064,7 +1072,7 @@ async def _execute_refund_security_deposit(
 @router.get("/erp/finance/events/{event_id}/expenses")
 async def list_event_expenses(
     event_id: uuid.UUID,
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, FINANCE_READ_ROLES, required_perm=("finance", "view"))),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -1138,7 +1146,22 @@ async def _execute_create_event_expense(
 
     cat_upper = body.category.strip().upper()
     exp_acc_id = body.account_id
-    if not exp_acc_id:
+    if exp_acc_id:
+        # AUD-BIZ-006: Validate explicit expense account belongs to tenant, is active, and is EXPENSE.
+        exp_acc = (
+            await db.execute(
+                select(ChartOfAccount).where(
+                    ChartOfAccount.id == exp_acc_id,
+                    ChartOfAccount.tenant_id == auth.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not exp_acc or not exp_acc.is_active or exp_acc.account_type != AccountType.EXPENSE:
+            raise HTTPException(
+                status_code=400,
+                detail="Selected account must be an active EXPENSE account in this tenant",
+            )
+    else:
         exp_acc_id = (
             cfg.catering_cogs_account_id
             if cat_upper in {"CATERING", "CATERING_COGS"}

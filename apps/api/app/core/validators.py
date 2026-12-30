@@ -1,6 +1,127 @@
-"""Shared strict input validators for phones, slugs, emails, accounts/IBANs, and text bounds."""
+"""Shared strict input validators for phones, slugs, emails, accounts/IBANs, SSRF-safe URLs, and text bounds."""
+import ipaddress
 import re
+import socket
 from typing import Optional
+from urllib.parse import urlparse
+
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+ALLOWED_SMTP_PORTS = frozenset({25, 465, 587, 2525})
+_FORBIDDEN_HOSTS = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+        "metadata.goog",
+        "0.0.0.0",
+        "::1",
+    }
+)
+
+
+def is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if IP is private, loopback, link-local, CGNAT, multicast, reserved, or unspecified."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return is_forbidden_ip(ip_obj.ipv4_mapped)
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        return True
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def validate_outbound_http_url(
+    raw_url: Optional[str],
+    *,
+    require_https: bool = True,
+    allow_empty: bool = True,
+    max_len: int = 512,
+) -> Optional[str]:
+    """Fail-closed SSRF validator for outbound HTTP/HTTPS URLs."""
+    if raw_url is None:
+        return None
+    cleaned = str(raw_url).strip()
+    if not cleaned:
+        if allow_empty:
+            return None
+        raise ValueError("URL is required")
+    if len(cleaned) > max_len or any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid or overly long URL")
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    allowed_schemes = ("https",) if require_https else ("https", "http")
+    if scheme not in allowed_schemes:
+        raise ValueError(f"URL must use {' or '.join(s + '://' for s in allowed_schemes)}")
+    if parsed.username or parsed.password:
+        raise ValueError("URL credentials are not allowed")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if (
+        not host
+        or host in _FORBIDDEN_HOSTS
+        or host.endswith((".localhost", ".local", ".internal", ".home.arpa"))
+    ):
+        raise ValueError("SSRF guardrail: localhost and internal hostnames are rejected")
+    try:
+        if is_forbidden_ip(ipaddress.ip_address(host)):
+            raise ValueError("SSRF guardrail: private, loopback, link-local, or CGNAT IPs are rejected")
+    except ValueError as ip_exc:
+        if "SSRF guardrail" in str(ip_exc):
+            raise
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+            infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        except socket.gaierror as dns_exc:
+            raise ValueError("SSRF guardrail: hostname could not be resolved") from dns_exc
+        if not infos:
+            raise ValueError("SSRF guardrail: hostname resolved to no addresses")
+        for info in infos:
+            addr = str(info[4][0]).split("%", 1)[0]
+            if is_forbidden_ip(ipaddress.ip_address(addr)):
+                raise ValueError("SSRF guardrail: hostname resolves to a forbidden IP address")
+    return cleaned
+
+
+def validate_smtp_target(
+    host: Optional[str],
+    port: Optional[int],
+) -> tuple[Optional[str], Optional[int]]:
+    """Fail-closed SSRF validator for outbound SMTP host/port."""
+    if port is not None and int(port) not in ALLOWED_SMTP_PORTS:
+        raise ValueError(f"SMTP port must be one of {sorted(ALLOWED_SMTP_PORTS)}")
+    if host is None:
+        return None, port
+    clean_host = str(host).strip().lower().rstrip(".")
+    if not clean_host:
+        return None, port
+    if (
+        len(clean_host) > 255
+        or any(ch in clean_host for ch in ("\r", "\n", "\x00", " ", "/", ":"))
+        or clean_host in _FORBIDDEN_HOSTS
+        or clean_host.endswith((".localhost", ".local", ".internal", ".home.arpa"))
+    ):
+        raise ValueError("SSRF guardrail: forbidden SMTP host")
+    try:
+        if is_forbidden_ip(ipaddress.ip_address(clean_host)):
+            raise ValueError("SSRF guardrail: private, loopback, link-local, or CGNAT SMTP IPs are rejected")
+    except ValueError as ip_exc:
+        if "SSRF guardrail" in str(ip_exc):
+            raise
+        try:
+            infos = socket.getaddrinfo(clean_host, int(port or 587), proto=socket.IPPROTO_TCP)
+        except socket.gaierror as dns_exc:
+            raise ValueError("SSRF guardrail: SMTP hostname could not be resolved") from dns_exc
+        if not infos:
+            raise ValueError("SSRF guardrail: SMTP hostname resolved to no addresses")
+        for info in infos:
+            addr = str(info[4][0]).split("%", 1)[0]
+            if is_forbidden_ip(ipaddress.ip_address(addr)):
+                raise ValueError("SSRF guardrail: SMTP hostname resolves to a forbidden IP address")
+    return clean_host, port
 
 ARABIC_PERSIAN_DIGIT_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 RESERVED_SLUGS = {"www", "admin", "api", "app", "mail", "static"}

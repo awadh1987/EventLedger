@@ -40,6 +40,8 @@ class ApprovalsService:
         ).scalar_one_or_none()
         if not draft:
             raise HTTPException(status_code=404, detail="Draft not found")
+        if draft.status != DraftStatus.DRAFT:
+            raise HTTPException(status_code=409, detail=f"Draft is not in DRAFT status ({draft.status.value})")
 
         event = (
             await db.execute(select(Event).where(Event.id == draft.event_id, Event.tenant_id == tenant_id))
@@ -128,6 +130,19 @@ class ApprovalsService:
                     status_code=403,
                     detail="Only OPS_MANAGER, ADMIN, or OWNER may resolve internal approval gates",
                 )
+            # AUD-BIZ-006: Separation of duties (non-OWNER staff cannot approve their own request).
+            if (
+                approver_user_type == UserType.INTERNAL_STAFF
+                and approver_staff_role != StaffRole.OWNER
+                and approval.requested_by_id == approver_id
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Separation of duties violation: requester cannot self-approve",
+                )
+        else:
+            # Fail closed on unrecognized required_approver_role
+            raise HTTPException(status_code=403, detail="Unrecognized approval gate role")
 
         tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one()
         dec_str = decision.value if isinstance(decision, ApprovalStatus) else str(decision).upper()
@@ -200,6 +215,8 @@ class ApprovalsService:
                 old_tax = Decimal(str(invoice.tax_amount)).quantize(Decimal("0.01"))
                 old_total = Decimal(str(invoice.total_amount)).quantize(Decimal("0.01"))
                 new_subtotal = (Decimal(str(invoice.subtotal)) + delta_net).quantize(Decimal("0.01"))
+                if new_subtotal < Decimal("0.00"):
+                    raise HTTPException(status_code=400, detail="Financial delta would produce a negative invoice subtotal")
                 new_tax = (new_subtotal * (Decimal(str(tenant.tax_rate)) / Decimal("100.00"))).quantize(
                     Decimal("0.01")
                 )

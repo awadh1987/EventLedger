@@ -1,5 +1,7 @@
 # EventLedger FastAPI — HTTP Contract (v1)
 
+> **Note (`AUD-CONS-001`):** This document covers the core MVP endpoints (~50 routes). For the complete current API surface (23+ routers including wedding invitations, AI agent/concierge, governance, backups, comms, and workspace webhooks/domains), inspect `apps/api/app/routers/` or `/openapi.json` in non-production environments (disabled in `APP_ENV=production`).
+
 Base URL: `${API_ORIGIN}` (default `http://localhost:8000`). All JSON. IDs are UUID strings, money values are JSON numbers, datetimes are ISO-8601 (naive UTC).
 
 ## Conventions

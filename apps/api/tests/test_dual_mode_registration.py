@@ -144,6 +144,7 @@ async def test_paid_permanent_with_and_without_reference():
                 "billing_cycle": "monthly",
                 "default_currency": "USD",
                 "payment_method": "cash",
+                "payment_amount": 0.01,
             },
         )
         assert res_cash.status_code == 200, res_cash.text
@@ -152,20 +153,25 @@ async def test_paid_permanent_with_and_without_reference():
         assert data_cash["plan_tier"] == "enterprise"
         assert data_cash["subscription_tier"] == "ENTERPRISE"
         assert data_cash["billing_cycle"] == "monthly"
-        assert data_cash["billing_status"] == "active"
+        assert data_cash["billing_status"] == "paid_pending_verification"
         assert data_cash["trial_ends_at"] is None
         assert data_cash["payment_method"] == "cash"
         assert data_cash["payment_reference"] is None
-        assert data_cash["platform_invoice"]["status"] == "PAID"
+        assert data_cash["platform_invoice"]["status"] == "UNDER_REVIEW"
+        assert data_cash["platform_invoice"]["amount"] > 1.0
 
     async with AsyncSessionLocal() as db:
         t_ref = (await db.execute(select(Tenant).where(Tenant.slug == slug_ref))).scalar_one()
-        assert t_ref.subscription_status == SubscriptionStatus.ACTIVE
+        assert t_ref.subscription_status == SubscriptionStatus.SUSPENDED
         assert t_ref.subscription_tier == SubscriptionTier.PRO
         assert t_ref.trial_ends_at is None
+        t_cash = (await db.execute(select(Tenant).where(Tenant.slug == slug_cash))).scalar_one()
+        assert t_cash.subscription_status == SubscriptionStatus.SUSPENDED
+        assert t_cash.suspension_reason == "PAYMENT_PENDING_VERIFICATION"
         inv_ref = (
             await db.execute(select(PlatformInvoice).where(PlatformInvoice.tenant_id == t_ref.id))
         ).scalar_one()
         assert inv_ref.status == "UNDER_REVIEW"
         assert inv_ref.transfer_reference == "KRM-EL-9901"
         assert inv_ref.billing_cycle == "YEARLY"
+        assert inv_ref.paid_at is None

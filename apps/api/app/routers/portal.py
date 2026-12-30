@@ -167,6 +167,11 @@ async def update_client_profile(
         cleaned_avatar = sanitize_avatar_url(body.avatar_url)
         user.avatar_url = cleaned_avatar or None
     if body.is_2fa_enabled is not None:
+        if not body.is_2fa_enabled and user.is_2fa_enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="Disabling 2FA requires password re-authentication via POST /auth/2fa",
+            )
         user.is_2fa_enabled = body.is_2fa_enabled
 
     cp = (await db.execute(select(ClientProfile).where(ClientProfile.user_id == user.id))).scalar_one_or_none()
@@ -598,6 +603,21 @@ async def remove_event_delegate(
     return {"status": "REMOVED"}
 
 
+def _redact_audit_payload(data):
+    sensitive = ("password", "secret", "token", "api_key", "otp", "upload_token_jti")
+    if isinstance(data, dict):
+        out = {}
+        for k, v in data.items():
+            if any(s in str(k).lower() for s in sensitive):
+                out[k] = "<REDACTED>"
+            else:
+                out[k] = _redact_audit_payload(v)
+        return out
+    if isinstance(data, list):
+        return [_redact_audit_payload(x) for x in data]
+    return data
+
+
 @portal_router.get("/audit-logs")
 async def list_audit_logs(
     event_id: Optional[uuid.UUID] = Query(default=None),
@@ -606,12 +626,15 @@ async def list_audit_logs(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
+    is_client = auth.user.user_type not in (UserType.INTERNAL_STAFF, UserType.SUPER_ADMIN)
     query = select(AuditLog, User.full_name).join(User, AuditLog.actor_id == User.id).where(AuditLog.tenant_id == auth.tenant_id)
-    if auth.user.user_type not in (UserType.INTERNAL_STAFF, UserType.SUPER_ADMIN):
+    if is_client:
         if event_id:
-            await verify_event_access(db, auth, event_id)
+            await verify_event_access(db, auth, event_id, required_delegate_perm="canViewFinance")
             query = query.where(AuditLog.event_id == event_id)
         else:
+            if auth.user.user_type == UserType.CLIENT_DELEGATE:
+                raise HTTPException(status_code=403, detail="event_id is required for delegate audit log access")
             accessible_ids = await get_accessible_event_ids(db, auth)
             if not accessible_ids:
                 return []
@@ -625,8 +648,8 @@ async def list_audit_logs(
             "action": r.action,
             "actor_name": actor_name,
             "event_id": str(r.event_id) if r.event_id else None,
-            "old_value": r.old_value,
-            "new_value": r.new_value,
+            "old_value": _redact_audit_payload(r.old_value) if is_client else r.old_value,
+            "new_value": _redact_audit_payload(r.new_value) if is_client else r.new_value,
             "created_at": r.created_at.isoformat(),
         }
         for r, actor_name in rows
@@ -654,6 +677,20 @@ async def save_milestone_receipt(
         raise HTTPException(status_code=400, detail="Empty receipt file")
     if len(data) > MAX_RECEIPT_BYTES:
         raise HTTPException(status_code=413, detail="Receipt file too large (max 8MB)")
+
+    # AUD-SEC-026: Verify receipt magic bytes and derive extension strictly from content.
+    detected_ext: Optional[str] = None
+    if data[:3] == b"\xff\xd8\xff":
+        detected_ext = ".jpg"
+    elif data[:8] == b"\x89PNG\r\n\x1a\n":
+        detected_ext = ".png"
+    elif len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        detected_ext = ".webp"
+    elif data[:5] == b"%PDF-":
+        detected_ext = ".pdf"
+    if not detected_ext:
+        raise HTTPException(status_code=400, detail="Invalid or unsupported receipt file content")
+    ext = detected_ext
 
     upload_dir = Path(settings.UPLOAD_DIR) / "receipts"
     os.makedirs(upload_dir, exist_ok=True)
@@ -800,7 +837,12 @@ async def download_milestone_receipt(
     target_path = (upload_dir / target_name).resolve()
     if upload_dir not in target_path.parents or not target_path.is_file():
         raise HTTPException(status_code=404, detail="Receipt file missing on disk")
-    return FileResponse(target_path)
+    return FileResponse(
+        target_path,
+        filename=target_name,
+        content_disposition_type="attachment",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @portal_router.get("/payment-accounts")

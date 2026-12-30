@@ -1898,7 +1898,7 @@ class AgentService:
             stmt = stmt.where(AgentActionAudit.tenant_id.is_(None))
         else:
             stmt = stmt.where(AgentActionAudit.tenant_id == auth.tenant_id)
-        act = (await db.execute(stmt)).scalar_one_or_none()
+        act = (await db.execute(stmt.with_for_update())).scalar_one_or_none()
         if not act:
             raise HTTPException(status_code=404, detail="Pending agent action not found")
         if act.execution_status != "PENDING_CONFIRM":
@@ -1919,13 +1919,61 @@ class AgentService:
         result: dict[str, Any] = {}
 
         if act.tool_name == "release_provisional_hold":
+            from app.models.accounting import Invoice, InvoiceStatus, JournalEntry, PaymentMilestone
+            from app.services.accounting_service import DoubleEntryService
+
             ev = (
                 await db.execute(
-                    select(Event).where(Event.id == uuid.UUID(args["event_id"]), Event.tenant_id == auth.tenant_id)
+                    select(Event)
+                    .where(Event.id == uuid.UUID(args["event_id"]), Event.tenant_id == auth.tenant_id)
+                    .with_for_update()
                 )
             ).scalar_one_or_none()
             if not ev or not is_hold_status(ev.status):
                 raise HTTPException(status_code=409, detail="Target event is no longer a provisional hold")
+            inv = (
+                await db.execute(
+                    select(Invoice)
+                    .where(Invoice.event_id == ev.id, Invoice.tenant_id == auth.tenant_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if inv is not None:
+                ms_rows = (
+                    await db.execute(
+                        select(PaymentMilestone)
+                        .where(PaymentMilestone.invoice_id == inv.id, PaymentMilestone.tenant_id == auth.tenant_id)
+                        .with_for_update()
+                    )
+                ).scalars().all()
+                has_paid_or_review = any(
+                    str(m.status or "").upper() in {"PAID", "VERIFIED", "UNDER_REVIEW"}
+                    or (m.paid_amount is not None and float(m.paid_amount) > 0)
+                    for m in ms_rows
+                )
+                if has_paid_or_review or inv.status == InvoiceStatus.PAID:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Cannot release hold with paid or under-review payment milestones",
+                    )
+                if inv.status != InvoiceStatus.VOIDED:
+                    accrual_je = (
+                        await db.execute(
+                            select(JournalEntry).where(
+                                JournalEntry.tenant_id == auth.tenant_id,
+                                JournalEntry.idempotency_key == f"INV_ACCRUAL:{inv.id}",
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if accrual_je is not None and accrual_je.status == "POSTED":
+                        await DoubleEntryService.reverse_entry(
+                            db,
+                            auth.tenant_id,
+                            accrual_je.id,
+                            auth.user.id,
+                            reason=f"Agent hold released: {args.get('reason') or ev.event_code}",
+                        )
+                    inv.status = InvoiceStatus.VOIDED
             prev_status = normalize_event_status_value(ev.status)
             ev.status = EventStatus.CANCELLED
             ev.hold_expires_at = utcnow()
@@ -2436,7 +2484,7 @@ class AgentService:
             stmt = stmt.where(AgentActionAudit.tenant_id.is_(None))
         else:
             stmt = stmt.where(AgentActionAudit.tenant_id == auth.tenant_id)
-        act = (await db.execute(stmt)).scalar_one_or_none()
+        act = (await db.execute(stmt.with_for_update())).scalar_one_or_none()
         if not act:
             raise HTTPException(status_code=404, detail="Pending agent action not found")
         if act.execution_status != "PENDING_CONFIRM":

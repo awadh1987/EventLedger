@@ -2,6 +2,7 @@
 const isNativeBuild = process.env.BUILD_TARGET === 'NATIVE';
 
 const nextConfig = {
+  poweredByHeader: false,
   webpack: (config) => {
     config.resolve.alias = {
       ...(config.resolve.alias || {}),

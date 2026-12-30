@@ -3,11 +3,11 @@ import io
 import json
 import os
 import re
-import urllib.request
 import uuid
 import wave
 from typing import Any
 
+import httpx
 import jwt
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import is_jti_revoked_async
+from app.core.security import AuthContext, check_endpoint_rate_limit, get_current_auth, is_jti_revoked_async
 from app.models.users import StaffProfile, StaffRole, User, UserType
 
 router = APIRouter()
@@ -160,7 +160,11 @@ async def _resolve_context_envelope(
                         allowed_subagents = list(_SUBAGENTS.keys())
                         can_draft = True
                         privacy_scope = "platform_admin"
-                    elif user.user_type == UserType.CLIENT:
+                    elif user.user_type in (
+                        UserType.CLIENT_PRIMARY,
+                        UserType.CLIENT_DELEGATE,
+                        UserType.EXTERNAL_VENDOR,
+                    ):
                         actor_type = "client"
                         role_ar, role_en = "عميل ضيافة", "Client"
                         raw_role = "CLIENT"
@@ -200,7 +204,7 @@ async def _resolve_context_envelope(
                             allowed_subagents = list(_SUBAGENTS.keys())
                             can_draft = True
                             privacy_scope = "workspace_scoped"
-        except (PyJWTError, ValueError, Exception):
+        except (PyJWTError, ValueError):
             pass
 
     return {
@@ -478,6 +482,7 @@ async def eventledger_ai_context(
     accent: str = "ye-sanaani",
     db: AsyncSession = Depends(get_db),
 ):
+    check_endpoint_rate_limit(request, "ai.concierge_context", max_requests=60, window_seconds=60)
     envelope = await _resolve_context_envelope(request, db, route=route, locale=lang, accent=accent)
     followups, actions = _grounded_chips(envelope, envelope["dialect"])
     return {
@@ -546,7 +551,12 @@ def _detect_voice_confirmation_gate(message: str, is_ar: bool, envelope: dict[st
 
 
 @router.post("/api/ai/concierge-chat")
-async def eventledger_concierge_chat(request: Request, db: AsyncSession = Depends(get_db)):
+async def eventledger_concierge_chat(
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),
+    db: AsyncSession = Depends(get_db),
+):
+    check_endpoint_rate_limit(request, "ai.concierge_chat", max_requests=20, window_seconds=60)
     try:
         body = await request.json()
     except Exception:
@@ -683,53 +693,54 @@ async def eventledger_concierge_chat(request: Request, db: AsyncSession = Depend
         ensure_ascii=False,
     ).encode("utf-8")
 
-    for model in ("gemini-2.5-flash", "gemini-2.5-pro"):
-        try:
-            req = urllib.request.Request(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
-                data=payload_bytes,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
-            parts = raw.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-            raw_text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
-            if not raw_text:
-                continue
-            if raw_text.startswith("```"):
-                raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL).strip()
-            parsed = json.loads(raw_text)
-            if isinstance(parsed, dict) and isinstance(parsed.get("reply"), str) and parsed["reply"].strip():
-                chips = [
-                    c
-                    for c in (parsed.get("followUpChips") if isinstance(parsed.get("followUpChips"), list) else [])[:3]
-                    if isinstance(c, dict) and (c.get("labelEn") or c.get("labelAr"))
-                ]
-                return {
-                    "reply": parsed["reply"].strip(),
-                    "speechFriendlyReply": str(parsed.get("speechFriendlyReply") or "").strip() or _strip_md(parsed["reply"]),
-                    "subagent": active_sub,
-                    "subagentLabelAr": sub_meta["labelAr"],
-                    "subagentLabelEn": sub_meta["labelEn"],
-                    "followUpChips": chips if len(chips) >= 2 else followups[:3],
-                    "actionChips": actions[:3],
-                    "executionTrace": {
-                        "intent": str(parsed.get("intent") or active_sub)[:64],
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        for model in ("gemini-2.5-flash", "gemini-2.5-pro"):
+            try:
+                resp = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    content=payload_bytes,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                )
+                if resp.status_code != 200:
+                    continue
+                raw = resp.json()
+                parts = raw.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                raw_text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+                if not raw_text:
+                    continue
+                if raw_text.startswith("```"):
+                    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL).strip()
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict) and isinstance(parsed.get("reply"), str) and parsed["reply"].strip():
+                    chips = [
+                        c
+                        for c in (parsed.get("followUpChips") if isinstance(parsed.get("followUpChips"), list) else [])[:3]
+                        if isinstance(c, dict) and (c.get("labelEn") or c.get("labelAr"))
+                    ]
+                    return {
+                        "reply": parsed["reply"].strip(),
+                        "speechFriendlyReply": str(parsed.get("speechFriendlyReply") or "").strip() or _strip_md(parsed["reply"]),
                         "subagent": active_sub,
                         "subagentLabelAr": sub_meta["labelAr"],
                         "subagentLabelEn": sub_meta["labelEn"],
-                        "targetRouteOrModal": envelope["activeRoute"],
-                        "parameters": {"model": model, "accent": accent},
-                        "safetyTier": "confirmation_required" if voice_gate else ("guided_walkthrough" if active_sub == "teacher_ai" else "read_only"),
-                        "identityScope": f"{envelope['displayRoleEn']} ({envelope['actorType']})",
-                        "workspaceScope": f"{envelope['workspaceLabel']} · {envelope['activeScreen']}",
-                    },
-                    **({"confirmationGate": voice_gate} if voice_gate else {}),
-                    "contextEnvelope": envelope,
-                }
-        except Exception:
-            continue
+                        "followUpChips": chips if len(chips) >= 2 else followups[:3],
+                        "actionChips": actions[:3],
+                        "executionTrace": {
+                            "intent": str(parsed.get("intent") or active_sub)[:64],
+                            "subagent": active_sub,
+                            "subagentLabelAr": sub_meta["labelAr"],
+                            "subagentLabelEn": sub_meta["labelEn"],
+                            "targetRouteOrModal": envelope["activeRoute"],
+                            "parameters": {"model": model, "accent": accent},
+                            "safetyTier": "confirmation_required" if voice_gate else ("guided_walkthrough" if active_sub == "teacher_ai" else "read_only"),
+                            "identityScope": f"{envelope['displayRoleEn']} ({envelope['actorType']})",
+                            "workspaceScope": f"{envelope['workspaceLabel']} · {envelope['activeScreen']}",
+                        },
+                        **({"confirmationGate": voice_gate} if voice_gate else {}),
+                        "contextEnvelope": envelope,
+                    }
+            except Exception:
+                continue
 
     res_obj = _build_teacher_reply(message or "hello", is_ar, accent, envelope, active_sub)
     if voice_gate:
@@ -739,7 +750,11 @@ async def eventledger_concierge_chat(request: Request, db: AsyncSession = Depend
 
 
 @router.post("/api/ai/concierge-tts")
-async def eventledger_concierge_tts(request: Request):
+async def eventledger_concierge_tts(
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),
+):
+    check_endpoint_rate_limit(request, "ai.concierge_tts", max_requests=20, window_seconds=60)
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if not api_key:
         return JSONResponse(status_code=503, content={"error": "Neural TTS not configured."})
@@ -780,14 +795,15 @@ async def eventledger_concierge_tts(request: Request):
     ).encode("utf-8")
 
     try:
-        req = urllib.request.Request(
-            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key={api_key}",
-            data=payload_bytes,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent",
+                content=payload_bytes,
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            )
+            if resp.status_code != 200:
+                return JSONResponse(status_code=502, content={"error": "Neural TTS temporarily unavailable."})
+            raw = resp.json()
         parts = raw.get("candidates", [{}])[0].get("content", {}).get("parts", [])
         inline = next((p.get("inlineData") for p in parts if isinstance(p, dict) and isinstance(p.get("inlineData"), dict) and p["inlineData"].get("data")), None)
         if not inline:

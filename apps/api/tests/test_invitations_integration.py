@@ -182,15 +182,35 @@ async def test_invitations_full_flow_auth_and_tenant_isolation():
         rsvp_json = r_rsvp.json()
         assert rsvp_json["synced"] is True
         pass_code = rsvp_json["passCode"]
+        rsvp_manage_token = rsvp_json["manageToken"]
         assert rsvp_json["qrToken"] is not None
+        assert len(pass_code.split("-")[-1]) >= 8
 
-        # Idempotent RSVP update on same email
+        # Unauthenticated overwrite without manageToken is rejected (409) and leaks no qrToken
+        r_rsvp_hijack = await client.post(
+            "/api/v1/invitations/rsvp",
+            headers=a_public_headers,
+            json={
+                "tenant": "palace-alpha",
+                "eventId": ev_a_id,
+                "record": {
+                    "name": "Hijacker",
+                    "email": "SOFIA@guest.example",
+                    "choice": "decline",
+                },
+            },
+        )
+        assert r_rsvp_hijack.status_code == 409
+        assert "qrToken" not in r_rsvp_hijack.text
+
+        # Authorized RSVP update using manageToken succeeds
         r_rsvp_update = await client.post(
             "/api/v1/invitations/rsvp",
             headers=a_public_headers,
             json={
                 "tenant": "palace-alpha",
                 "eventId": ev_a_id,
+                "manageToken": rsvp_manage_token,
                 "record": {
                     "name": "Sofia Guest Updated",
                     "email": "SOFIA@guest.example",
@@ -241,7 +261,19 @@ async def test_invitations_full_flow_auth_and_tenant_isolation():
             assert gp.is_checked_in is True
             assert gp.checked_in_at is not None
 
-        # 7. Gift Registry reserve -> duplicate 409 -> release
+        # 7. Gift Registry reserve -> arbitrary item 404 -> duplicate 409 -> unauth release 401 -> token release 200
+        r_res_arb = await client.post(
+            "/api/v1/invitations/registry/reserve",
+            headers=a_public_headers,
+            json={
+                "tenant": "palace-alpha",
+                "eventId": ev_a_id,
+                "giftId": "evil-arbitrary-item",
+                "guestName": "Intruder",
+            },
+        )
+        assert r_res_arb.status_code == 404
+
         r_res = await client.post(
             "/api/v1/invitations/registry/reserve",
             headers=a_public_headers,
@@ -255,6 +287,7 @@ async def test_invitations_full_flow_auth_and_tenant_isolation():
         )
         assert r_res.status_code == 200, r_res.text
         assert r_res.json()["synced"] is True
+        reg_manage_token = r_res.json()["manageToken"]
 
         r_res_dup = await client.post(
             "/api/v1/invitations/registry/reserve",
@@ -275,14 +308,26 @@ async def test_invitations_full_flow_auth_and_tenant_isolation():
         assert len(r_reg_list.json()["items"]) == 1
         assert r_reg_list.json()["items"][0]["reservedBy"] == "Tariq"
 
-        r_rel = await client.post(
+        r_rel_unauth = await client.post(
             "/api/v1/invitations/registry/release",
             headers=a_public_headers,
             json={"tenant": "palace-alpha", "eventId": ev_a_id, "giftId": "gift-sanaa-dallah"},
         )
+        assert r_rel_unauth.status_code == 401
+
+        r_rel = await client.post(
+            "/api/v1/invitations/registry/release",
+            headers=a_public_headers,
+            json={
+                "tenant": "palace-alpha",
+                "eventId": ev_a_id,
+                "giftId": "gift-sanaa-dallah",
+                "manageToken": reg_manage_token,
+            },
+        )
         assert r_rel.status_code == 200
 
-        # 8. Guestbook create -> list -> cross-tenant delete 404 -> owner delete 200
+        # 8. Guestbook create -> duplicate overwrite 409 -> list -> cross-tenant delete 404 -> owner delete 200 -> resurrection 409
         r_gb = await client.post(
             "/api/v1/invitations/guestbook",
             headers=a_public_headers,
@@ -299,6 +344,22 @@ async def test_invitations_full_flow_auth_and_tenant_isolation():
             },
         )
         assert r_gb.status_code == 200, r_gb.text
+
+        r_gb_dup = await client.post(
+            "/api/v1/invitations/guestbook",
+            headers=a_public_headers,
+            json={
+                "tenant": "palace-alpha",
+                "eventId": ev_a_id,
+                "entry": {
+                    "id": "gb-test-1",
+                    "name": "Defacer",
+                    "message": "Overwritten!",
+                    "seal": "olive",
+                },
+            },
+        )
+        assert r_gb_dup.status_code == 409
 
         r_gb_list = await client.get(
             f"/api/v1/invitations/guestbook?eventId={ev_a_id}", headers=a_public_headers
@@ -320,6 +381,23 @@ async def test_invitations_full_flow_auth_and_tenant_isolation():
             f"/api/v1/invitations/guestbook?eventId={ev_a_id}", headers=a_public_headers
         )
         assert r_gb_after.json()["entries"] is None
+
+        # Deleted guestbook entry cannot be resurrected via POST
+        r_gb_resurrect = await client.post(
+            "/api/v1/invitations/guestbook",
+            headers=a_public_headers,
+            json={
+                "tenant": "palace-alpha",
+                "eventId": ev_a_id,
+                "entry": {
+                    "id": "gb-test-1",
+                    "name": "Resurrector",
+                    "message": "Back from the dead!",
+                    "seal": "olive",
+                },
+            },
+        )
+        assert r_gb_resurrect.status_code == 409
 
         # Cross-tenant RSVP attempt fails 404
         r_rsvp_cross = await client.post(

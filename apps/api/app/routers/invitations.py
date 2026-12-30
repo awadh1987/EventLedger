@@ -7,16 +7,22 @@ door check-in / guestbook deletion endpoints require JWT authentication + event 
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import re
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import AuthContext, check_endpoint_rate_limit, get_current_auth, verify_event_access
 from app.core.tenant_middleware import resolve_active_tenant_by_slug
@@ -24,7 +30,22 @@ from app.models.events import AuditLog, Event, GatePass
 from app.models.events_extensions import EventGuest, RsvpStatus
 from app.models.invitations import InvitationGuestbookEntry, InvitationRegistryItem
 from app.models.tenant import Tenant, TenantBranding
+from app.models.users import StaffRole, UserType
 from app.models.venue import Hall
+
+_INVITATION_MANAGE_ROLES = frozenset(
+    {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SECURITY}
+)
+
+
+def _check_invitation_staff_role(auth: AuthContext) -> None:
+    if auth.user.user_type == UserType.INTERNAL_STAFF:
+        has_perm = "edit" in (auth.permissions.get("events") or []) or "manage" in (auth.permissions.get("guests") or [])
+        if auth.staff_role not in _INVITATION_MANAGE_ROLES and not has_perm:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient role permissions to manage wedding invitation guests.",
+            )
 
 router = APIRouter(prefix="/api/v1/invitations", tags=["Wedding Invitations"])
 
@@ -38,6 +59,70 @@ _ALLOWED_CATEGORIES = frozenset({"Tableware", "Kitchen", "Linen & Home", "Honeym
 _ALLOWED_MOTIFS = frozenset(
     {"plate", "carafe", "espresso", "linen", "oliveoil", "boat", "vase", "pan", "glasses", "blanket"}
 )
+_DEFAULT_CATALOG_KEYS = frozenset(
+    {
+        "gift-sanaa-dallah",
+        "gift-sidr-honey-set",
+        "gift-harad-cookware",
+        "gift-zabid-linen",
+        "gift-silver-mabkhara",
+        "gift-socotra-honeymoon",
+        "gift-qamariyah-lantern",
+        "gift-haraz-roaster",
+        "gift-bakhoor-chest",
+        "gift-shibam-throw",
+    }
+)
+_MAX_REGISTRY_ITEMS_PER_EVENT = 100
+
+
+def _hash_manage_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _compute_registry_manage_token(
+    tenant_id: uuid.UUID,
+    event_id: uuid.UUID,
+    item_key: str,
+    reserved_by: str,
+    reserved_at: str,
+) -> str:
+    msg = f"{tenant_id}:{event_id}:{item_key}:{reserved_by}:{reserved_at}".encode("utf-8")
+    return hmac.new(settings.JWT_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _sanitize_image_url(value: Any) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid image URL.")
+    s = value.strip()
+    if not s:
+        return None
+    if len(s) > 500:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Image URL is too long.")
+    lower = s.lower()
+    if lower.startswith("https://") or lower.startswith("/media/") or lower.startswith("/invitations/images/"):
+        if any(ch in s for ch in ("\r", "\n", '"', "'", "<", ">")):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid characters in image URL.")
+        return s
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported image URL scheme.")
+
+
+async def _has_event_auth(request: Request, db: AsyncSession, event_id: uuid.UUID) -> bool:
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if not auth_header.lower().startswith("bearer "):
+        return False
+    token = auth_header[7:].strip()
+    if not token:
+        return False
+    try:
+        creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+        auth = await get_current_auth(request, creds, db)
+        await verify_event_access(db, auth, event_id)
+        return True
+    except HTTPException:
+        return False
 
 
 def _sanitize_id(value: Any, max_len: int = 80) -> str:
@@ -55,14 +140,9 @@ def _sanitize_text(value: Any, max_len: int) -> str:
     return value.strip()[:max_len]
 
 
-def _generate_pass_code(name: str, email: str) -> str:
-    seed = f"{name.strip().lower()}|{email.strip().lower()}"
-    h = 2166136261
-    for ch in seed:
-        h ^= ord(ch)
-        h = (h * 16777619) & 0xFFFFFFFF
-    code = (h % 9000) + 1000
-    return f"EL-2027-{code}"
+def _generate_pass_code(name: str = "", email: str = "") -> str:
+    year = datetime.now(timezone.utc).year
+    return f"EL-{year}-{secrets.token_hex(4).upper()}"
 
 
 def _extract_body_ctx(body: dict[str, Any], request: Request) -> tuple[str, str, str]:
@@ -320,7 +400,7 @@ async def submit_invitation_rsvp(
     guests_val = _sanitize_text(record.get("guests"), 20) or ("1" if choice == "accept" else "0")
     menu_val = _sanitize_text(record.get("menu"), 160)
     note_val = _sanitize_text(record.get("note"), 400)
-    pass_code = _sanitize_id(record.get("passCode"), 60) or _generate_pass_code(name, email)
+    pass_code = _generate_pass_code()
 
     resolved_tenant, resolved_event = await _resolve_tenant_and_event(
         request, db, tenant_slug=slug, event_ref=ev_ref
@@ -328,19 +408,41 @@ async def submit_invitation_rsvp(
     if resolved_tenant is None or resolved_event is None:
         return {"ok": True, "synced": False, "mode": "local", "passCode": pass_code}
 
-    # Upsert EventGuest strictly within (tenant_id, event_id)
+    # Upsert EventGuest strictly within (tenant_id, event_id) by email only.
+    # Client-supplied passCode is never accepted for lookup or takeover.
     existing = (
         await db.execute(
-            select(EventGuest).where(
+            select(EventGuest)
+            .where(
                 EventGuest.tenant_id == resolved_tenant.id,
                 EventGuest.event_id == resolved_event.id,
-                or_(
-                    func.lower(EventGuest.email) == email,
-                    EventGuest.pass_code == pass_code,
-                ),
+                func.lower(EventGuest.email) == email,
             )
+            .order_by(EventGuest.id.asc())
         )
-    ).scalar_one_or_none()
+    ).scalars().first()
+
+    supplied_manage_token = _sanitize_text(
+        body.get("manageToken") or record.get("manageToken") or invite_token, 128
+    )
+    returned_manage_token: Optional[str] = None
+    if existing is not None:
+        existing_meta = dict(existing.invitation_meta_json or {})
+        stored_hash = existing_meta.get("manageTokenHash")
+        has_token_match = bool(
+            stored_hash
+            and supplied_manage_token
+            and hmac.compare_digest(str(stored_hash), _hash_manage_token(supplied_manage_token))
+        )
+        if not has_token_match and not await _has_event_auth(request, db, resolved_event.id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An RSVP for this email already exists. Provide the RSVP manageToken or authenticate to update it.",
+            )
+        manage_token_hash = str(stored_hash) if stored_hash else None
+    else:
+        returned_manage_token = secrets.token_urlsafe(24)
+        manage_token_hash = _hash_manage_token(returned_manage_token)
 
     dietary_summary_parts = list(dietary)
     if note_val:
@@ -357,6 +459,8 @@ async def submit_invitation_rsvp(
         "inviteToken": invite_token,
         "updatedAt": now_iso,
     }
+    if manage_token_hash:
+        meta_payload["manageTokenHash"] = manage_token_hash
 
     if existing is None:
         guest = EventGuest(
@@ -393,7 +497,7 @@ async def submit_invitation_rsvp(
                 )
             ).scalar_one_or_none()
         if gate_pass is None:
-            qr_token = f"INV-{resolved_event.event_code}-{pass_code}-{uuid.uuid4().hex[:6].upper()}"
+            qr_token = f"INV-{resolved_event.event_code}-{guest.pass_code}-{secrets.token_hex(12).upper()}"
             gate_pass = GatePass(
                 tenant_id=resolved_tenant.id,
                 event_id=resolved_event.id,
@@ -410,7 +514,7 @@ async def submit_invitation_rsvp(
             gate_pass.holder_name = name
 
     await db.commit()
-    return {
+    resp_payload: dict[str, Any] = {
         "ok": True,
         "synced": True,
         "mode": "live",
@@ -419,6 +523,9 @@ async def submit_invitation_rsvp(
         "qrToken": gate_pass.qr_token if gate_pass else None,
         "upstreamStatus": 200,
     }
+    if returned_manage_token:
+        resp_payload["manageToken"] = returned_manage_token
+    return resp_payload
 
 
 @router.get("/rsvp")
@@ -465,13 +572,15 @@ async def list_invitation_rsvps(
             ).scalar_one_or_none()
         if ev is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
-        await verify_event_access(db, auth, ev.id)
+        await verify_event_access(db, auth, ev.id, required_delegate_perm="canManageGuests")
+        _check_invitation_staff_role(auth)
         stmt = stmt.where(EventGuest.event_id == ev.id)
     else:
-        # Without eventId, require internal staff role in that tenant (clients must pass eventId)
-        from app.models.users import UserType
-
-        if auth.user.user_type != UserType.INTERNAL_STAFF:
+        if auth.user.user_type == UserType.SUPER_ADMIN:
+            pass
+        elif auth.user.user_type == UserType.INTERNAL_STAFF:
+            _check_invitation_staff_role(auth)
+        else:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="eventId is required.")
 
     rows = (await db.execute(stmt)).all()
@@ -526,11 +635,12 @@ async def checkin_invitation_guest(
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found.")
             stmt = stmt.where(EventGuest.event_id == ev.id)
 
-    guest = (await db.execute(stmt)).scalar_one_or_none()
+    guest = (await db.execute(stmt.order_by(EventGuest.id.asc()))).scalars().first()
     if guest is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Guest pass not found.")
 
-    await verify_event_access(db, auth, guest.event_id)
+    await verify_event_access(db, auth, guest.event_id, required_delegate_perm="canManageGuests")
+    _check_invitation_staff_role(auth)
 
     gate_pass: Optional[GatePass] = None
     if guest.gate_pass_id:
@@ -555,7 +665,7 @@ async def checkin_invitation_guest(
             event_id=ev.id,
             pass_type="GUEST_PASS",
             holder_name=guest.full_name,
-            qr_token=f"INV-{ev.event_code}-{pass_code}-{uuid.uuid4().hex[:6].upper()}",
+            qr_token=f"INV-{ev.event_code}-{pass_code}-{secrets.token_hex(12).upper()}",
             valid_from=ev.start_time - timedelta(hours=2),
             valid_until=ev.end_time + timedelta(hours=6),
         )
@@ -651,16 +761,38 @@ async def reserve_invitation_gift(
 
     item = (
         await db.execute(
-            select(InvitationRegistryItem).where(
+            select(InvitationRegistryItem)
+            .where(
                 InvitationRegistryItem.tenant_id == resolved_tenant.id,
                 InvitationRegistryItem.event_id == resolved_event.id,
                 InvitationRegistryItem.item_key == gift_id,
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
 
     today_str = datetime.now(timezone.utc).date().isoformat()
+    safe_image_url = _sanitize_image_url(body.get("image"))
     if item is None:
+        is_authed = await _has_event_auth(request, db, resolved_event.id)
+        if not is_authed and gift_id not in _DEFAULT_CATALOG_KEYS:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Registry item not found.",
+            )
+        current_count = (
+            await db.execute(
+                select(func.count(InvitationRegistryItem.id)).where(
+                    InvitationRegistryItem.tenant_id == resolved_tenant.id,
+                    InvitationRegistryItem.event_id == resolved_event.id,
+                )
+            )
+        ).scalar() or 0
+        if not is_authed and current_count >= _MAX_REGISTRY_ITEMS_PER_EVENT:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Registry catalog limit reached for this event.",
+            )
         raw_cat = _sanitize_text(body.get("category"), 60)
         raw_motif = _sanitize_text(body.get("svgMotif"), 40)
         try:
@@ -679,7 +811,7 @@ async def reserve_invitation_gift(
             price=max(Decimal("0.00"), price_val),
             note=_sanitize_text(body.get("note"), 500),
             note_ar=_sanitize_text(body.get("noteAr"), 500),
-            image_url=_sanitize_text(body.get("image"), 500) or None,
+            image_url=safe_image_url,
             svg_motif=raw_motif if raw_motif in _ALLOWED_MOTIFS else "plate",
             reserved_by=guest_name,
             reserved_at=today_str,
@@ -688,7 +820,7 @@ async def reserve_invitation_gift(
         )
         db.add(item)
     else:
-        if item.reserved_by and item.reserved_by.strip().lower() != guest_name.lower():
+        if item.reserved_by:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This gift has already been reserved by another guest.",
@@ -698,11 +830,27 @@ async def reserve_invitation_gift(
         item.reserved_note = guest_note or None
         item.lifecycle = "ACTIVE"
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This gift has already been reserved by another guest.",
+        )
+
+    manage_token = _compute_registry_manage_token(
+        resolved_tenant.id,
+        resolved_event.id,
+        item.item_key,
+        item.reserved_by or "",
+        item.reserved_at or "",
+    )
     return {
         "ok": True,
         "synced": True,
         "mode": "live",
+        "manageToken": manage_token,
         "item": _serialize_registry_item(item),
     }
 
@@ -733,14 +881,34 @@ async def release_invitation_gift(
 
     item = (
         await db.execute(
-            select(InvitationRegistryItem).where(
+            select(InvitationRegistryItem)
+            .where(
                 InvitationRegistryItem.tenant_id == resolved_tenant.id,
                 InvitationRegistryItem.event_id == resolved_event.id,
                 InvitationRegistryItem.item_key == gift_id,
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
-    if item is not None:
+    if item is not None and item.reserved_by:
+        supplied_token = _sanitize_text(body.get("manageToken"), 128)
+        expected_token = _compute_registry_manage_token(
+            resolved_tenant.id,
+            resolved_event.id,
+            item.item_key,
+            item.reserved_by or "",
+            item.reserved_at or "",
+        )
+        token_ok = bool(supplied_token and hmac.compare_digest(expected_token, supplied_token))
+        if not token_ok:
+            has_auth_header = bool((request.headers.get("authorization") or "").strip())
+            if not await _has_event_auth(request, db, resolved_event.id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN
+                    if (supplied_token or has_auth_header)
+                    else status.HTTP_401_UNAUTHORIZED,
+                    detail="Valid manageToken or authenticated event access is required to release a reserved gift.",
+                )
         item.reserved_by = None
         item.reserved_at = None
         item.reserved_note = None
@@ -797,7 +965,7 @@ async def create_invitation_guestbook_entry(
 
     slug, ev_ref, _ = _extract_body_ctx(body, request)
     raw = body.get("entry") if isinstance(body.get("entry"), dict) else body
-    entry_key = _sanitize_id(raw.get("id"), 80) or f"gb-{uuid.uuid4().hex[:12]}"
+    entry_key = _sanitize_id(raw.get("id"), 80) or f"gb-{secrets.token_hex(8)}"
     name = _sanitize_text(raw.get("name"), 120)
     relation = _sanitize_text(raw.get("relation"), 80) or "Wedding Guest"
     message = _sanitize_text(raw.get("message"), 500)
@@ -824,31 +992,34 @@ async def create_invitation_guestbook_entry(
             )
         )
     ).scalar_one_or_none()
-    today_str = datetime.now(timezone.utc).date().isoformat()
-
-    if existing is None:
-        entry = InvitationGuestbookEntry(
-            tenant_id=resolved_tenant.id,
-            event_id=resolved_event.id,
-            entry_key=entry_key,
-            name=name,
-            relation=relation,
-            message=message,
-            seal=seal,
-            created_date=_sanitize_text(raw.get("createdAt"), 20) or today_str,
-            is_seed=False,
-            lifecycle="ACTIVE",
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Guestbook entry already exists.",
         )
-        db.add(entry)
-    else:
-        entry = existing
-        entry.name = name
-        entry.relation = relation
-        entry.message = message
-        entry.seal = seal
-        entry.lifecycle = "ACTIVE"
 
-    await db.commit()
+    today_str = datetime.now(timezone.utc).date().isoformat()
+    entry = InvitationGuestbookEntry(
+        tenant_id=resolved_tenant.id,
+        event_id=resolved_event.id,
+        entry_key=entry_key,
+        name=name,
+        relation=relation,
+        message=message,
+        seal=seal,
+        created_date=_sanitize_text(raw.get("createdAt"), 20) or today_str,
+        is_seed=False,
+        lifecycle="ACTIVE",
+    )
+    db.add(entry)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Guestbook entry already exists.",
+        )
     return {
         "ok": True,
         "synced": True,
@@ -896,7 +1067,17 @@ async def delete_invitation_guestbook_entry(
     if entry is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Guestbook entry not found.")
 
-    await verify_event_access(db, auth, entry.event_id)
+    await verify_event_access(db, auth, entry.event_id, required_delegate_perm="canManageGuests")
+    _check_invitation_staff_role(auth)
     entry.lifecycle = "DELETED"
+    db.add(
+        AuditLog(
+            tenant_id=auth.tenant_id,
+            event_id=entry.event_id,
+            actor_id=auth.user.id,
+            action="INVITATION_GUESTBOOK_DELETED",
+            new_value={"entry_key": entry.entry_key, "deleted_id": clean_id},
+        )
+    )
     await db.commit()
     return {"ok": True, "synced": True, "mode": "live", "deleted": clean_id}

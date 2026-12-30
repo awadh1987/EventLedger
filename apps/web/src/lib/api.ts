@@ -395,7 +395,25 @@ export function getApiOrigin(): string {
   const embedded = isEmbeddedWebViewOrigin();
   if (custom && /^https?:\/\//i.test(custom)) {
     const cleanCustom = custom.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
-    if (!embedded || !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::(?:80|443))?$/i.test(cleanCustom)) {
+    let allowed = false;
+    try {
+      const parsed = new URL(cleanCustom);
+      const h = parsed.hostname.toLowerCase();
+      const onLocal = typeof window !== 'undefined' && /^(?:localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+      if (embedded) {
+        allowed = !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::(?:80|443))?$/i.test(cleanCustom);
+      } else if (
+        parsed.protocol === 'https:' &&
+        (h === 'events-ye.services' || h.endsWith('.events-ye.services'))
+      ) {
+        allowed = true;
+      } else if (onLocal && (h === 'localhost' || h === '127.0.0.1')) {
+        allowed = true;
+      }
+    } catch {
+      allowed = false;
+    }
+    if (allowed) {
       return cleanCustom;
     }
   }
@@ -627,6 +645,16 @@ export function clearAuthStorage(
   localStorage.removeItem(USER_KEY);
   localStorage.removeItem(ALT_USER_KEY);
   localStorage.removeItem('el_client_avatar');
+
+  // AUD-FE-002: Clear residual invitation/guest PII keys on logout.
+  const wiKeys: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && (k.startsWith('el_wi_') || k.startsWith('arwa_zaid_') || k.startsWith('wedding_') || k.startsWith('eventledger_guest_'))) {
+      wiKeys.push(k);
+    }
+  }
+  for (const k of wiKeys) localStorage.removeItem(k);
 
   if (opts?.clearAll) {
     const keysToDelete: string[] = [];

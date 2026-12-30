@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import AuthContext, get_current_auth
+from app.core.security import AuthContext, check_endpoint_rate_limit, get_current_auth
 from app.models.agent import AgentActionAudit
 from app.models.base import utcnow
 from app.services.agent_ingestion_service import (
@@ -145,6 +145,7 @@ async def chat_stream(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    check_endpoint_rate_limit(request, "agent.chat", max_requests=30, window_seconds=60)
     turn = await AgentService.process_chat_turn(
         db,
         auth,
@@ -349,6 +350,7 @@ async def voice_stream(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    check_endpoint_rate_limit(request, "agent.voice.stream", max_requests=20, window_seconds=60)
     turn = await AgentVoiceService.process_voice_turn(
         db,
         auth,
@@ -391,10 +393,12 @@ async def voice_barge_in(
 
 @router.post("/voice/tts")
 async def synthesize_voice_tts(
+    request: Request,
     body: VoiceTtsBody,
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
+    check_endpoint_rate_limit(request, "agent.voice.tts", max_requests=20, window_seconds=60)
     pref = await AgentService.get_or_create_preferences(db, auth)
     eff_gender = body.voice_gender or pref.voice_gender or "FEMALE"
     eff_tone = body.voice_tone or pref.voice_tone or "EXECUTIVE"

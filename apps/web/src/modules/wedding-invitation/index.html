@@ -151,11 +151,11 @@
         <p data-i18n="introVenueSub">حي حدة العريق · صنعاء، اليمن</p>
       </div>
       <div>
-        <a href="#rsvp" onclick="event.preventDefault(); window.WeddingSite.openRsvp();" data-i18n="about.linkRsvp">تأكيد الحضور قبل ١ أغسطس</a>
-        <a href="#weekend" onclick="event.preventDefault(); window.WeddingSite.switchChapter('editions');" data-i18n="about.linkWeekend">جدول أيام الفرح الثلاثة</a>
-        <a href="#villa" onclick="event.preventDefault(); window.WeddingSite.switchChapter('interiors');" data-i18n="about.linkVilla">القصر والفنادق والأزياء التراثية</a>
-        <a href="#registry" onclick="event.preventDefault(); window.WeddingSite.switchChapter('registry');" data-i18n="about.linkRegistry">قائمة الهدايا اليمانية المختارة</a>
-        <a href="#catering" onclick="event.preventDefault(); window.WeddingSite.switchChapter('catering');" data-i18n="about.linkCatering">سجل الضيوف والمتطلبات الغذائية</a>
+        <a href="#rsvp" data-ws-action="open-rsvp" data-i18n="about.linkRsvp">تأكيد الحضور قبل ١ أغسطس</a>
+        <a href="#weekend" data-ws-chapter="editions" data-i18n="about.linkWeekend">جدول أيام الفرح الثلاثة</a>
+        <a href="#villa" data-ws-chapter="interiors" data-i18n="about.linkVilla">القصر والفنادق والأزياء التراثية</a>
+        <a href="#registry" data-ws-chapter="registry" data-i18n="about.linkRegistry">قائمة الهدايا اليمانية المختارة</a>
+        <a href="#catering" data-ws-chapter="catering" data-i18n="about.linkCatering">سجل الضيوف والمتطلبات الغذائية</a>
       </div>
       <button type="button" class="about-close-btn" id="aboutCloseBtn" data-i18n="about.closeBtn">[ إغلاق · Esc ]</button>
     </div>
@@ -173,7 +173,7 @@
       <!-- Block 1: Old Sana'a Courtyard & Qamariyah Hero Frame -->
       <div class="ed-grid">
         <div class="col-center-4 figure-frame">
-          <img class="ratio-3-4" src="/invitations/images/yemeni_sanaa_arch_1797795420844.jpg" alt="Sunlit basalt courtyard and stained-glass qamariyah window at Qasr Bustan Al-Sa'ada in Hadda, Sana'a" onclick="window.WeddingSite.openLightbox(this.src, 'قصر بستان السعادة التراثي · حدة، صنعاء — Qasr Bustan Al-Saada Courtyard')" />
+          <img class="ratio-3-4" src="/invitations/images/yemeni_sanaa_arch_1797795420844.jpg" alt="Sunlit basalt courtyard and stained-glass qamariyah window at Qasr Bustan Al-Sa'ada in Hadda, Sana'a" data-ws-lightbox="قصر بستان السعادة التراثي · حدة، صنعاء — Qasr Bustan Al-Saada Courtyard" />
           <span class="caption-micro" data-i18n="story.heroCaption">فناء قصر بستان السعادة والقمرية الصنعانية · حي حدة، صنعاء</span>
         </div>
       </div>
@@ -189,7 +189,7 @@
             <div><span class="cd-cell-val" id="cdHours">--</span><span class="cd-cell-lbl" data-i18n="countdown.hrs">ساعة</span></div>
             <div><span class="cd-cell-val" id="cdMin">--</span><span class="cd-cell-lbl" data-i18n="countdown.min">دقيقة</span></div>
           </div>
-          <p class="margin-note"><sup>1</sup> <em data-i18n="story.saveSeatPrefix">تأكيد المقعد.</em> <button type="button" class="inline-link" onclick="window.WeddingSite.scrollToRsvp()" data-i18n="story.rsvpFolioLink">بطاقة تأكيد الحضور</button> <span data-i18n="story.beforeDate">قبل ١ أغسطس ٢٠٢٧، أو تصفحوا</span> <button type="button" class="inline-link" onclick="window.WeddingSite.switchChapter('registry')" data-i18n="story.giftRegistryLink">قائمة الهدايا</button> <span data-i18n="story.orText">أو</span> <button type="button" class="inline-link" onclick="window.WeddingSite.downloadIcs()" data-i18n="story.addCalendarLink">إضافة الموعد للتقويم (.ics)</button>.</p>
+          <p class="margin-note"><sup>1</sup> <em data-i18n="story.saveSeatPrefix">تأكيد المقعد.</em> <button type="button" class="inline-link" data-ws-action="scroll-rsvp" data-i18n="story.rsvpFolioLink">بطاقة تأكيد الحضور</button> <span data-i18n="story.beforeDate">قبل ١ أغسطس ٢٠٢٧، أو تصفحوا</span> <button type="button" class="inline-link" data-ws-chapter="registry" data-i18n="story.giftRegistryLink">قائمة الهدايا</button> <span data-i18n="story.orText">أو</span> <button type="button" class="inline-link" data-ws-action="download-ics" data-i18n="story.addCalendarLink">إضافة الموعد للتقويم (.ics)</button>.</p>
         </div>
       </div>
 
@@ -223,37 +223,37 @@
             <div class="collage-col-1">
               <div class="collage-top-left-pair">
                 <div class="collage-photo collage-ratio-1-1" style="--stagger:0;">
-                  <img src="/invitations/images/yemeni_bakhoor_stationery_1797795418835.jpg" alt="Yemeni silver mabkhara incense burner, aqeeq ring, jasmine blossoms and sage-sealed invitation" onclick="window.WeddingSite.openLightbox(this.src, 'مبخرة الفضة الصنعانية والعقيق اليماني وختم الدعوة')" />
+                  <img src="/invitations/images/yemeni_bakhoor_stationery_1797795418835.jpg" alt="Yemeni silver mabkhara incense burner, aqeeq ring, jasmine blossoms and sage-sealed invitation" data-ws-lightbox="مبخرة الفضة الصنعانية والعقيق اليماني وختم الدعوة" />
                 </div>
               </div>
               <div class="collage-photo collage-ratio-3-4" style="--stagger:4;">
-                <img src="/invitations/images/yemeni_sanaa_arch_1797795420844.jpg" alt="Sunlit basalt stone arches and stained-glass qamariyah in Old Sana'a" onclick="window.WeddingSite.openLightbox(this.src, 'أقواس البازلت وزجاج القمرية · حدة، صنعاء')" />
+                <img src="/invitations/images/yemeni_sanaa_arch_1797795420844.jpg" alt="Sunlit basalt stone arches and stained-glass qamariyah in Old Sana'a" data-ws-lightbox="أقواس البازلت وزجاج القمرية · حدة، صنعاء" />
               </div>
             </div>
 
             <div class="collage-col-2">
               <div class="collage-photo collage-ratio-3-4" style="--stagger:1;">
-                <img src="/invitations/images/yemeni_courtyard_banquet_1797795421469.jpg" alt="Candlelit Yemeni courtyard banquet with brass lanterns, cream linen and sage botanical runners" onclick="window.WeddingSite.openLightbox(this.src, 'وليمة العرس تحت الفوانيس والقمرية المضيئة')" />
+                <img src="/invitations/images/yemeni_courtyard_banquet_1797795421469.jpg" alt="Candlelit Yemeni courtyard banquet with brass lanterns, cream linen and sage botanical runners" data-ws-lightbox="وليمة العرس تحت الفوانيس والقمرية المضيئة" />
               </div>
               <div class="collage-photo collage-ratio-4-3" style="--stagger:5;">
-                <img src="/invitations/images/yemeni_qishr_hospitality_1797795418788.jpg" alt="Brass dallah pouring spiced Harazi qishr beside golden Bint Al-Sahn with Sidr honey" onclick="window.WeddingSite.openLightbox(this.src, 'سكب القشر الحرازي وبنت الصحن بالعسل السِّدري')" />
+                <img src="/invitations/images/yemeni_qishr_hospitality_1797795418788.jpg" alt="Brass dallah pouring spiced Harazi qishr beside golden Bint Al-Sahn with Sidr honey" data-ws-lightbox="سكب القشر الحرازي وبنت الصحن بالعسل السِّدري" />
               </div>
               <div class="collage-photo collage-ratio-4-3" style="--stagger:8;">
-                <img src="/invitations/images/yemeni_artisan_gifts_1797795421300.jpg" alt="Handcrafted Yemeni brass dallah, carved soapstone harad pot, woven linens and Hadrami Sidr honey" onclick="window.WeddingSite.openLightbox(this.src, 'حرفية النحاس الصنعاني والحرض الحجري وعسل السِّدر')" />
+                <img src="/invitations/images/yemeni_artisan_gifts_1797795421300.jpg" alt="Handcrafted Yemeni brass dallah, carved soapstone harad pot, woven linens and Hadrami Sidr honey" data-ws-lightbox="حرفية النحاس الصنعاني والحرض الحجري وعسل السِّدر" />
               </div>
             </div>
 
             <div class="collage-col-3">
               <div class="collage-photo collage-ratio-4-3" style="--stagger:2;">
-                <img src="/invitations/images/yemeni_haraz_terraces_1797795422308.jpg" alt="Golden hour over Haraz Mountain terraced coffee groves and historic stone villages in Yemen" onclick="window.WeddingSite.openLightbox(this.src, 'مدرجات البن العتيقة في جبال حراز عند الغروب')" />
+                <img src="/invitations/images/yemeni_haraz_terraces_1797795422308.jpg" alt="Golden hour over Haraz Mountain terraced coffee groves and historic stone villages in Yemen" data-ws-lightbox="مدرجات البن العتيقة في جبال حراز عند الغروب" />
               </div>
               <div class="collage-bottom-pair">
                 <div class="collage-photo collage-ratio-4-5" style="--stagger:6;">
-                  <img src="/invitations/images/yemeni_sanaa_arch_1797795420844.jpg" alt="Arabian jasmine and coffee shrubs beside carved gypsum stonework in Sana'a" onclick="window.WeddingSite.openLightbox(this.src, 'شجيرات البن والفلّ في فناء قصر بستان السعادة')" />
+                  <img src="/invitations/images/yemeni_sanaa_arch_1797795420844.jpg" alt="Arabian jasmine and coffee shrubs beside carved gypsum stonework in Sana'a" data-ws-lightbox="شجيرات البن والفلّ في فناء قصر بستان السعادة" />
                 </div>
                 <div class="collage-bottom-right-stack">
                   <div class="collage-photo collage-ratio-1-1" style="--stagger:7;">
-                    <img src="/invitations/images/yemeni_bakhoor_stationery_1797795418835.jpg" alt="Cotton letterpress wedding suite with sage wax seal and silver Yemeni mabkhara" onclick="window.WeddingSite.openLightbox(this.src, 'دعوة الورق القطني بختم الميرمية وعبق البخور العدني')" />
+                    <img src="/invitations/images/yemeni_bakhoor_stationery_1797795418835.jpg" alt="Cotton letterpress wedding suite with sage wax seal and silver Yemeni mabkhara" data-ws-lightbox="دعوة الورق القطني بختم الميرمية وعبق البخور العدني" />
                   </div>
                 </div>
               </div>
@@ -261,7 +261,7 @@
 
             <div class="collage-col-4">
               <div class="collage-photo collage-ratio-1-1" style="--stagger:3;">
-                <img src="/invitations/images/yemeni_qishr_hospitality_1797795418788.jpg" alt="Spiced Yemeni qishr coffee, cardamom pods, and layered Bint Al-Sahn" onclick="window.WeddingSite.openLightbox(this.src, 'ضيافة الهيل والقشر في الديوان الصنعاني')" />
+                <img src="/invitations/images/yemeni_qishr_hospitality_1797795418788.jpg" alt="Spiced Yemeni qishr coffee, cardamom pods, and layered Bint Al-Sahn" data-ws-lightbox="ضيافة الهيل والقشر في الديوان الصنعاني" />
               </div>
             </div>
           </div>
@@ -271,7 +271,7 @@
       <!-- Block 5: Wide Celebration Rhythm -->
       <div class="ed-grid row-gap-sm">
         <div class="col-wide-6 reveal-on-scroll">
-          <p class="lead-para"><span data-i18n="story.weekendBridgeBefore">على مدار ثلاثة أيام — من ليلة الحنّاء والسمرة الصنعانية مساء الجمعة، إلى عقد القران والزفّة ووليمة العرس يوم السبت، وصباحية العسل السِّدري يوم الأحد — يفتح قصر بستان السعادة أبوابه حصرياً لضيوفنا. تصفحوا</span> <button type="button" class="inline-editorial-btn" onclick="window.WeddingSite.switchChapter('editions')" data-i18n="story.weekendTimetableLink">برنامج أيام الفرح</button>، <button type="button" class="inline-editorial-btn" onclick="window.WeddingSite.switchChapter('interiors')" data-i18n="story.stayTravelLink">دليل القصر والإقامة والسفر</button>، <span data-i18n="story.orText">أو</span> <button type="button" class="inline-editorial-btn" onclick="window.WeddingSite.switchChapter('registry')" data-i18n="story.giftRegistryLink">قائمة الهدايا</button> <span data-i18n="story.weekendBridgeAfter">في أي وقت.</span></p>
+          <p class="lead-para"><span data-i18n="story.weekendBridgeBefore">على مدار ثلاثة أيام — من ليلة الحنّاء والسمرة الصنعانية مساء الجمعة، إلى عقد القران والزفّة ووليمة العرس يوم السبت، وصباحية العسل السِّدري يوم الأحد — يفتح قصر بستان السعادة أبوابه حصرياً لضيوفنا. تصفحوا</span> <button type="button" class="inline-editorial-btn" data-ws-chapter="editions" data-i18n="story.weekendTimetableLink">برنامج أيام الفرح</button>، <button type="button" class="inline-editorial-btn" data-ws-chapter="interiors" data-i18n="story.stayTravelLink">دليل القصر والإقامة والسفر</button>، <span data-i18n="story.orText">أو</span> <button type="button" class="inline-editorial-btn" data-ws-chapter="registry" data-i18n="story.giftRegistryLink">قائمة الهدايا</button> <span data-i18n="story.weekendBridgeAfter">في أي وقت.</span></p>
         </div>
       </div>
 
@@ -307,14 +307,14 @@
           </div>
 
           <div class="figure-frame">
-            <img style="aspect-ratio:4/3;" src="/invitations/images/yemeni_haraz_terraces_1797795422308.jpg" alt="Haraz Mountain terraced coffee groves and historic cliffside stone villages in Yemen" onclick="window.WeddingSite.openLightbox(this.src, 'مدرجات البن في جبال حراز · اليمن')" />
+            <img style="aspect-ratio:4/3;" src="/invitations/images/yemeni_haraz_terraces_1797795422308.jpg" alt="Haraz Mountain terraced coffee groves and historic cliffside stone villages in Yemen" data-ws-lightbox="مدرجات البن في جبال حراز · اليمن" />
             <span class="caption-micro" data-i18n="story.pergolaCaption">مدرجات البن في جبال حراز · إلهام لوحة الميرمية والحجر الدافئ</span>
           </div>
         </div>
 
         <div class="col-center-4 reveal-on-scroll">
           <div class="figure-frame">
-            <img class="ratio-3-4" src="/invitations/images/yemeni_sanaa_arch_1797795420844.jpg" alt="Qasr Bustan Al-Sa'ada basalt courtyard and stained-glass qamariyah in Hadda, Sana'a" onclick="window.WeddingSite.openLightbox(this.src, 'قصر بستان السعادة التراثي · حدة، صنعاء')" />
+            <img class="ratio-3-4" src="/invitations/images/yemeni_sanaa_arch_1797795420844.jpg" alt="Qasr Bustan Al-Sa'ada basalt courtyard and stained-glass qamariyah in Hadda, Sana'a" data-ws-lightbox="قصر بستان السعادة التراثي · حدة، صنعاء" />
             <span class="caption-micro" data-i18n="story.loggiaCaption">الفناء البازلتي والقمرية الصنعانية · قصر بستان السعادة، حدة</span>
           </div>
           <div class="spotlight-two-col-copy">
@@ -328,7 +328,7 @@
           <p class="margin-note spotlight-subnote"><span class="fig-tag" data-i18n="story.acousticsLabel">الألحان والعود</span><span data-i18n="story.acousticsBody">ترافق فرقة الغناء الصنعاني والعود والقنبوس أمسية الفرح بأعذب الألحان التراثية والدان الحضرمي.</span></p>
 
           <div class="figure-frame spotlight-photo-offset">
-            <img class="ratio-3-4" src="/invitations/images/yemeni_courtyard_banquet_1797795421469.jpg" alt="Candlelit Yemeni courtyard wedding banquet beneath carved stone arches and glowing qamariyah windows" onclick="window.WeddingSite.openLightbox(this.src, 'مائدة وليمة العرس على ضوء الفوانيس والقمرية · الساعة ١٩:٣٠')" />
+            <img class="ratio-3-4" src="/invitations/images/yemeni_courtyard_banquet_1797795421469.jpg" alt="Candlelit Yemeni courtyard wedding banquet beneath carved stone arches and glowing qamariyah windows" data-ws-lightbox="مائدة وليمة العرس على ضوء الفوانيس والقمرية · الساعة ١٩:٣٠" />
             <span class="caption-micro" data-i18n="story.orangerieCaption">مائدة وليمة العرس على ضوء الشموع والفوانيس · الساعة ١٩:٣٠</span>
           </div>
           <p class="margin-note"><em data-i18n="story.coordsLine">15°18′42″N 44°11′15″E · على ارتفاع ٢٢٥٠م في حدة، صنعاء</em></p>
@@ -339,8 +339,8 @@
       <div class="h-carousel-wrap" data-carousel="c1">
         <div class="h-carousel-track" id="track-c1"></div>
         <div class="carousel-hint-arrows">
-          <button type="button" class="car-arrow-btn" onclick="window.WeddingSite.nudgeCarousel('c1', 360)" aria-label="Previous slide">&#8249;</button>
-          <button type="button" class="car-arrow-btn" onclick="window.WeddingSite.nudgeCarousel('c1', -360)" aria-label="Next slide">&#8250;</button>
+          <button type="button" class="car-arrow-btn" data-ws-nudge="c1:360" aria-label="Previous slide">&#8249;</button>
+          <button type="button" class="car-arrow-btn" data-ws-nudge="c1:-360" aria-label="Next slide">&#8250;</button>
         </div>
       </div>
 
@@ -355,7 +355,7 @@
       <div class="ed-grid row-gap-lg">
         <div class="col-margin-left sticky-box" aria-hidden="true"></div>
         <div class="col-center-4 figure-frame reveal-on-scroll">
-          <img class="ratio-3-4" style="object-position:50% center;" src="/invitations/images/yemeni_qishr_hospitality_1797795418788.jpg" alt="Yemeni brass dallah pouring Harazi qishr beside Bint Al-Sahn drizzled with golden Sidr honey" onclick="window.WeddingSite.openLightbox(this.src, 'ليلة الحنّاء والسمرة الصنعانية · القشر الحرازي وبنت الصحن بالعسل السِّدري')" />
+          <img class="ratio-3-4" style="object-position:50% center;" src="/invitations/images/yemeni_qishr_hospitality_1797795418788.jpg" alt="Yemeni brass dallah pouring Harazi qishr beside Bint Al-Sahn drizzled with golden Sidr honey" data-ws-lightbox="ليلة الحنّاء والسمرة الصنعانية · القشر الحرازي وبنت الصحن بالعسل السِّدري" />
           <span class="caption-micro" data-i18n="story.aperitivoCaption">ليلة الحنّاء والسمرة التراثية · القشر الحرازي وبنت الصحن بالعسل السِّدري</span>
         </div>
         <div class="col-margin-right sticky-right-stack">
@@ -370,7 +370,7 @@
           <p class="lead-para" data-i18n="story.stayPara">حضوركم ومشاركتنا الفرح هما أجمل هدية. رتبنا حجوزات مفضلة في أجنحة دار السعادة بحدة وفندق موفنبيك صنعاء وفندق تاج سبأ مع مواصلات مجانية؛ يرجى مشاركة موعد رحلتكم وفندقكم في بطاقة التأكيد أدناه.</p>
         </div>
         <div class="col-margin-right reveal-on-scroll">
-          <p class="margin-note"><span data-i18n="story.codeNoteBefore">استخدموا رمز الحجز</span> <em>ARWAZAID27</em> <span data-i18n="story.codeNoteMid">قبل ٢٠ يوليو ٢٠٢٧، أو انسخوه في صفحة</span> <button type="button" class="inline-link" onclick="window.WeddingSite.switchChapter('interiors')" data-i18n="nav.villaStay">القصر والإقامة</button> <span data-i18n="story.codeNoteAfter">أو تصفحوا</span> <button type="button" class="inline-link" onclick="window.WeddingSite.switchChapter('registry')" data-i18n="nav.registry">قائمة الهدايا</button>.</p>
+          <p class="margin-note"><span data-i18n="story.codeNoteBefore">استخدموا رمز الحجز</span> <em>ARWAZAID27</em> <span data-i18n="story.codeNoteMid">قبل ٢٠ يوليو ٢٠٢٧، أو انسخوه في صفحة</span> <button type="button" class="inline-link" data-ws-chapter="interiors" data-i18n="nav.villaStay">القصر والإقامة</button> <span data-i18n="story.codeNoteAfter">أو تصفحوا</span> <button type="button" class="inline-link" data-ws-chapter="registry" data-i18n="nav.registry">قائمة الهدايا</button>.</p>
         </div>
       </div>
 
@@ -399,8 +399,8 @@
       <div class="h-carousel-wrap" data-carousel="c2">
         <div class="h-carousel-track" id="track-c2"></div>
         <div class="carousel-hint-arrows">
-          <button type="button" class="car-arrow-btn" onclick="window.WeddingSite.nudgeCarousel('c2', 360)" aria-label="Previous slide">&#8249;</button>
-          <button type="button" class="car-arrow-btn" onclick="window.WeddingSite.nudgeCarousel('c2', -360)" aria-label="Next slide">&#8250;</button>
+          <button type="button" class="car-arrow-btn" data-ws-nudge="c2:360" aria-label="Previous slide">&#8249;</button>
+          <button type="button" class="car-arrow-btn" data-ws-nudge="c2:-360" aria-label="Next slide">&#8250;</button>
         </div>
       </div>
 
@@ -418,8 +418,8 @@
           <p class="lead-para" data-i18n="story.closingThanks">شكراً لقلوبكم الغالية التي قطعت المسافات من صنعاء وعدن وحضرموت وتعز وإب وبلاد المهجر لتشاركنا هذه الفرحة. نتشوق لاستقبالكم بالفلّ والبخور مساء الجمعة.</p>
         </div>
         <div class="col-margin-right figure-frame reveal-on-scroll">
-          <img style="aspect-ratio:1/1;object-fit:cover;" src="/invitations/images/yemeni_bakhoor_stationery_1797795418835.jpg" alt="Cotton letterpress wedding suite with sage wax seal, silver Yemeni mabkhara and aqeeq agate ring" onclick="window.WeddingSite.openLightbox(this.src, 'بطاقة الدعوة القطنية ومبخرة الفضة الصنعانية · يرجى الرد قبل ١ أغسطس ٢٠٢٧')" />
-          <p class="margin-note" style="margin-top:8px;"><em data-i18n="story.folioVLabel">الفصل الخامس:</em> <button type="button" class="inline-link" onclick="window.WeddingSite.switchChapter('registry')" data-i18n="story.exploreRegistryBtn">تصفح قائمة الهدايا التراثية</button> <span data-i18n="story.orText">أو</span> <button type="button" class="inline-link" onclick="window.WeddingSite.scrollToGuestbook()" data-i18n="story.signGuestbookBtn">التوقيع في سجل التهاني</button>.</p>
+          <img style="aspect-ratio:1/1;object-fit:cover;" src="/invitations/images/yemeni_bakhoor_stationery_1797795418835.jpg" alt="Cotton letterpress wedding suite with sage wax seal, silver Yemeni mabkhara and aqeeq agate ring" data-ws-lightbox="بطاقة الدعوة القطنية ومبخرة الفضة الصنعانية · يرجى الرد قبل ١ أغسطس ٢٠٢٧" />
+          <p class="margin-note" style="margin-top:8px;"><em data-i18n="story.folioVLabel">الفصل الخامس:</em> <button type="button" class="inline-link" data-ws-chapter="registry" data-i18n="story.exploreRegistryBtn">تصفح قائمة الهدايا التراثية</button> <span data-i18n="story.orText">أو</span> <button type="button" class="inline-link" data-ws-action="scroll-guestbook" data-i18n="story.signGuestbookBtn">التوقيع في سجل التهاني</button>.</p>
         </div>
       </div>
 
@@ -468,18 +468,18 @@
 
               <div class="wedding-footer-col">
                 <span class="wedding-footer-col-label" data-i18n="story.footerColExplore">روابط سريعة</span>
-                <button type="button" class="wedding-footer-link" onclick="window.WeddingSite.switchChapter('photographs')" data-i18n="nav.preWedding">ألبوم التراث</button>
-                <button type="button" class="wedding-footer-link" onclick="window.WeddingSite.switchChapter('editions')" data-i18n="nav.weekend">برنامج الفرح</button>
-                <button type="button" class="wedding-footer-link" onclick="window.WeddingSite.switchChapter('interiors')" data-i18n="nav.villaStay">القصر والإقامة</button>
-                <button type="button" class="wedding-footer-link" onclick="window.WeddingSite.switchChapter('registry')" data-i18n="nav.registry">قائمة الهدايا</button>
-                <button type="button" class="wedding-footer-link" onclick="window.WeddingSite.switchChapter('catering')" data-i18n="nav.cateringList">الضيوف والضيافة</button>
-                <button type="button" class="wedding-footer-link" onclick="window.WeddingSite.downloadIcs()" data-i18n="story.addCalendarLink">إضافة الموعد للتقويم (.ics)</button>
+                <button type="button" class="wedding-footer-link" data-ws-chapter="photographs" data-i18n="nav.preWedding">ألبوم التراث</button>
+                <button type="button" class="wedding-footer-link" data-ws-chapter="editions" data-i18n="nav.weekend">برنامج الفرح</button>
+                <button type="button" class="wedding-footer-link" data-ws-chapter="interiors" data-i18n="nav.villaStay">القصر والإقامة</button>
+                <button type="button" class="wedding-footer-link" data-ws-chapter="registry" data-i18n="nav.registry">قائمة الهدايا</button>
+                <button type="button" class="wedding-footer-link" data-ws-chapter="catering" data-i18n="nav.cateringList">الضيوف والضيافة</button>
+                <button type="button" class="wedding-footer-link" data-ws-action="download-ics" data-i18n="story.addCalendarLink">إضافة الموعد للتقويم (.ics)</button>
               </div>
             </div>
 
             <div class="wedding-footer-bottom">
               <span><span data-i18n="coupleFull">أروى الأهدل وزيد المتوكل</span> &middot; 18 &middot; IX &middot; 2027</span>
-              <button type="button" class="wedding-footer-top-btn" onclick="window.scrollTo({top:0,behavior:'smooth'})" data-i18n="story.footerBackTop">العودة للأعلى ↑</button>
+              <button type="button" class="wedding-footer-top-btn" data-ws-action="scroll-top" data-i18n="story.footerBackTop">العودة للأعلى ↑</button>
             </div>
           </div>
         </footer>
@@ -496,7 +496,7 @@
       </div>
       <div class="photo-mosaic" id="photoMosaic"></div>
       <div class="footer-monogram-zone">
-        <div class="footer-monogram-box" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="Back to top">
+        <div class="footer-monogram-box" data-ws-action="scroll-top" title="Back to top">
           <svg viewBox="0 0 257 426" fill="currentColor" fill-rule="evenodd" aria-label="Arwa and Zaid Sana'a Crest">
             <path d="M128.5 8 C192 8 242 54 242 114 C242 174 192 220 128.5 220 C65 220 15 174 15 114 C15 54 65 8 128.5 8 Z M128.5 24 C80 24 44 62 44 114 C44 166 80 204 128.5 204 C177 204 213 166 213 114 C213 62 177 24 128.5 24 Z"/>
             <text x="128.5" y="108" text-anchor="middle" font-family="'Amiri', 'EB Garamond', Georgia, serif" font-size="16" font-style="italic" fill="currentColor">Sana&#39;a · Yemen</text>
@@ -517,13 +517,13 @@
       <div class="weekend-ics-strip">
         <span data-i18n="schedule.stripHint">دليل الضيوف وبرنامج أيام الفرح الثلاثة · انقر على أي بطاقة لعرض التفاصيل الكاملة</span>
         <div style="display:flex;gap:16px;flex-wrap:wrap;">
-          <button type="button" class="arrow-cta" onclick="window.WeddingSite.downloadIcs()"><span data-i18n="schedule.downloadIcs">تحميل التقويم (.ICS)</span> <span class="arr">&#8599;</span></button>
-          <button type="button" class="arrow-cta" onclick="window.WeddingSite.openRsvp()"><span data-i18n="schedule.openRsvp">فتح بطاقة تأكيد الحضور</span> <span class="arr">&#8599;</span></button>
+          <button type="button" class="arrow-cta" data-ws-action="download-ics"><span data-i18n="schedule.downloadIcs">تحميل التقويم (.ICS)</span> <span class="arr">&#8599;</span></button>
+          <button type="button" class="arrow-cta" data-ws-action="open-rsvp"><span data-i18n="schedule.openRsvp">فتح بطاقة تأكيد الحضور</span> <span class="arr">&#8599;</span></button>
         </div>
       </div>
       <div class="archive-index" id="archiveIndex"></div>
       <div class="footer-monogram-zone">
-        <div class="footer-monogram-box" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="Back to top">
+        <div class="footer-monogram-box" data-ws-action="scroll-top" title="Back to top">
           <svg viewBox="0 0 257 426" fill="currentColor" fill-rule="evenodd" aria-label="Arwa and Zaid Sana'a Crest">
             <path d="M128.5 8 C192 8 242 54 242 114 C242 174 192 220 128.5 220 C65 220 15 174 15 114 C15 54 65 8 128.5 8 Z M128.5 24 C80 24 44 62 44 114 C44 166 80 204 128.5 204 C177 204 213 166 213 114 C213 62 177 24 128.5 24 Z"/>
             <text x="128.5" y="108" text-anchor="middle" font-family="'Amiri', 'EB Garamond', Georgia, serif" font-size="16" font-style="italic" fill="currentColor">Sana&#39;a · Yemen</text>
@@ -543,7 +543,7 @@
         <div class="interiors-right-dossiers" id="interiorsDossiers"></div>
       </div>
       <div class="footer-monogram-zone">
-        <div class="footer-monogram-box" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="Back to top">
+        <div class="footer-monogram-box" data-ws-action="scroll-top" title="Back to top">
           <svg viewBox="0 0 257 426" fill="currentColor" fill-rule="evenodd" aria-label="Arwa and Zaid Sana'a Crest">
             <path d="M128.5 8 C192 8 242 54 242 114 C242 174 192 220 128.5 220 C65 220 15 174 15 114 C15 54 65 8 128.5 8 Z M128.5 24 C80 24 44 62 44 114 C44 166 80 204 128.5 204 C177 204 213 166 213 114 C213 62 177 24 128.5 24 Z"/>
             <text x="128.5" y="108" text-anchor="middle" font-family="'Amiri', 'EB Garamond', Georgia, serif" font-size="16" font-style="italic" fill="currentColor">Sana&#39;a · Yemen</text>
@@ -560,7 +560,7 @@
     <section id="view-registry" class="chapter-view" aria-label="Gift Registry">
       <div id="registryMount"></div>
       <div class="footer-monogram-zone">
-        <div class="footer-monogram-box" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="Back to top">
+        <div class="footer-monogram-box" data-ws-action="scroll-top" title="Back to top">
           <svg viewBox="0 0 257 426" fill="currentColor" fill-rule="evenodd" aria-label="Arwa and Zaid Sana'a Crest">
             <path d="M128.5 8 C192 8 242 54 242 114 C242 174 192 220 128.5 220 C65 220 15 174 15 114 C15 54 65 8 128.5 8 Z M128.5 24 C80 24 44 62 44 114 C44 166 80 204 128.5 204 C177 204 213 166 213 114 C213 62 177 24 128.5 24 Z"/>
             <text x="128.5" y="108" text-anchor="middle" font-family="'Amiri', 'EB Garamond', Georgia, serif" font-size="16" font-style="italic" fill="currentColor">Sana&#39;a · Yemen</text>
@@ -577,7 +577,7 @@
     <section id="view-catering" class="chapter-view" aria-label="Guest RSVP and Catering List">
       <div id="cateringMount"></div>
       <div class="footer-monogram-zone">
-        <div class="footer-monogram-box" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="Back to top">
+        <div class="footer-monogram-box" data-ws-action="scroll-top" title="Back to top">
           <svg viewBox="0 0 257 426" fill="currentColor" fill-rule="evenodd" aria-label="Arwa and Zaid Sana'a Crest">
             <path d="M128.5 8 C192 8 242 54 242 114 C242 174 192 220 128.5 220 C65 220 15 174 15 114 C15 54 65 8 128.5 8 Z M128.5 24 C80 24 44 62 44 114 C44 166 80 204 128.5 204 C177 204 213 166 213 114 C213 62 177 24 128.5 24 Z"/>
             <text x="128.5" y="108" text-anchor="middle" font-family="'Amiri', 'EB Garamond', Georgia, serif" font-size="16" font-style="italic" fill="currentColor">Sana&#39;a · Yemen</text>
@@ -610,7 +610,7 @@
       <div class="footer-center-links">
         <button type="button" data-scroll-guestbook data-i18n="nav.guestbook">سجل التهاني</button>
         <span>&middot;</span>
-        <button type="button" onclick="window.WeddingSite.openRsvp()" data-i18n="nav.rsvp">تأكيد الحضور</button>
+        <button type="button" data-ws-action="open-rsvp" data-i18n="nav.rsvp">تأكيد الحضور</button>
         <span>&middot;</span>
         <button type="button" data-lang-toggle>English</button>
       </div>
@@ -623,7 +623,7 @@
 
   <!-- LIGHTBOX MODAL -->
   <div id="lightboxModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Photograph lightbox">
-    <button type="button" class="modal-close-corner" onclick="window.WeddingSite.closeModals()" data-i18n="schedule.closeBtn">إغلاق &times;</button>
+    <button type="button" class="modal-close-corner" data-ws-action="close-modals" data-i18n="schedule.closeBtn">إغلاق &times;</button>
     <div class="lightbox-inner">
       <img id="lightboxImg" src="/invitations/images/yemeni_sanaa_arch_1797795420844.jpg" alt="Lightbox preview" />
       <p id="lightboxCap" class="lightbox-caption"></p>
@@ -632,7 +632,7 @@
 
   <!-- EDITORIAL / SCHEDULE / RSVP MODAL SHEET -->
   <div id="articleModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Details and RSVP dialog">
-    <button type="button" class="modal-close-corner" onclick="window.WeddingSite.closeModals()" data-i18n="schedule.closeBtn">إغلاق &times;</button>
+    <button type="button" class="modal-close-corner" data-ws-action="close-modals" data-i18n="schedule.closeBtn">إغلاق &times;</button>
     <div class="article-sheet" id="articleSheetBody"></div>
   </div>
 

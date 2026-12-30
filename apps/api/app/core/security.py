@@ -5,7 +5,7 @@ import os
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
@@ -19,11 +19,53 @@ from app.core.database import get_db
 from app.models.events import Event
 from app.models.users import EventDelegate, StaffProfile, StaffRole, User, UserType
 
+import logging
+
 bearer_scheme = HTTPBearer(auto_error=False)
-_OTP_STORE: dict[str, tuple[str, datetime, str]] = {}
+_LOGGER = logging.getLogger(__name__)
+_OTP_STORE: dict[str, tuple[str, datetime, str, int]] = {}
+_MAX_OTP_ATTEMPTS = 5
 _REVOKED_JTIS: dict[str, datetime] = {}
+_USER_REVOKED_BEFORE: dict[str, float] = {}
 _AUTH_FAILURES: dict[str, list[datetime]] = {}
 _ENDPOINT_BUCKETS: dict[str, list[datetime]] = {}
+_MAX_MEM_BUCKETS = 5000
+_TRUSTED_PROXY_PEERS = frozenset({"127.0.0.1", "::1", "testclient"})
+_SYNC_REDIS_CLIENT = None
+
+
+def _get_sync_redis():
+    global _SYNC_REDIS_CLIENT
+    if settings.APP_ENV.strip().lower() == "test":
+        return None
+    if _SYNC_REDIS_CLIENT is not None:
+        return _SYNC_REDIS_CLIENT
+    try:
+        import redis as sync_redis
+
+        _SYNC_REDIS_CLIENT = sync_redis.from_url(
+            settings.REDIS_URL,
+            socket_connect_timeout=0.3,
+            socket_timeout=0.3,
+            decode_responses=True,
+        )
+        return _SYNC_REDIS_CLIENT
+    except Exception:
+        return None
+
+
+def _prune_mem_buckets(bucket_map: dict[str, list[datetime]], cutoff: datetime) -> None:
+    if len(bucket_map) <= _MAX_MEM_BUCKETS:
+        return
+    for k in list(bucket_map.keys()):
+        hits = [ts for ts in bucket_map[k] if ts > cutoff]
+        if hits:
+            bucket_map[k] = hits
+        else:
+            bucket_map.pop(k, None)
+    if len(bucket_map) > _MAX_MEM_BUCKETS:
+        for k in list(bucket_map.keys())[: len(bucket_map) - _MAX_MEM_BUCKETS]:
+            bucket_map.pop(k, None)
 
 RBAC_MODULES = [
     "dashboard",
@@ -151,25 +193,37 @@ def resolve_effective_permissions(role: Optional[StaffRole], custom_json: Option
     return default_permissions_for_role(role)
 
 
+_PBKDF2_ITERATIONS = 600_000
+_PBKDF2_LEGACY_ITERATIONS = 120_000
+
+
 def hash_password(raw_password: str) -> str:
     salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), salt.encode("utf-8"), 120_000)
-    return f"pbkdf2_sha256${salt}${dk.hex()}"
+    dk = hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${salt}${dk.hex()}"
 
 
 def verify_password(raw_password: str, stored_hash: Optional[str]) -> bool:
-    if not stored_hash:
+    if not stored_hash or not stored_hash.startswith("pbkdf2_sha256$"):
+        # AUD-SEC-025: Reject legacy single-pass SHA-256 hashes with default salt.
         return False
-    if stored_hash.startswith("pbkdf2_sha256$"):
+    parts = stored_hash.split("$")
+    if len(parts) == 4:
+        _, iters_str, salt, expected_hex = parts
         try:
-            _, salt, expected_hex = stored_hash.split("$", 2)
+            iters = int(iters_str)
+            if iters < 100_000 or iters > 2_000_000:
+                return False
         except ValueError:
             return False
-        dk = hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), salt.encode("utf-8"), 120_000)
-        return secrets.compare_digest(dk.hex(), expected_hex)
-    legacy_salt = os.getenv("PASSWORD_SALT", "eventledger_salt_v3")
-    legacy_hex = hashlib.sha256(f"{legacy_salt}:{raw_password}".encode("utf-8")).hexdigest()
-    return secrets.compare_digest(legacy_hex, stored_hash)
+    elif len(parts) == 3:
+        # Backward compatibility for existing 120k PBKDF2 hashes
+        _, salt, expected_hex = parts
+        iters = _PBKDF2_LEGACY_ITERATIONS
+    else:
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), salt.encode("utf-8"), iters)
+    return secrets.compare_digest(dk.hex(), expected_hex)
 
 
 def issue_otp_code(identifier: str, tenant_scope: str = "global") -> tuple[str, str]:
@@ -180,6 +234,7 @@ def issue_otp_code(identifier: str, tenant_scope: str = "global") -> tuple[str, 
         code,
         datetime.now(timezone.utc) + timedelta(minutes=5),
         challenge_id,
+        0,
     )
     return code, challenge_id
 
@@ -194,13 +249,18 @@ def verify_otp_code(identifier: str, code: str, tenant_scope: str = "global") ->
             key = legacy_key
     if not entry:
         return False
-    expected_code, expires_at, _ = entry
+    expected_code, expires_at, challenge_id, attempts = entry
     if datetime.now(timezone.utc) > expires_at:
         _OTP_STORE.pop(key, None)
         return False
     if secrets.compare_digest(expected_code, code.strip()):
         _OTP_STORE.pop(key, None)
         return True
+    attempts += 1
+    if attempts >= _MAX_OTP_ATTEMPTS:
+        _OTP_STORE.pop(key, None)
+    else:
+        _OTP_STORE[key] = (expected_code, expires_at, challenge_id, attempts)
     return False
 
 
@@ -214,15 +274,17 @@ async def issue_otp_code_async(identifier: str, tenant_scope: str = "global") ->
 
             r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=0.5, socket_timeout=0.5, decode_responses=True)
             redis_key = f"el:otp:{tenant_scope}:{clean_id}"
-            await r.setex(redis_key, 300, json.dumps({"code": code, "challenge_id": challenge_id}))
+            await r.setex(redis_key, 300, json.dumps({"code": code, "challenge_id": challenge_id, "attempts": 0}))
             await r.aclose()
             return code, challenge_id
         except Exception:
-            pass
+            if settings.APP_ENV.strip().lower() == "production":
+                _LOGGER.warning("Redis unavailable while issuing OTP; falling back to process memory")
     _OTP_STORE[f"{tenant_scope}:{clean_id}"] = (
         code,
         datetime.now(timezone.utc) + timedelta(minutes=5),
         challenge_id,
+        0,
     )
     return code, challenge_id
 
@@ -243,14 +305,25 @@ async def verify_otp_code_async(identifier: str, code: str, tenant_scope: str = 
             if raw:
                 data = json.loads(raw)
                 expected = str(data.get("code", ""))
+                attempts = int(data.get("attempts") or 0)
                 ok = bool(expected) and secrets.compare_digest(expected, clean_code)
                 if ok:
                     await r.delete(redis_key)
+                else:
+                    attempts += 1
+                    if attempts >= _MAX_OTP_ATTEMPTS:
+                        await r.delete(redis_key)
+                    else:
+                        ttl = await r.ttl(redis_key)
+                        data["attempts"] = attempts
+                        await r.setex(redis_key, max(1, ttl if ttl and ttl > 0 else 60), json.dumps(data))
                 await r.aclose()
                 return ok
             await r.aclose()
         except Exception:
-            pass
+            if settings.APP_ENV.strip().lower() == "production":
+                _LOGGER.warning("Redis unavailable while verifying OTP; failing closed")
+                return False
     return verify_otp_code(clean_id, clean_code, tenant_scope=tenant_scope)
 
 
@@ -263,15 +336,17 @@ def derive_portal_realm(user_type: UserType) -> str:
 
 
 def extract_client_ip(request: Request) -> str:
-    real_ip = (request.headers.get("x-real-ip") or "").strip()
-    if real_ip:
-        return real_ip[:64]
-    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if fwd:
-        return fwd[:64]
-    if request.client and request.client.host:
-        return str(request.client.host)[:64]
-    return "local"
+    peer_host = str(request.client.host)[:64] if (request.client and request.client.host) else ""
+    if peer_host in _TRUSTED_PROXY_PEERS:
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip[:64]
+        fwd = (request.headers.get("x-forwarded-for") or "").strip()
+        if fwd:
+            parts = [p.strip() for p in fwd.split(",") if p.strip()]
+            if parts:
+                return parts[-1][:64]
+    return peer_host or "local"
 
 
 def create_access_token(
@@ -280,9 +355,12 @@ def create_access_token(
     user_type: UserType,
     staff_role: Optional[StaffRole] = None,
 ) -> str:
-    expire = datetime.now(timezone.utc) + timedelta(minutes=settings.JWT_EXPIRE_MINUTES)
+    now = datetime.now(timezone.utc)
+    expire = now + timedelta(minutes=settings.JWT_EXPIRE_MINUTES)
     payload = {
         "jti": uuid.uuid4().hex,
+        "iat": int(now.timestamp()),
+        "iat_ts": now.timestamp(),
         "sub": str(user_id),
         "tenant_id": str(tenant_id) if tenant_id else None,
         "user_type": user_type.value,
@@ -291,6 +369,49 @@ def create_access_token(
         "exp": expire,
     }
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+
+
+async def revoke_user_tokens_async(user_id: uuid.UUID | str) -> None:
+    """Invalidate all JWTs issued before now for the given user (password reset/change)."""
+    uid = str(user_id)
+    now_ts = datetime.now(timezone.utc).timestamp()
+    _USER_REVOKED_BEFORE[uid] = now_ts
+    if settings.APP_ENV != "test":
+        try:
+            import redis.asyncio as aioredis
+
+            r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=0.3, socket_timeout=0.3, decode_responses=True)
+            await r.setex(f"el:user_revoked_before:{uid}", max(3600, settings.JWT_EXPIRE_MINUTES * 60), str(now_ts))
+            await r.aclose()
+        except Exception:
+            _LOGGER.warning("Redis unavailable while persisting user token revocation for %s", uid)
+
+
+async def is_user_token_revoked_async(user_id: uuid.UUID | str, iat: Any) -> bool:
+    uid = str(user_id)
+    revoked_before = _USER_REVOKED_BEFORE.get(uid)
+    if settings.APP_ENV != "test":
+        try:
+            import redis.asyncio as aioredis
+
+            r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=0.3, socket_timeout=0.3, decode_responses=True)
+            raw = await r.get(f"el:user_revoked_before:{uid}")
+            await r.aclose()
+            if raw is not None:
+                remote_ts = float(raw)
+                revoked_before = max(revoked_before or 0.0, remote_ts)
+        except Exception:
+            if settings.APP_ENV.strip().lower() == "production":
+                _LOGGER.error("Redis unavailable during user revocation check; failing closed")
+                return True
+    if revoked_before is None:
+        return False
+    if iat is None:
+        return True
+    try:
+        return float(iat) < revoked_before
+    except (TypeError, ValueError):
+        return True
 
 
 async def revoke_access_token_async(raw_token: str) -> Optional[dict]:
@@ -319,7 +440,7 @@ async def revoke_access_token_async(raw_token: str) -> Optional[dict]:
                 await r.setex(f"el:revoked:{jti_str}", ttl, "1")
                 await r.aclose()
             except Exception:
-                pass
+                _LOGGER.warning("Redis unavailable while revoking JTI")
     return claims
 
 
@@ -342,13 +463,31 @@ async def is_jti_revoked_async(jti: Optional[str]) -> bool:
             if hit:
                 return True
         except Exception:
-            pass
+            if settings.APP_ENV.strip().lower() == "production":
+                _LOGGER.error("Redis unavailable during JTI revocation check; failing closed")
+                return True
     return False
 
 
 def check_auth_rate_limit(key: str, max_attempts: int = 15, window_seconds: int = 60) -> None:
+    rc = _get_sync_redis()
+    if rc is not None:
+        try:
+            cnt = int(rc.get(f"el:authfail:{key}") or 0)
+            if cnt >= max_attempts:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many failed authentication attempts. Please wait a minute and try again.",
+                )
+            return
+        except HTTPException:
+            raise
+        except Exception:
+            if settings.APP_ENV.strip().lower() == "production":
+                _LOGGER.warning("Redis unavailable for auth rate limit; using bounded local fallback")
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(seconds=window_seconds)
+    _prune_mem_buckets(_AUTH_FAILURES, cutoff)
     attempts = [ts for ts in _AUTH_FAILURES.get(key, []) if ts > cutoff]
     if attempts:
         _AUTH_FAILURES[key] = attempts
@@ -362,14 +501,31 @@ def check_auth_rate_limit(key: str, max_attempts: int = 15, window_seconds: int 
 
 
 def record_auth_failure(key: str, window_seconds: int = 60) -> None:
+    rc = _get_sync_redis()
+    if rc is not None:
+        try:
+            rkey = f"el:authfail:{key}"
+            cnt = rc.incr(rkey)
+            if cnt == 1:
+                rc.expire(rkey, max(1, window_seconds))
+            return
+        except Exception:
+            pass
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(seconds=window_seconds)
+    _prune_mem_buckets(_AUTH_FAILURES, cutoff)
     attempts = [ts for ts in _AUTH_FAILURES.get(key, []) if ts > cutoff]
     attempts.append(now)
     _AUTH_FAILURES[key] = attempts
 
 
 def clear_auth_failures(key: str) -> None:
+    rc = _get_sync_redis()
+    if rc is not None:
+        try:
+            rc.delete(f"el:authfail:{key}")
+        except Exception:
+            pass
     _AUTH_FAILURES.pop(key, None)
 
 
@@ -386,8 +542,27 @@ def check_endpoint_rate_limit(
         (getattr(req_tenant, "slug", None) or request.headers.get("x-tenant-slug") or "").strip().lower()
     )
     bucket_key = f"{scope}:{tenant_slug}:{host}" if tenant_slug else f"{scope}:{host}"
+    rc = _get_sync_redis()
+    if rc is not None:
+        try:
+            rkey = f"el:rl:{bucket_key}"
+            cnt = rc.incr(rkey)
+            if cnt == 1:
+                rc.expire(rkey, max(1, window_seconds))
+            if cnt > max_requests:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Rate limit exceeded. Please slow down and try again shortly.",
+                )
+            return
+        except HTTPException:
+            raise
+        except Exception:
+            if settings.APP_ENV.strip().lower() == "production":
+                _LOGGER.warning("Redis unavailable for endpoint rate limit; using bounded local fallback")
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(seconds=window_seconds)
+    _prune_mem_buckets(_ENDPOINT_BUCKETS, cutoff)
     hits = [ts for ts in _ENDPOINT_BUCKETS.get(bucket_key, []) if ts > cutoff]
     if len(hits) >= max_requests:
         _ENDPOINT_BUCKETS[bucket_key] = hits
@@ -401,6 +576,7 @@ def check_endpoint_rate_limit(
 
 def clear_endpoint_rate_limits() -> None:
     _ENDPOINT_BUCKETS.clear()
+    _USER_REVOKED_BEFORE.clear()
 
 
 class AuthContext:
@@ -452,6 +628,12 @@ async def get_current_auth(
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
 
+    if await is_user_token_revoked_async(user.id, claims.get("iat_ts", claims.get("iat"))):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired due to password reset or security change",
+        )
+
     expected_realm = derive_portal_realm(user.user_type)
     claim_realm = claims.get("realm")
     if claim_realm and str(claim_realm).upper() != expected_realm:
@@ -472,6 +654,36 @@ async def get_current_auth(
             claim_tid = claims.get("tenant_id")
             if not claim_tid or str(user.tenant_id) != str(claim_tid):
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant context required")
+        effective_tenant = resolved_tenant
+        if effective_tenant is None and user.tenant_id:
+            from app.models.tenant import SubscriptionStatus, Tenant
+
+            effective_tenant = (
+                await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))
+            ).scalar_one_or_none()
+        if effective_tenant is not None:
+            from app.core.tenant_middleware import EXEMPT_PATHS, TRIAL_EXPIRED_CODE
+            from app.models.tenant import SubscriptionStatus
+
+            if effective_tenant.subscription_status == SubscriptionStatus.TRIAL and effective_tenant.trial_ends_at:
+                now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+                if now_utc >= effective_tenant.trial_ends_at:
+                    effective_tenant.subscription_status = SubscriptionStatus.SUSPENDED
+                    effective_tenant.suspended_at = effective_tenant.suspended_at or now_utc
+                    effective_tenant.suspension_reason = effective_tenant.suspension_reason or TRIAL_EXPIRED_CODE
+                    await db.commit()
+            path = request.url.path or ""
+            if (
+                (not effective_tenant.is_active or effective_tenant.subscription_status == SubscriptionStatus.SUSPENDED)
+                and not any(path.startswith(prefix) for prefix in EXEMPT_PATHS)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                    detail={
+                        "code": effective_tenant.suspension_reason or TRIAL_EXPIRED_CODE,
+                        "message": "Account subscription is suspended or pending payment verification.",
+                    },
+                )
 
     staff_role: Optional[StaffRole] = None
     permissions: dict[str, list[str]] = {}
@@ -486,6 +698,25 @@ async def get_current_auth(
         permissions = _full_matrix()
 
     effective_tenant_id = resolved_tenant.id if resolved_tenant else user.tenant_id
+    if (
+        user.user_type == UserType.SUPER_ADMIN
+        and resolved_tenant is not None
+        and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+    ):
+        try:
+            from app.services.entitlement_service import log_platform_audit
+
+            log_platform_audit(
+                db,
+                actor_id=user.id,
+                actor_email=user.email,
+                target_tenant_id=resolved_tenant.id,
+                action="SUPER_ADMIN_TENANT_IMPERSONATION",
+                reason=f"{request.method} {request.url.path}",
+                request=request,
+            )
+        except Exception:
+            _LOGGER.warning("Failed to record SUPER_ADMIN impersonation audit for tenant %s", resolved_tenant.id)
     return AuthContext(
         user=user,
         tenant_id=effective_tenant_id,

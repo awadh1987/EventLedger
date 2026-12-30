@@ -4,7 +4,7 @@ const config = {
   webDir: '../web/out',
   server: {
     androidScheme: 'https',
-    cleartext: true,
+    cleartext: false,
   },
   plugins: {
     SplashScreen: {

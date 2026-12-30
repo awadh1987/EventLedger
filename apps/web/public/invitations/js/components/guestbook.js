@@ -1,6 +1,6 @@
 import { INITIAL_GUESTBOOK_ENTRIES, } from '../data/weddingData.js';
 import { STORAGE_KEYS, addGuestbookEntry, deleteGuestbookEntry, escapeHtml, formatEntryDate, } from '../lib/weddingStore.js';
-import { fetchEventLedgerGuestbook, syncGuestbookCreate, syncGuestbookDelete, } from '../lib/eventLedgerClient.js';
+import { fetchEventLedgerGuestbook, isHostStaffMode, syncGuestbookCreate, syncGuestbookDelete, } from '../lib/eventLedgerClient.js';
 import { getCurrentLanguage, getT } from '../lib/i18n.js';
 function readEntries() {
     try {
@@ -84,10 +84,10 @@ export function initGuestbookSection(mount) {
                     <div>
                       <div class="guestbook-note-author">${escapeHtml(entry.name)}</div>
                       <div class="guestbook-note-meta">
-                        ${escapeHtml(entry.relation)} &middot; ${escapeHtml(formatEntryDate(entry.createdAt))}
+                        ${escapeHtml(entry.relation)} &middot; ${escapeHtml(formatEntryDate(entry.createdAt, getCurrentLanguage()))}
                       </div>
                     </div>
-                    ${!entry.isSeed
+                    ${!entry.isSeed && isHostStaffMode()
                 ? `<button type="button" class="guestbook-delete-btn" data-delete-note="${escapeHtml(entry.id)}" aria-label="${escapeHtml(t.guestbook.removeBtn)} ${escapeHtml(entry.name)}">${escapeHtml(t.guestbook.removeBtn)}</button>`
                 : ''}
                   </div>

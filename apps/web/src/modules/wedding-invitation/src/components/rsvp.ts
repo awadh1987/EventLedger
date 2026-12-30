@@ -610,7 +610,14 @@ function bindRsvpForm(
     if (errEl) errEl.textContent = '';
     const rec = buildRsvpRecord(input);
     saveRsvpRecord(rec);
-    void syncRsvpToEventLedger(rec);
+    void syncRsvpToEventLedger(rec).then((syncRes) => {
+      if (syncRes.conflict && errEl) {
+        errEl.textContent =
+          getCurrentLanguage() === 'ar'
+            ? 'هذا البريد الإلكتروني مسجل بالفعل. يرجى استخدام رابط الإدارة الخاص بك لتعديل التأكيد.'
+            : 'This email already has an RSVP. Please use your manage token link to update it.';
+      }
+    });
     onSaved(rec);
   });
 }

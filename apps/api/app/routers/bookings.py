@@ -405,7 +405,7 @@ async def request_public_hold_otp(
         "challenge_id": challenge_id,
         "expires_in_seconds": 300,
     }
-    if settings.DEBUG:
+    if settings.allow_debug_otp:
         resp["dev_otp"] = otp_code
     return resp
 
@@ -1749,19 +1749,25 @@ async def release_provisional_hold(
         raise HTTPException(status_code=409, detail="Only provisional holds can be manually released")
 
     inv = (
-        await db.execute(select(Invoice).where(Invoice.event_id == ev.id, Invoice.tenant_id == auth.tenant_id))
+        await db.execute(
+            select(Invoice)
+            .where(Invoice.event_id == ev.id, Invoice.tenant_id == auth.tenant_id)
+            .with_for_update()
+        )
     ).scalar_one_or_none()
     if inv:
         milestones = (
             await db.execute(
-                select(PaymentMilestone).where(
+                select(PaymentMilestone)
+                .where(
                     PaymentMilestone.invoice_id == inv.id,
                     PaymentMilestone.tenant_id == auth.tenant_id,
                 )
+                .with_for_update()
             )
         ).scalars().all()
-        if any(m.status in {"PAID", "VERIFIED"} or Decimal(str(m.paid_amount)) > 0 for m in milestones):
-            raise HTTPException(status_code=409, detail="Cannot release hold with recorded payments")
+        if any(m.status in {"PAID", "VERIFIED", "UNDER_REVIEW"} or Decimal(str(m.paid_amount)) > 0 for m in milestones):
+            raise HTTPException(status_code=409, detail="Cannot release hold with recorded or under-review payments")
 
         accrual_je = (
             await db.execute(
@@ -1779,6 +1785,7 @@ async def release_provisional_hold(
                 user_id=auth.user.id,
                 entry_id=accrual_je.id,
                 reason="Provisional hold manually released by venue staff",
+                commit=False,
             )
         inv.status = InvoiceStatus.VOIDED
 

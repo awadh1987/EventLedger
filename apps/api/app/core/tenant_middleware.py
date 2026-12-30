@@ -50,7 +50,8 @@ class TenantResolverMiddleware(BaseHTTPMiddleware):
         request.state.tenant = None
         request.state.tenant_mode = "PLATFORM_ROOT"
 
-        if host == f"admin.{ROOT_DOMAIN}" or host.startswith("admin."):
+        is_prod = settings.APP_ENV.strip().lower() == "production"
+        if host == f"admin.{ROOT_DOMAIN}" or (not is_prod and host == "admin.localhost"):
             request.state.tenant_mode = "PLATFORM_SUPER_ADMIN"
             if not slug_header and not custom_domain_header:
                 return await call_next(request)

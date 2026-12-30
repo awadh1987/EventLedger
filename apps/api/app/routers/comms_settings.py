@@ -12,6 +12,8 @@ from app.core.security import AuthContext, require_roles
 from app.core.validators import (
     validate_email_strict,
     validate_optional_strict_phone,
+    validate_outbound_http_url,
+    validate_smtp_target,
     validate_strict_phone,
 )
 from app.models.base import utcnow
@@ -103,6 +105,21 @@ class UpdateCommSettingsBody(BaseModel):
     @classmethod
     def _check_comm_email(cls, v: Optional[str]) -> Optional[str]:
         return validate_email_strict(v)
+
+    @field_validator("whatsapp_api_url", "sms_api_url", "email_api_url")
+    @classmethod
+    def _check_provider_urls(cls, v: Optional[str]) -> Optional[str]:
+        return validate_outbound_http_url(v, require_https=True, allow_empty=True, max_len=255)
+
+    @model_validator(mode="after")
+    def _check_smtp_target(self):
+        if self.smtp_host is not None or self.smtp_port is not None:
+            clean_host, clean_port = validate_smtp_target(self.smtp_host, self.smtp_port)
+            if self.smtp_host is not None:
+                self.smtp_host = clean_host
+            if self.smtp_port is not None:
+                self.smtp_port = clean_port
+        return self
 
     @field_validator("alert_emails")
     @classmethod

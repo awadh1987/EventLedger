@@ -25,13 +25,29 @@ if [[ -z "${DATABASE_URL:-}" ]]; then
   exit 1
 fi
 
-PG_URL="${DATABASE_URL/postgresql+asyncpg:\/\//postgresql:\/\/}"
-TS="$(date -u +%Y%m%dT%H%M%SZ)"
+# AUD-OPS-005: Parse DATABASE_URL into libpq environment vars so credentials never appear in argv / /proc/<pid>/cmdline.
+eval "$(python3 - <<'PY'
+import os, shlex, urllib.parse
+raw = os.environ["DATABASE_URL"].replace("postgresql+asyncpg://", "postgresql://", 1)
+p = urllib.parse.urlsplit(raw)
+vals = {
+    "PGHOST": p.hostname or "127.0.0.1",
+    "PGPORT": str(p.port or 5432),
+    "PGUSER": urllib.parse.unquote(p.username or ""),
+    "PGPASSWORD": urllib.parse.unquote(p.password or ""),
+    "PGDATABASE": (p.path or "/").lstrip("/"),
+}
+for k, v in vals.items():
+    print(f"export {k}={shlex.quote(v)}")
+PY
+)"
 
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
 TMP_DB_FILE="$BACKUP_DIR/.eventledger_prod_${TS}.sql.gz.tmp"
 OUT_DB_FILE="$BACKUP_DIR/eventledger_prod_${TS}.sql.gz"
 
-pg_dump --no-owner --no-privileges --clean --if-exists "$PG_URL" | gzip -9 > "$TMP_DB_FILE"
+pg_dump --no-owner --no-privileges --clean --if-exists | gzip -9 > "$TMP_DB_FILE"
+unset PGPASSWORD
 if [[ ! -s "$TMP_DB_FILE" ]]; then
   rm -f "$TMP_DB_FILE"
   echo "pg_dump produced an empty archive" >&2
@@ -41,7 +57,12 @@ gzip -t "$TMP_DB_FILE"
 mv "$TMP_DB_FILE" "$OUT_DB_FILE"
 chmod 640 "$OUT_DB_FILE"
 
-find "$BACKUP_DIR" -maxdepth 1 -type f -name 'eventledger_prod_*.sql.gz' -mtime +"$RETENTION_DAYS" -delete
+# Retain at least the latest backup archive even if all files exceed RETENTION_DAYS
+LATEST_DB="$(ls -1t "$BACKUP_DIR"/eventledger_prod_*.sql.gz 2>/dev/null | head -n 1 || true)"
+while IFS= read -r f; do
+  [[ -z "$f" || "$f" == "$LATEST_DB" ]] && continue
+  rm -f "$f"
+done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'eventledger_prod_*.sql.gz' -mtime +"$RETENTION_DAYS")
 
 TMP_MEDIA_FILE="$BACKUP_DIR/.eventledger_media_storage_${TS}.tar.gz.tmp"
 OUT_MEDIA_FILE="$BACKUP_DIR/eventledger_media_storage_${TS}.tar.gz"
@@ -65,9 +86,20 @@ if [[ ${#TAR_ARGS[@]} -gt 0 ]]; then
   gzip -t "$TMP_MEDIA_FILE"
   mv "$TMP_MEDIA_FILE" "$OUT_MEDIA_FILE"
   chmod 640 "$OUT_MEDIA_FILE"
-  find "$BACKUP_DIR" -maxdepth 1 -type f -name 'eventledger_media_storage_*.tar.gz' -mtime +"$MEDIA_RETENTION_DAYS" -delete
+  LATEST_MEDIA="$(ls -1t "$BACKUP_DIR"/eventledger_media_storage_*.tar.gz 2>/dev/null | head -n 1 || true)"
+  while IFS= read -r f; do
+    [[ -z "$f" || "$f" == "$LATEST_MEDIA" ]] && continue
+    rm -f "$f"
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'eventledger_media_storage_*.tar.gz' -mtime +"$MEDIA_RETENTION_DAYS")
 else
   OUT_MEDIA_FILE=""
+fi
+
+# Optional off-host replication hook (configure in .env during cutover):
+# BACKUP_OFFSITE_RCLONE_REMOTE="s3-crypt:eventledger-backups"
+if [[ -n "${BACKUP_OFFSITE_RCLONE_REMOTE:-}" ]] && command -v rclone >/dev/null 2>&1; then
+  rclone copy "$OUT_DB_FILE" "$BACKUP_OFFSITE_RCLONE_REMOTE"
+  [[ -n "$OUT_MEDIA_FILE" ]] && rclone copy "$OUT_MEDIA_FILE" "$BACKUP_OFFSITE_RCLONE_REMOTE"
 fi
 
 python3 - "$TS" "$OUT_DB_FILE" "$OUT_MEDIA_FILE" "$MEDIA_DIR" "$STORAGE_DIR" "$BACKUP_DIR/latest_backup_manifest.json" <<'PY'

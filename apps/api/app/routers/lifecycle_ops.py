@@ -1,3 +1,4 @@
+import secrets
 import uuid
 from datetime import timedelta
 from decimal import Decimal
@@ -86,22 +87,28 @@ async def get_event_contract(
 
     contract = (
         await db.execute(
-            select(EventContract)
-            .where(
+            select(EventContract).where(
                 EventContract.event_id == event_id,
                 EventContract.tenant_id == auth.tenant_id,
             )
-            .with_for_update()
         )
     ).scalar_one_or_none()
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
     if contract.client_signed_at is not None:
         return {
+            "id": str(contract.id),
+            "event_id": str(contract.event_id),
             "status": "SIGNED",
             "idempotent": True,
             "contract_number": contract.contract_number,
             "signed_at": contract.client_signed_at.isoformat(),
+            "client_signed_at": contract.client_signed_at.isoformat(),
+            "client_signature_name": contract.client_signature_name,
+            "staff_countersigned_at": contract.staff_countersigned_at.isoformat() if contract.staff_countersigned_at else None,
+            "terms_ar": contract.terms_ar,
+            "terms_en": contract.terms_en,
+            "pdf_url": contract.pdf_url or f"/api/v1/exports/contracts/{contract.event_id}/pdf",
         }
 
     return {
@@ -135,22 +142,28 @@ async def sign_event_contract(
 
     contract = (
         await db.execute(
-            select(EventContract)
-            .where(
+            select(EventContract).where(
                 EventContract.event_id == event_id,
                 EventContract.tenant_id == auth.tenant_id,
             )
-            .with_for_update()
         )
     ).scalar_one_or_none()
     if not contract:
         raise HTTPException(status_code=404, detail="Contract not found")
     if contract.client_signed_at is not None:
         return {
+            "id": str(contract.id),
+            "event_id": str(contract.event_id),
             "status": "SIGNED",
             "idempotent": True,
             "contract_number": contract.contract_number,
             "signed_at": contract.client_signed_at.isoformat(),
+            "client_signed_at": contract.client_signed_at.isoformat(),
+            "client_signature_name": contract.client_signature_name,
+            "staff_countersigned_at": contract.staff_countersigned_at.isoformat() if contract.staff_countersigned_at else None,
+            "terms_ar": contract.terms_ar,
+            "terms_en": contract.terms_en,
+            "pdf_url": contract.pdf_url or f"/api/v1/exports/contracts/{contract.event_id}/pdf",
         }
 
     contract.client_signed_at = utcnow()
@@ -276,7 +289,7 @@ async def add_guest_with_qr_pass(
         raise HTTPException(status_code=400, detail="Tenant context required")
     ev = await verify_event_access(db, auth, event_id, required_delegate_perm="canManageGuests")
 
-    qr_token = f"QR-{ev.event_code}-{str(uuid.uuid4().int % 100000).zfill(5)}"
+    qr_token = f"QR-{ev.event_code}-{secrets.token_hex(12).upper()}"
     gate_pass = GatePass(
         tenant_id=auth.tenant_id,
         event_id=ev.id,
@@ -410,6 +423,13 @@ async def submit_damage_inspection(
         )
     ).scalar_one_or_none()
     if inspection:
+        if inspection.approval_status == "FINALIZED" or (
+            inv is not None and inv.deposit_status in {DepositStatus.REFUNDED, DepositStatus.FORFEITED}
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Finalized damage inspection or settled deposit cannot be modified",
+            )
         inspection.inspected_by_id = auth.user.id
         inspection.checklist_json = body.checklist_json
         inspection.deduction_items_json = body.deduction_items

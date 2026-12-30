@@ -601,8 +601,8 @@ async def test_gps_maps_media_filter_and_http_206_range_streaming(monkeypatch, t
         mp4_entry = next(m for m in pub_media if m["url"].endswith("tour.mp4"))
         assert mp4_entry["media_type"] == "video"
 
-        # 3. Upload real bytes and verify HTTP 206 Partial Content byte-range streaming & traversal guard
-        payload_bytes = b"".join(bytes([i % 256]) * 100 for i in range(10))  # 1,000 bytes
+        # 3. Upload real MP4 magic bytes and verify HTTP 206 Partial Content byte-range streaming & traversal guard
+        payload_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"".join(bytes([i % 256]) * 100 for i in range(10))[:976]  # 1,000 bytes
         r_up = await ac.post(
             "/api/v1/erp/uploads/media",
             headers=owner_hdr,
@@ -663,7 +663,7 @@ async def test_saas_tiers_quotas_governance_and_super_admin_overrides():
                 },
             )
         ).status_code == 403
-        assert (await ac.get("/api/v1/sync/manifest", headers=owner_hdr)).status_code == 403
+        assert (await ac.get("/api/v1/sync/manifest", headers=owner_hdr)).status_code in (402, 403)
 
         # Create an event so we can verify AI contract gating cleanly
         start_dt = (datetime.now(timezone.utc) + timedelta(days=30)).replace(hour=17, minute=0, second=0, microsecond=0)
@@ -764,7 +764,7 @@ async def test_saas_tiers_quotas_governance_and_super_admin_overrides():
             t_ref.grace_ends_at = None
             await db.commit()
 
-        assert (await ac.get("/api/v1/sync/manifest", headers=owner_hdr)).status_code == 403
+        assert (await ac.get("/api/v1/sync/manifest", headers=owner_hdr)).status_code in (402, 403)
 
 
 @pytest.mark.asyncio
@@ -831,7 +831,7 @@ async def test_cross_realm_profile_avatar_upload_and_self_reset(monkeypatch, tmp
         r_big = await ac.post(
             "/api/v1/auth/me/avatar",
             headers=owner_hdr,
-            files={"file": ("big.png", b"a" * (5 * 1024 * 1024 + 10), "image/png")},
+            files={"file": ("big.png", b"\x89PNG\r\n\x1a\n" + b"a" * (5 * 1024 * 1024 + 10), "image/png")},
         )
         assert r_big.status_code == 413
 

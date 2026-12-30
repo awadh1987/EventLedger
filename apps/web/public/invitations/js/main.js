@@ -1,10 +1,10 @@
 import { SITE_MEDIA_DATA, WEDDING_CONFIG, } from './data/weddingData.js';
-import { generateWeddingIcs } from './lib/weddingStore.js';
+import { escapeHtml, generateWeddingIcs } from './lib/weddingStore.js';
 import { initInlineRsvp, renderModalRsvp } from './components/rsvp.js';
 import { initRegistryPage } from './components/registry.js';
 import { initGuestbookSection } from './components/guestbook.js';
 import { initCateringRsvpView } from './components/catering.js';
-import { initEventLedgerBridge, onEventLedgerContextChange } from './lib/eventLedgerClient.js';
+import { initEventLedgerBridge, isHostStaffMode, onEventLedgerContextChange } from './lib/eventLedgerClient.js';
 import { getCurrentLanguage, getT, initLanguage, onLanguageChange, toggleLanguage, } from './lib/i18n.js';
 (() => {
     initLanguage();
@@ -337,7 +337,7 @@ import { getCurrentLanguage, getT, initLanguage, onLanguageChange, toggleLanguag
                 }
                 const title = pick(p.title);
                 const loc = pick(p.loc);
-                card.innerHTML = `<img src="${SITE_MEDIA_DATA.imgs[p.key]}" alt="${title}" /><div class="mosaic-overlay"><div class="mosaic-title">${title}</div><div class="mosaic-loc">${loc}</div></div>`;
+                card.innerHTML = `<img src="${escapeHtml(SITE_MEDIA_DATA.imgs[p.key])}" alt="${escapeHtml(title)}" /><div class="mosaic-overlay"><div class="mosaic-title">${escapeHtml(title)}</div><div class="mosaic-loc">${escapeHtml(loc)}</div></div>`;
                 card.addEventListener('click', () => openLightbox(SITE_MEDIA_DATA.imgs[p.key], `${title} · ${loc}`));
                 colEl.appendChild(card);
             });
@@ -367,9 +367,9 @@ import { getCurrentLanguage, getT, initLanguage, onLanguageChange, toggleLanguag
                 const card = document.createElement('article');
                 card.className = 'edition-card';
                 card.innerHTML = `
-          <div class="edition-card-img"><img src="${SITE_MEDIA_DATA.imgs[ed.key]}" alt="${pick(ed.title)}" /></div>
+          <div class="edition-card-img"><img src="${escapeHtml(SITE_MEDIA_DATA.imgs[ed.key])}" alt="${escapeHtml(pick(ed.title))}" /></div>
           <div class="edition-card-meta">
-            <div class="edition-roman">${pick(ed.roman)}</div>
+            <div class="edition-roman">${escapeHtml(pick(ed.roman))}</div>
             <div class="edition-info">
               <h3 class="edition-title">${pick(ed.title)}</h3>
               <p class="edition-desc">${pick(ed.summary)}</p>
@@ -396,7 +396,7 @@ import { getCurrentLanguage, getT, initLanguage, onLanguageChange, toggleLanguag
                         ? t.schedule.browseRegistry
                         : t.schedule.readDossier;
                 card.innerHTML = `
-          <div class="archive-thumb"><img src="${SITE_MEDIA_DATA.imgs[art.key]}" alt="${pick(art.title)}" /></div>
+          <div class="archive-thumb"><img src="${escapeHtml(SITE_MEDIA_DATA.imgs[art.key])}" alt="${escapeHtml(pick(art.title))}" /></div>
           <div class="archive-copy">
             <div>
               <div class="archive-cat">${pick(art.cat)} &middot; ${pick(art.year)}</div>
@@ -459,7 +459,7 @@ import { getCurrentLanguage, getT, initLanguage, onLanguageChange, toggleLanguag
             const obj2Label = pick(proj.obj2Label);
             const pWrap = document.createElement('div');
             pWrap.className = 'interiors-room-photo';
-            pWrap.innerHTML = `<img src="${SITE_MEDIA_DATA.imgs[proj.roomKey]}" alt="${title}" />`;
+            pWrap.innerHTML = `<img src="${escapeHtml(SITE_MEDIA_DATA.imgs[proj.roomKey])}" alt="${escapeHtml(title)}" />`;
             pWrap.addEventListener('click', () => openLightbox(SITE_MEDIA_DATA.imgs[proj.roomKey], `${title} — ${roomCaption}`));
             intPhotos.appendChild(pWrap);
             let extraInteractive = `<span>${obj1Label} &middot; ${obj2Label}</span>`;
@@ -799,6 +799,66 @@ import { getCurrentLanguage, getT, initLanguage, onLanguageChange, toggleLanguag
                 setMobileMenu(false);
         }
     });
+    // AUD-FE-005 / AUD-FE-007: Delegated click handler replacing inline onclick attributes
+    document.addEventListener('click', (evt) => {
+        const target = evt.target;
+        if (!target)
+            return;
+        const el = target.closest('[data-ws-action],[data-ws-chapter],[data-ws-nudge],[data-ws-lightbox]');
+        if (!el)
+            return;
+        const action = el.dataset.wsAction;
+        if (action) {
+            if (el.tagName === 'A')
+                evt.preventDefault();
+            if (action === 'open-rsvp')
+                openRsvp();
+            else if (action === 'close-modals')
+                closeModals();
+            else if (action === 'download-ics')
+                downloadIcs();
+            else if (action === 'scroll-guestbook')
+                scrollToSectionOnInvitation('guestbookSection');
+            else if (action === 'scroll-rsvp')
+                scrollToSectionOnInvitation('rsvpSection');
+            else if (action === 'scroll-top')
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+            return;
+        }
+        const ch = el.dataset.wsChapter;
+        if (ch) {
+            if (el.tagName === 'A')
+                evt.preventDefault();
+            if (ch === 'catering' && !isHostStaffMode()) {
+                scrollToSectionOnInvitation('rsvpSection');
+                return;
+            }
+            switchChapter(ch);
+            return;
+        }
+        const nudge = el.dataset.wsNudge;
+        if (nudge) {
+            const [id, deltaStr] = nudge.split(':');
+            const delta = Number(deltaStr);
+            if (id && Number.isFinite(delta) && carouselStates[id]) {
+                carouselStates[id].targetOffset += delta;
+            }
+            return;
+        }
+        const lbCaption = el.dataset.wsLightbox;
+        if (lbCaption !== undefined && el instanceof HTMLImageElement) {
+            openLightbox(el.src, lbCaption);
+        }
+    });
+    // Hide host-only catering links from public guests until explicit host mode is granted
+    const syncHostOnlyVisibility = () => {
+        const allowed = isHostStaffMode();
+        document.querySelectorAll('[data-ws-chapter="catering"], [data-chapter="catering"]').forEach((node) => {
+            node.style.display = allowed ? '' : 'none';
+        });
+    };
+    syncHostOnlyVisibility();
+    onEventLedgerContextChange(syncHostOnlyVisibility);
     window.WeddingSite = {
         switchChapter,
         scrollToGuestbook: () => scrollToSectionOnInvitation('guestbookSection'),

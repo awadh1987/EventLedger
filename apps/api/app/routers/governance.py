@@ -49,6 +49,33 @@ class ResubmitChangeRequestBody(BaseModel):
     remarks: Optional[str] = Field(default=None, max_length=2000)
 
 
+_ALLOWED_GOVERNANCE_FIELDS: dict[GovernanceTargetType, set[str]] = {
+    GovernanceTargetType.EVENT: {"title", "event_type", "guest_count"},
+    GovernanceTargetType.CLIENT: {
+        "full_name",
+        "phone",
+        "email",
+        "client_category",
+        "company_name",
+        "tax_id",
+        "national_id_or_cr",
+        "billing_address",
+    },
+    GovernanceTargetType.TENANT: {
+        "name",
+        "slug",
+        "custom_domain",
+        "currency",
+        "tax_rate",
+        "subscription_tier",
+        "max_halls",
+        "monthly_whatsapp_quota",
+    },
+}
+
+_DOMAIN_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
 def _validate_governance_proposed_values(target_type: GovernanceTargetType, proposed: dict) -> dict:
     cleaned = dict(proposed)
     try:
@@ -74,6 +101,21 @@ def _validate_governance_proposed_values(target_type: GovernanceTargetType, prop
             if not tr.is_finite() or tr < Decimal("0") or tr > Decimal("100"):
                 raise ValueError("tax_rate must be between 0 and 100")
             cleaned["tax_rate"] = float(tr)
+        if "max_halls" in cleaned and cleaned["max_halls"] is not None:
+            mh = int(cleaned["max_halls"])
+            if mh < 1 or mh > 1000:
+                raise ValueError("max_halls must be between 1 and 1000")
+            cleaned["max_halls"] = mh
+        if "monthly_whatsapp_quota" in cleaned and cleaned["monthly_whatsapp_quota"] is not None:
+            wq = int(cleaned["monthly_whatsapp_quota"])
+            if wq < 0 or wq > 10_000_000:
+                raise ValueError("monthly_whatsapp_quota must be between 0 and 10000000")
+            cleaned["monthly_whatsapp_quota"] = wq
+        if "custom_domain" in cleaned and cleaned["custom_domain"] is not None:
+            dom = str(cleaned["custom_domain"]).strip().lower()
+            if dom and not _DOMAIN_RE.match(dom):
+                raise ValueError("custom_domain must be a valid hostname")
+            cleaned["custom_domain"] = dom or None
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return cleaned
@@ -153,9 +195,14 @@ async def submit_governance_change_request(
     else:  # TENANT -> Platform Super Admin approval
         if auth.user.user_type not in (UserType.INTERNAL_STAFF, UserType.SUPER_ADMIN):
             raise HTTPException(status_code=403, detail="Only tenant staff or super admin may submit TENANT changes")
-        if auth.user.user_type == UserType.INTERNAL_STAFF and auth.staff_role not in (StaffRole.OWNER, StaffRole.ADMIN):
-            raise HTTPException(status_code=403, detail="Only Tenant OWNER or ADMIN may submit TENANT governance requests")
-        target_id = body.target_entity_id or auth.tenant_id
+        if auth.user.user_type == UserType.INTERNAL_STAFF:
+            if auth.staff_role not in (StaffRole.OWNER, StaffRole.ADMIN):
+                raise HTTPException(status_code=403, detail="Only Tenant OWNER or ADMIN may submit TENANT governance requests")
+            if body.target_entity_id and body.target_entity_id != auth.tenant_id:
+                raise HTTPException(status_code=403, detail="Cross-tenant governance request denied")
+            target_id = auth.tenant_id
+        else:
+            target_id = body.target_entity_id or auth.tenant_id
         if not target_id:
             raise HTTPException(status_code=400, detail="Target tenant_id is required")
         tenant = (await db.execute(select(Tenant).where(Tenant.id == target_id))).scalar_one_or_none()
@@ -163,16 +210,7 @@ async def submit_governance_change_request(
             raise HTTPException(status_code=404, detail="Tenant not found")
         tenant_id = tenant.id
         scope = GovernanceScope.SUPER_ADMIN
-        allowed = {
-            "name",
-            "slug",
-            "custom_domain",
-            "currency",
-            "tax_rate",
-            "subscription_tier",
-            "max_halls",
-            "monthly_whatsapp_quota",
-        }
+        allowed = _ALLOWED_GOVERNANCE_FIELDS[GovernanceTargetType.TENANT]
         for k, v in body.proposed_values.items():
             if k in allowed:
                 proposed[k] = v
@@ -509,7 +547,17 @@ async def resubmit_governance_change_request(
         target_enum = GovernanceTargetType(req.target_entity_type)
     except ValueError:
         target_enum = GovernanceTargetType.CLIENT
-    req.proposed_values = _validate_governance_proposed_values(target_enum, body.proposed_values)
+    allowed_fields = _ALLOWED_GOVERNANCE_FIELDS[target_enum]
+    disallowed = [k for k in body.proposed_values.keys() if k not in allowed_fields]
+    if disallowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Disallowed field(s) for {target_enum.value} governance request: {', '.join(sorted(disallowed))}",
+        )
+    filtered_proposed = {k: v for k, v in body.proposed_values.items() if k in allowed_fields}
+    if not filtered_proposed:
+        raise HTTPException(status_code=400, detail=f"No editable {target_enum.value} fields provided")
+    req.proposed_values = _validate_governance_proposed_values(target_enum, filtered_proposed)
     if body.remarks is not None:
         req.requester_remarks = body.remarks.strip() or None
     req.status = GovernanceRequestStatus.PENDING.value

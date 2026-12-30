@@ -83,20 +83,20 @@ def _gemini_ok_response(screen_text: str, spoken_text: str, *, with_thought: boo
 
 def test_gemini_config_defaults_and_model_selection():
     assert compat_config.settings is settings
-    assert compat_config.DEFAULT_GEMINI_MODEL == "gemini-4-argon"
+    assert compat_config.DEFAULT_GEMINI_MODEL == "gemini-2.5-flash"
     assert hasattr(compat_config.settings, "GEMINI_API_KEY")
     assert hasattr(compat_config.settings, "GEMINI_MODEL")
     assert hasattr(compat_config.settings, "GEMINI_TIMEOUT_SECONDS")
 
     fresh = compat_config.Settings(_env_file=None)
-    assert fresh.GEMINI_MODEL == "gemini-4-argon"
-    assert fresh.AGENT_LLM_MODEL == "gemini-4-argon"
-    assert fresh.GEMINI_FALLBACK_MODELS == "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
+    assert fresh.GEMINI_MODEL == "gemini-2.5-flash"
+    assert fresh.AGENT_LLM_MODEL == "gemini-2.5-flash"
+    assert fresh.GEMINI_FALLBACK_MODELS == "gemini-2.5-pro,gemini-2.5-flash"
     assert fresh.GEMINI_MAX_OUTPUT_TOKENS == 4096
     assert fresh.GEMINI_TIMEOUT_SECONDS == 25.0
     assert fresh.GEMINI_ATTEMPT_TIMEOUT_SECONDS == 16.0
     assert fresh.GEMINI_HISTORY_LIMIT == 16
-    assert fresh.GEMINI_TTS_MODEL == "gemini-3.8-flash-lite-tts"
+    assert fresh.GEMINI_TTS_MODEL == "gemini-2.5-flash-preview-tts"
 
     assert settings.GEMINI_MAX_OUTPUT_TOKENS >= 1024
     assert settings.GEMINI_TIMEOUT_SECONDS >= 5.0
@@ -128,7 +128,7 @@ def test_gemini_config_defaults_and_model_selection():
             "gemini-3.5-flash-lite",
         ]
 
-        settings.GEMINI_MODEL = "gemini-4-argon"
+        settings.GEMINI_MODEL = compat_config.DEFAULT_GEMINI_MODEL
         settings.AGENT_LLM_MODEL = "gemini-3.5-flash-lite"
         assert AgentGeminiService.get_configured_model() == "gemini-3.5-flash-lite"
     finally:
@@ -1379,7 +1379,7 @@ async def test_cloud_neural_tts_endpoint_male_female_and_redaction(monkeypatch):
             female_json = female_res.json()
             assert female_json["voice_name"] == "Aoede"
             assert female_json["voice_gender"] == "FEMALE"
-            assert female_json["model"] == "gemini-3.8-flash-tts"
+            assert female_json["model"] == "gemini-2.5-flash-preview-tts"
             female_wav = base64.b64decode(female_json["audio_base64"])
             assert female_wav[:4] == b"RIFF" and female_wav[8:12] == b"WAVE"
             with wave.open(io.BytesIO(female_wav), "rb") as wf:

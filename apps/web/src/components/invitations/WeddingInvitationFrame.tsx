@@ -41,11 +41,9 @@ export function WeddingInvitationFrame({ locale, eventId }: WeddingInvitationFra
     params.set('lang', context.lang);
     if (context.tenant) params.set('tenant', context.tenant);
     if (context.eventId) params.set('eventId', context.eventId);
-    if (context.inviteToken) params.set('invite', context.inviteToken);
-    if (context.guestName) params.set('guest', context.guestName);
-    if (context.guestEmail) params.set('email', context.guestEmail);
+    // AUD-FE-003: Never leak inviteToken, guestName, or guestEmail in iframe URL query string.
     return `/invitations/index.html?${params.toString()}`;
-  }, [context]);
+  }, [context.lang, context.tenant, context.eventId]);
 
   const postInit = useCallback(() => {
     const frame = iframeRef.current;
@@ -67,6 +65,19 @@ export function WeddingInvitationFrame({ locale, eventId }: WeddingInvitationFra
     postInit();
   }, [postInit]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleMessage = (event: MessageEvent) => {
+      const frameWin = iframeRef.current?.contentWindow;
+      if (!frameWin || event.source !== frameWin || event.origin !== window.location.origin) return;
+      if (event.data && typeof event.data === 'object' && (event.data as { type?: string }).type === 'eventledger:ready') {
+        postInit();
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [postInit]);
+
   return (
     <main className="min-h-[100dvh] w-full overflow-hidden bg-[#F7F3EA]">
       <iframe
@@ -76,6 +87,8 @@ export function WeddingInvitationFrame({ locale, eventId }: WeddingInvitationFra
         title={locale === 'ar' ? 'دعوة الزفاف' : 'Wedding Invitation'}
         className="block h-[100dvh] w-full border-0 bg-[#F7F3EA]"
         allow="clipboard-write"
+        referrerPolicy="no-referrer"
+        sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-popups"
       />
     </main>
   );

@@ -146,7 +146,10 @@ async def list_public_tenants(response: Response, db: AsyncSession = Depends(get
 
 
 @router.get("/public/verify/{code}")
-async def verify_public_document(code: str, db: AsyncSession = Depends(get_db)):
+async def verify_public_document(code: str, request: Request, db: AsyncSession = Depends(get_db)):
+    from app.core.security import check_endpoint_rate_limit
+
+    check_endpoint_rate_limit(request, "public.verify", max_requests=30, window_seconds=60)
     clean = code.strip()
 
     async def _tenant_info(tid: uuid.UUID) -> dict:
@@ -516,45 +519,56 @@ async def upload_tenant_logo_admin(
         ext = "jpeg"
     elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         ext = "webp"
-    else:
-        head = raw[:1024].lstrip().decode("utf-8", errors="ignore").lower()
-        if head.startswith("<svg") and "<script" not in head and "javascript:" not in head:
-            ext = "svg"
+    elif raw[:6] in (b"GIF87a", b"GIF89a"):
+        ext = "gif"
     if not ext:
-        raise HTTPException(status_code=400, detail="Unsupported or unsafe logo format. Use PNG, JPEG, WEBP, or SVG.")
+        raise HTTPException(status_code=400, detail="Unsupported or unsafe logo format. Use PNG, JPEG, WEBP, or GIF.")
 
     brand_dir = Path("/opt/eventledger/media") / tenant.slug / "branding"
     brand_dir.mkdir(parents=True, exist_ok=True)
     fname = f"{uuid.uuid4().hex}.{ext}"
-    (brand_dir / fname).write_bytes(raw)
+    logo_path = brand_dir / fname
+    logo_path.write_bytes(raw)
     public_url = f"/media/{tenant.slug}/branding/{fname}"
 
-    branding = (
-        await db.execute(select(TenantBranding).where(TenantBranding.tenant_id == tenant.id))
-    ).scalar_one_or_none()
-    if branding is None:
-        branding = TenantBranding(
-            tenant_id=tenant.id,
-            logo_light_url=public_url,
-            logo_dark_url=public_url,
-            favicon_url=public_url,
-        )
-        db.add(branding)
-    else:
-        branding.logo_light_url = public_url
-        branding.logo_dark_url = public_url
-        if not branding.favicon_url:
-            branding.favicon_url = public_url
+    try:
+        branding = (
+            await db.execute(select(TenantBranding).where(TenantBranding.tenant_id == tenant.id))
+        ).scalar_one_or_none()
+        if branding is None:
+            branding = TenantBranding(
+                tenant_id=tenant.id,
+                logo_light_url=public_url,
+                logo_dark_url=public_url,
+                favicon_url=public_url,
+            )
+            db.add(branding)
+        else:
+            branding.logo_light_url = public_url
+            branding.logo_dark_url = public_url
+            if not branding.favicon_url:
+                branding.favicon_url = public_url
 
-    await log_platform_audit(
-        db,
-        actor_user_id=auth.user_id,
-        action="TENANT_LOGO_UPLOADED",
-        target_tenant_id=tenant.id,
-        details={"slug": tenant.slug, "logo_url": public_url},
-        ip_address=request.client.host if request.client else None,
-    )
-    await db.commit()
+        # AUD-SEC-024: log_platform_audit is synchronous with explicit keyword arguments.
+        log_platform_audit(
+            db,
+            actor_id=auth.user.id,
+            actor_email=auth.user.email,
+            target_tenant_id=tenant.id,
+            action="TENANT_LOGO_UPLOADED",
+            reason="Super admin uploaded tenant branding logo",
+            new_state={"slug": tenant.slug, "logo_url": public_url},
+            request=request,
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        if logo_path.exists():
+            try:
+                logo_path.unlink()
+            except OSError:
+                pass
+        raise
     return {"ok": True, "tenant_id": str(tenant.id), "logo_url": public_url}
 
 
@@ -685,6 +699,9 @@ async def reset_tenant_owner_password(
     if not owner:
         raise HTTPException(status_code=404, detail="Tenant owner not found")
     owner.password_hash = hash_password(body.new_password)
+    from app.core.security import revoke_user_tokens_async
+
+    await revoke_user_tokens_async(owner.id)
     await db.commit()
     return {"status": "OWNER_PASSWORD_RESET", "tenant_id": str(tenant.id), "owner_id": str(owner.id)}
 
@@ -1328,18 +1345,24 @@ async def export_platform_audit_logs_csv(
         stmt = stmt.where(PlatformAuditLog.target_tenant_id == tenant_id)
     rows = (await db.execute(stmt.order_by(PlatformAuditLog.created_at.desc()).limit(1000))).scalars().all()
 
+    def _csv_safe(val: str) -> str:
+        s = str(val or "")
+        if s.lstrip()[:1] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + s
+        return s
+
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["id", "created_at", "actor_email", "target_tenant_id", "action", "reason", "ip_address"])
     for r in rows:
         writer.writerow([
-            str(r.id),
-            r.created_at.isoformat(),
-            r.actor_email or "",
-            str(r.target_tenant_id) if r.target_tenant_id else "",
-            r.action,
-            r.reason,
-            r.ip_address or "",
+            _csv_safe(str(r.id)),
+            _csv_safe(r.created_at.isoformat()),
+            _csv_safe(r.actor_email or ""),
+            _csv_safe(str(r.target_tenant_id) if r.target_tenant_id else ""),
+            _csv_safe(r.action),
+            _csv_safe(r.reason),
+            _csv_safe(r.ip_address or ""),
         ])
     buf.seek(0)
     return StreamingResponse(

@@ -243,7 +243,7 @@ test('Dietary filtering, catering stats, roster upsert, and venue check-in work 
     '2026-12-18T12:00:00Z'
   );
 
-  assert.match(rec.passCode, /^EL-2027-[A-Z0-9]{4}$/);
+  assert.match(rec.passCode, /^EL-2027-[A-Z0-9]{4,8}$/);
   assert.deepEqual(rec.dietaryRequirements, ['halal', 'nut-allergy']);
 
   const updated = upsertRsvpInRoster(INITIAL_RSVP_ROSTER, rec);

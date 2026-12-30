@@ -58,3 +58,15 @@ eventledger-release.keystore
 apps/mobile/android/app/build/
 apps/mobile/android/.gradle/
 apps/desktop/src-tauri/target/
+
+# Audit artifacts, backups, dumps, checksums & env secrets
+COMPREHENSIVE-SYSTEM-AUDIT/
+remediation-backups/
+*.dump
+*.sha256
+.env.*
+!.env.example
+!apps/api/.env.example
+*.key
+*.pem
+*.p12

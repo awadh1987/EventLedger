@@ -12,6 +12,7 @@ import {
 } from '../lib/weddingStore';
 import {
   fetchEventLedgerGuestbook,
+  isHostStaffMode,
   syncGuestbookCreate,
   syncGuestbookDelete,
 } from '../lib/eventLedgerClient';
@@ -114,12 +115,12 @@ export function initGuestbookSection(mount: HTMLElement): { refresh: () => void 
                       <div class="guestbook-note-author">${escapeHtml(entry.name)}</div>
                       <div class="guestbook-note-meta">
                         ${escapeHtml(entry.relation)} &middot; ${escapeHtml(
-                formatEntryDate(entry.createdAt)
+                formatEntryDate(entry.createdAt, getCurrentLanguage())
               )}
                       </div>
                     </div>
                     ${
-                      !entry.isSeed
+                      !entry.isSeed && isHostStaffMode()
                         ? `<button type="button" class="guestbook-delete-btn" data-delete-note="${escapeHtml(
                             entry.id
                           )}" aria-label="${escapeHtml(t.guestbook.removeBtn)} ${escapeHtml(

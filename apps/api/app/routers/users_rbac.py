@@ -168,14 +168,32 @@ def _serialize_staff_row(u: User, sp: Optional[StaffProfile], tenant: Optional[T
     }
 
 
-def _sanitize_permissions(raw: Optional[dict[str, list[str]]], role: StaffRole) -> dict[str, list[str]]:
+def _caller_can_manage_owner(auth: AuthContext) -> bool:
+    return auth.user.user_type == UserType.SUPER_ADMIN or auth.staff_role == StaffRole.OWNER
+
+
+def _sanitize_permissions(
+    raw: Optional[dict[str, list[str]]],
+    role: StaffRole,
+    caller_auth: Optional[AuthContext] = None,
+) -> dict[str, list[str]]:
     if not raw:
-        return default_permissions_for_role(role)
-    cleaned: dict[str, list[str]] = {}
-    for mod in RBAC_MODULES:
-        acts = raw.get(mod) or []
-        cleaned[mod] = [a for a in acts if a in RBAC_ACTIONS]
-    return cleaned
+        candidate = default_permissions_for_role(role)
+    else:
+        candidate = {}
+        for mod in RBAC_MODULES:
+            acts = raw.get(mod) or []
+            candidate[mod] = [a for a in acts if a in RBAC_ACTIONS]
+    if caller_auth is not None and not _caller_can_manage_owner(caller_auth):
+        caller_perms = caller_auth.permissions or {}
+        for mod, acts in candidate.items():
+            allowed = set(caller_perms.get(mod) or [])
+            if any(a not in allowed for a in acts):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Cannot assign permissions exceeding your own granted permissions",
+                )
+    return candidate
 
 
 async def _ensure_active_owner_remains(db: AsyncSession, tenant_id: uuid.UUID, excluding_user_id: uuid.UUID) -> None:
@@ -276,7 +294,7 @@ async def create_tenant_user(
     db.add(user)
     await db.flush()
 
-    perms = _sanitize_permissions(body.permissions, body.staff_role)
+    perms = _sanitize_permissions(body.permissions, body.staff_role, caller_auth=auth)
     sp = StaffProfile(
         user_id=user.id,
         role=body.staff_role,
@@ -328,11 +346,13 @@ async def update_tenant_user(
         raise HTTPException(status_code=404, detail="Staff user not found")
     user, sp = row
 
+    if sp.role == StaffRole.OWNER and not _caller_can_manage_owner(auth):
+        raise HTTPException(status_code=403, detail="Only an OWNER or Super Admin may modify an OWNER account")
+
     if (
         body.staff_role == StaffRole.OWNER
         and sp.role != StaffRole.OWNER
-        and auth.user.user_type != UserType.SUPER_ADMIN
-        and auth.staff_role != StaffRole.OWNER
+        and not _caller_can_manage_owner(auth)
     ):
         raise HTTPException(status_code=403, detail="Only an OWNER or Super Admin may promote to OWNER")
 
@@ -400,7 +420,7 @@ async def update_tenant_user(
     if body.commission_rate is not None:
         sp.commission_rate = body.commission_rate
     if body.permissions is not None:
-        sp.permissions_json = _sanitize_permissions(body.permissions, sp.role)
+        sp.permissions_json = _sanitize_permissions(body.permissions, sp.role, caller_auth=auth)
 
     db.add(
         AuditLog(
@@ -432,17 +452,25 @@ async def reset_tenant_user_password(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    user = (
+    row = (
         await db.execute(
-            select(User).where(
+            select(User, StaffProfile)
+            .join(StaffProfile, User.id == StaffProfile.user_id)
+            .where(
                 User.id == user_id, User.tenant_id == auth.tenant_id, User.user_type == UserType.INTERNAL_STAFF
             )
         )
-    ).scalar_one_or_none()
-    if not user:
+    ).first()
+    if not row:
         raise HTTPException(status_code=404, detail="Staff user not found")
+    user, sp = row
+    if sp.role == StaffRole.OWNER and not _caller_can_manage_owner(auth):
+        raise HTTPException(status_code=403, detail="Only an OWNER or Super Admin may reset an OWNER password")
 
     user.password_hash = hash_password(body.new_password)
+    from app.core.security import revoke_user_tokens_async
+
+    await revoke_user_tokens_async(user.id)
     db.add(
         AuditLog(
             tenant_id=auth.tenant_id,
@@ -480,6 +508,8 @@ async def delete_or_deactivate_tenant_user(
     user, sp = row
 
     if sp.role == StaffRole.OWNER:
+        if not _caller_can_manage_owner(auth):
+            raise HTTPException(status_code=403, detail="Only an OWNER or Super Admin may delete or deactivate an OWNER account")
         await _ensure_active_owner_remains(db, auth.tenant_id, user.id)
 
     try:
@@ -688,5 +718,8 @@ async def admin_reset_user_password(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     user.password_hash = hash_password(body.new_password)
+    from app.core.security import revoke_user_tokens_async
+
+    await revoke_user_tokens_async(user.id)
     await db.commit()
     return {"status": "PASSWORD_RESET", "user_id": str(user.id)}

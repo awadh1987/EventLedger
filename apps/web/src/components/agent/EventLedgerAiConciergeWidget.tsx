@@ -419,7 +419,9 @@ export function EventLedgerAiConciergeWidget({ locale }: { locale: "ar" | "en" }
     stopSpeech();
     setNotice(null);
     const playUrl = (url: string) => {
-      const a = new Audio(url);
+      const trimmed = (url || "").trim();
+      if (!(/^data:audio\//i.test(trimmed) || /^https:\/\//i.test(trimmed))) return;
+      const a = new Audio(trimmed);
       activeAudioRef.current = a;
       setSpeakingId(msg.id);
       a.onended = () => setSpeakingId(null);
@@ -441,8 +443,27 @@ export function EventLedgerAiConciergeWidget({ locale }: { locale: "ar" | "en" }
             ...(profile.isYemeni ? { locale: "ar-YE" } : {}),
           }),
         });
+        if (res.status === 401) {
+          backendTtsUnavailableRef.current = true;
+          setNotice(isAr ? "يرجى تسجيل الدخول لاستخدام الصوت الذكي." : "Please sign in to use AI voice playback.");
+          return;
+        }
         if (res.status === 404 || res.status === 501 || res.status === 503) backendTtsUnavailableRef.current = true;
-        const data = (await res.json().catch(() => ({}))) as { audioDataUrl?: string };
+        if (res.status === 401) {
+        setNotice(isAr ? "يرجى تسجيل الدخول أولاً لاستخدام المساعد الذكي." : "Please sign in first to use the AI Assistant.");
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: nextClientId("err"),
+            role: "assistant",
+            text: isAr
+              ? "لأسباب أمنية، يتطلب المساعد الذكي تسجيل الدخول أولاً. يرجى تسجيل الدخول إلى بوابة الموظفين أو العملاء ثم إعادة المحاولة."
+              : "For security, the AI Assistant requires signing in first. Please sign in to the Staff or Client portal and try again.",
+          },
+        ]);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as { audioDataUrl?: string };
         if (res.ok && data.audioDataUrl) {
           setMessages((prev) => prev.map((m) => (m.id === msg.id ? { ...m, voiceAudioDataUrl: data.audioDataUrl, voiceAudioAccent: selectedAccent } : m)));
           playUrl(data.audioDataUrl);
@@ -472,7 +493,9 @@ export function EventLedgerAiConciergeWidget({ locale }: { locale: "ar" | "en" }
 
   const handleActionChip = (chip: ActionChip) => {
     if (chip.kind === "open_screen" && chip.targetRoute) {
-      router.push(chip.targetRoute);
+      const safeRoute = chip.targetRoute.startsWith("/") && !chip.targetRoute.startsWith("//") ? chip.targetRoute : null;
+      if (!safeRoute) return;
+      router.push(safeRoute);
       setNotice(isAr ? `تم فتح: ${chip.labelAr}` : `Opened: ${chip.labelEn}`);
       return;
     }
@@ -577,7 +600,9 @@ export function EventLedgerAiConciergeWidget({ locale }: { locale: "ar" | "en" }
       prev.map((m) => (m.id === msgId && m.confirmationGate ? { ...m, confirmationGate: { ...m.confirmationGate, status: "confirmed" } } : m))
     );
     if (gate.targetRoute) {
-      const cleanRoute = gate.targetRoute.startsWith(`/${locale}`) ? gate.targetRoute : `/${locale}${gate.targetRoute.startsWith("/") ? "" : "/"}${gate.targetRoute}`;
+      const rawRoute = gate.targetRoute.trim();
+      if (!rawRoute.startsWith("/") || rawRoute.startsWith("//")) return;
+      const cleanRoute = rawRoute.startsWith(`/${locale}/`) || rawRoute === `/${locale}` ? rawRoute : `/${locale}${rawRoute}`;
       router.push(cleanRoute);
     }
     setNotice(
@@ -637,6 +662,20 @@ export function EventLedgerAiConciergeWidget({ locale }: { locale: "ar" | "en" }
           attachments: pendingAtts.map((a) => ({ name: a.name, mimeType: a.mimeType, dataUrl: a.dataUrl })),
         }),
       });
+      if (res.status === 401) {
+        setNotice(isAr ? "يرجى تسجيل الدخول أولاً لاستخدام المساعد الذكي." : "Please sign in first to use the AI Assistant.");
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: nextClientId("err"),
+            role: "assistant",
+            text: isAr
+              ? "لأسباب أمنية، يتطلب المساعد الذكي تسجيل الدخول أولاً. يرجى تسجيل الدخول إلى بوابة الموظفين أو العملاء ثم إعادة المحاولة."
+              : "For security, the AI Assistant requires signing in first. Please sign in to the Staff or Client portal and try again.",
+          },
+        ]);
+        return;
+      }
       const data = (await res.json().catch(() => ({}))) as {
         reply?: string;
         subagent?: string;
@@ -652,7 +691,7 @@ export function EventLedgerAiConciergeWidget({ locale }: { locale: "ar" | "en" }
       const gateObj: ConfirmationGateData | undefined = data.confirmationGate?.required
         ? { ...data.confirmationGate, originalCommand: query, status: "pending" }
         : CLIENT_WRITE_GATE_RE.test(query)
-        ? {
+          ? {
             required: true,
             intent: "voice_or_chat_write_guard",
             titleAr: "بوابة تأكيد الأوامر الصوتية والقيود",
@@ -664,7 +703,7 @@ export function EventLedgerAiConciergeWidget({ locale }: { locale: "ar" | "en" }
             originalCommand: query,
             status: "pending",
           }
-        : undefined;
+          : undefined;
       setMessages((prev) => [
         ...prev,
         {
@@ -704,7 +743,19 @@ export function EventLedgerAiConciergeWidget({ locale }: { locale: "ar" | "en" }
           <span>{isAr ? "المساعد الذكي · المعلم" : "AI Assistant · Teacher"}</span>
         </button>
       ) : (
-        <div className="w-[min(92vw,410px)] h-[min(80vh,610px)] rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden text-slate-900 dark:text-slate-100">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={isAr ? "المساعد الذكي · إيفنت ليدجر" : "EventLedger Unified AI"}
+          tabIndex={-1}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              stopSpeech();
+              setOpen(false);
+            }
+          }}
+          className="w-[min(92vw,410px)] h-[min(80vh,610px)] rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden text-slate-900 dark:text-slate-100"
+        >
           <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 space-y-2 shrink-0">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -781,8 +832,8 @@ export function EventLedgerAiConciergeWidget({ locale }: { locale: "ar" | "en" }
                             {msg.confirmationGate.status === "confirmed"
                               ? isAr ? "مؤكّد" : "Confirmed"
                               : msg.confirmationGate.status === "cancelled"
-                              ? isAr ? "ملغي" : "Cancelled"
-                              : isAr ? "بانتظار التأكيد" : "Awaiting Confirm"}
+                                ? isAr ? "ملغي" : "Cancelled"
+                                : isAr ? "بانتظار التأكيد" : "Awaiting Confirm"}
                           </span>
                         </div>
                         <p dir="auto" style={{ unicodeBidi: "plaintext" }} className="text-[11px] leading-relaxed">

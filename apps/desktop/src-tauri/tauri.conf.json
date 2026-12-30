@@ -22,7 +22,7 @@
             }
         ],
         "security": {
-            "csp": null
+            "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://events-ye.services https://*.events-ye.services; connect-src 'self' https://events-ye.services https://*.events-ye.services; font-src 'self' data:; frame-ancestors 'none'"
         }
     },
     "bundle": {

@@ -41,7 +41,18 @@ export function resolveMediaOrigin(): string {
     try {
       const custom = localStorage.getItem('eventledger_api_base_url');
       if (custom && /^https?:\/\//i.test(custom)) {
-        return custom.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
+        const cleanCustom = custom.replace(/\/api\/v1\/?$/, '').replace(/\/+$/, '');
+        const parsed = new URL(cleanCustom);
+        const h = parsed.hostname.toLowerCase();
+        const isWebView = isNativeRuntime() || window.location.protocol === 'capacitor:' || window.location.protocol === 'tauri:';
+        const isLocalHost = /^(?:localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+        if (
+          isWebView ||
+          (parsed.protocol === 'https:' && (h === 'events-ye.services' || h.endsWith('.events-ye.services'))) ||
+          (isLocalHost && (h === 'localhost' || h === '127.0.0.1'))
+        ) {
+          return cleanCustom;
+        }
       }
     } catch {
       // ignore storage errors

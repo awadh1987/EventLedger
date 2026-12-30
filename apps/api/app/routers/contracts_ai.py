@@ -427,6 +427,14 @@ async def update_or_return_contract(
         await db.refresh(contract)
         return _serialize_contract(contract)
 
+    if auth.user.user_type == UserType.INTERNAL_STAFF and auth.staff_role not in CONTRACT_AUTHOR_ROLES:
+        raise HTTPException(status_code=403, detail="Insufficient role permissions to modify event contracts")
+    if contract.client_signed_at:
+        raise HTTPException(
+            status_code=409,
+            detail="Signed contracts are immutable; create an amendment instead",
+        )
+
     if body.terms_ar is not None:
         contract.terms_ar = body.terms_ar
     if body.terms_en is not None:

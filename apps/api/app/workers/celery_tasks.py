@@ -44,25 +44,36 @@ celery_app.conf.beat_schedule = {
 async def _expire_hold_async(event_id_str: str, hold_hours: int | None = None) -> str:
     event_id = uuid.UUID(event_id_str)
     async with AsyncSessionLocal() as db:
-        ev = (await db.execute(select(Event).where(Event.id == event_id))).scalar_one_or_none()
+        ev = (
+            await db.execute(select(Event).where(Event.id == event_id).with_for_update())
+        ).scalar_one_or_none()
         if not ev or not is_hold_status(ev.status):
             return "SKIPPED"
         tenant = (await db.execute(select(Tenant).where(Tenant.id == ev.tenant_id))).scalar_one_or_none()
+        # AUD-BIZ-005: Always re-check hold expiry (respecting extended hold_expires_at) under row lock.
+        if tenant and not HoldPolicyService.is_hold_expired_unpaid(ev, tenant, now=utcnow()):
+            return "NOT_EXPIRED"
         if hold_hours is None:
             effective_hours = int(HoldPolicyService.get_policy(tenant)["hold_window_hours"])
         else:
             effective_hours = max(1, int(hold_hours))
 
         inv = (
-            await db.execute(select(Invoice).where(Invoice.event_id == ev.id, Invoice.tenant_id == ev.tenant_id))
+            await db.execute(
+                select(Invoice)
+                .where(Invoice.event_id == ev.id, Invoice.tenant_id == ev.tenant_id)
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if inv:
             milestones = (
                 await db.execute(
-                    select(PaymentMilestone).where(
+                    select(PaymentMilestone)
+                    .where(
                         PaymentMilestone.invoice_id == inv.id,
                         PaymentMilestone.tenant_id == ev.tenant_id,
                     )
+                    .with_for_update()
                 )
             ).scalars().all()
             if any(m.status in {"PAID", "UNDER_REVIEW", "VERIFIED"} or float(m.paid_amount) > 0 for m in milestones):
@@ -84,6 +95,7 @@ async def _expire_hold_async(event_id_str: str, hold_hours: int | None = None) -
                     user_id=ev.primary_client_id,
                     entry_id=accrual_je.id,
                     reason=f"{effective_hours}h unpaid hold expired",
+                    commit=False,
                 )
             inv.status = InvoiceStatus.VOIDED
 
@@ -188,12 +200,26 @@ def _run_worker_coro(coro):
     return asyncio.run(_runner())
 
 
-@celery_app.task(name="eventledger.expire_unpaid_48h_hold")
+@celery_app.task(
+    name="eventledger.expire_unpaid_48h_hold",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    max_retries=3,
+    soft_time_limit=120,
+    time_limit=180,
+)
 def expire_unpaid_48h_hold(event_id: str) -> str:
     return _run_worker_coro(_expire_hold_async(event_id))
 
 
-@celery_app.task(name="eventledger.sweep_overdue_48h_holds")
+@celery_app.task(
+    name="eventledger.sweep_overdue_48h_holds",
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    max_retries=2,
+    soft_time_limit=240,
+    time_limit=300,
+)
 def sweep_overdue_48h_holds() -> dict:
     return _run_worker_coro(sweep_overdue_48h_holds_async())
 

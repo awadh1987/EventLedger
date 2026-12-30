@@ -666,7 +666,10 @@ class CommsService:
             return ("SIMULATED_FALLBACK", f"sim-wa-{uuid.uuid4().hex[:12]}", sender_number, None)
 
         try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
+            from app.core.validators import validate_outbound_http_url
+
+            validate_outbound_http_url(api_url, require_https=True, allow_empty=False, max_len=255)
+            async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
                 if provider == "META_CLOUD_API":
                     url = f"{api_url.rstrip('/')}/{phone_number_id}/messages"
                     resp = await client.post(
@@ -693,9 +696,11 @@ class CommsService:
                 except Exception:
                     msg_id = None
                 return ("SENT", str(msg_id or f"wa-{uuid.uuid4().hex[:10]}"), sender_number, None)
-            return ("FAILED", None, sender_number, f"Provider HTTP {resp.status_code}: {resp.text[:250]}")
-        except Exception as exc:
-            return ("FAILED", None, sender_number, f"WhatsApp transport error: {str(exc)[:250]}")
+            return ("FAILED", None, sender_number, f"Provider HTTP {resp.status_code}")
+        except ValueError as exc:
+            return ("FAILED", None, sender_number, str(exc)[:160])
+        except Exception:
+            return ("FAILED", None, sender_number, "WhatsApp transport error")
 
     @staticmethod
     async def _dispatch_sms(
@@ -733,7 +738,10 @@ class CommsService:
             return ("SIMULATED_FALLBACK", f"sim-sms-{uuid.uuid4().hex[:12]}", sender_id, None)
 
         try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
+            from app.core.validators import validate_outbound_http_url
+
+            validate_outbound_http_url(api_url, require_https=True, allow_empty=False, max_len=255)
+            async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
                 resp = await client.post(
                     api_url,
                     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -741,9 +749,11 @@ class CommsService:
                 )
             if 200 <= resp.status_code < 300:
                 return ("SENT", f"sms-{uuid.uuid4().hex[:10]}", sender_id, None)
-            return ("FAILED", None, sender_id, f"SMS HTTP {resp.status_code}: {resp.text[:250]}")
-        except Exception as exc:
-            return ("FAILED", None, sender_id, f"SMS transport error: {str(exc)[:250]}")
+            return ("FAILED", None, sender_id, f"SMS HTTP {resp.status_code}")
+        except ValueError as exc:
+            return ("FAILED", None, sender_id, str(exc)[:160])
+        except Exception:
+            return ("FAILED", None, sender_id, "SMS transport error")
 
     @staticmethod
     def _smtp_send_sync(
@@ -758,6 +768,9 @@ class CommsService:
         body: str,
         reply_to: Optional[str] = None,
     ) -> None:
+        from app.core.validators import validate_smtp_target
+
+        validate_smtp_target(host, port)
         msg = EmailMessage()
         msg["Subject"] = subject
         msg["From"] = from_header
@@ -827,7 +840,10 @@ class CommsService:
 
         if api_url and api_key:
             try:
-                async with httpx.AsyncClient(timeout=6.0) as client:
+                from app.core.validators import validate_outbound_http_url
+
+                validate_outbound_http_url(api_url, require_https=True, allow_empty=False, max_len=255)
+                async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as client:
                     resp = await client.post(
                         api_url,
                         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -835,12 +851,17 @@ class CommsService:
                     )
                 if 200 <= resp.status_code < 300:
                     return ("SENT", f"mail-{uuid.uuid4().hex[:10]}", from_addr, None)
-                return ("FAILED", None, from_addr, f"Email HTTP {resp.status_code}: {resp.text[:250]}")
-            except Exception as exc:
-                return ("FAILED", None, from_addr, f"Email transport error: {str(exc)[:250]}")
+                return ("FAILED", None, from_addr, f"Email HTTP {resp.status_code}")
+            except ValueError as exc:
+                return ("FAILED", None, from_addr, str(exc)[:160])
+            except Exception:
+                return ("FAILED", None, from_addr, "Email transport error")
 
         if smtp_host and smtp_pw:
             try:
+                from app.core.validators import validate_smtp_target
+
+                validate_smtp_target(smtp_host, smtp_port)
                 await asyncio.to_thread(
                     CommsService._smtp_send_sync,
                     smtp_host,
@@ -855,8 +876,10 @@ class CommsService:
                     reply_to,
                 )
                 return ("SENT", f"smtp-{uuid.uuid4().hex[:10]}", from_addr, None)
-            except Exception as exc:
-                return ("FAILED", None, from_addr, f"SMTP error: {str(exc)[:250]}")
+            except ValueError as exc:
+                return ("FAILED", None, from_addr, str(exc)[:160])
+            except Exception:
+                return ("FAILED", None, from_addr, "SMTP delivery error")
 
         return ("SIMULATED_FALLBACK", f"sim-mail-{uuid.uuid4().hex[:12]}", from_addr, None)
 

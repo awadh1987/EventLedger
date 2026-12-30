@@ -1,7 +1,10 @@
 from datetime import datetime, timedelta
+import hashlib
+import hmac
+from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,40 +15,46 @@ from app.models.events import AuditLog, Event, GatePass, normalize_event_status_
 from app.models.tenant import Tenant
 from app.models.users import StaffRole, UserType
 from app.models.venue import Hall
-from app.services.entitlement_service import enforce_tenant_active_for_mutation, require_feature
+from app.services.entitlement_service import require_feature
 
 router = APIRouter(prefix="/api/v1", tags=["Security Gate & Offline Sync"])
 
+_GATE_SYNC_ROLES = {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SECURITY}
+_CLOCK_SKEW_TOLERANCE = timedelta(minutes=15)
+
 
 class GateCheckInBody(BaseModel):
-    qr_token: str
+    qr_token: str = Field(..., min_length=1, max_length=128)
 
 
 class OfflineMutationItem(BaseModel):
-    mutation_id: str
-    action_type: str
+    mutation_id: str = Field(..., min_length=1, max_length=128)
+    action_type: str = Field(..., min_length=1, max_length=64)
     payload: dict
     recorded_at: datetime
 
 
 class BatchSyncRequest(BaseModel):
-    device_id: str
-    mutations: list[OfflineMutationItem]
+    device_id: str = Field(..., min_length=1, max_length=64)
+    mutations: list[OfflineMutationItem] = Field(..., max_length=200)
+    device_signature: Optional[str] = Field(default=None, max_length=128)
 
 
 @router.post("/gate/check-in")
 async def gate_check_in(
     body: GateCheckInBody,
-    auth: AuthContext = Depends(
-        require_roles({UserType.INTERNAL_STAFF}, {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SECURITY})
-    ),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, _GATE_SYNC_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
     token = body.qr_token.strip()
     gp = (
-        await db.execute(select(GatePass).where(GatePass.qr_token == token, GatePass.tenant_id == auth.tenant_id))
+        await db.execute(
+            select(GatePass)
+            .where(GatePass.qr_token == token, GatePass.tenant_id == auth.tenant_id)
+            .with_for_update()
+        )
     ).scalar_one_or_none()
     if not gp:
         return {"result": "INVALID", "holder_name": "", "pass_type": "", "event_code": "", "checked_in_at": None}
@@ -105,7 +114,8 @@ async def gate_check_in(
 @router.get("/sync/manifest")
 async def get_offline_manifest(
     days_ahead: int = Query(default=60, ge=1, le=365),
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    # AUD-BIZ-007: Restrict offline pass manifest strictly to gate/ops roles.
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, _GATE_SYNC_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -200,7 +210,8 @@ async def get_offline_manifest(
 @router.post("/sync/batch")
 async def process_offline_batch(
     body: BatchSyncRequest,
-    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF})),
+    x_device_signature: Optional[str] = Header(default=None, alias="X-Device-Signature"),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, _GATE_SYNC_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     if not auth.tenant_id:
@@ -210,16 +221,50 @@ async def process_offline_batch(
         raise HTTPException(status_code=404, detail="Tenant not found")
     require_feature(tenant, "offline_gate_sync")
 
+    # AUD-BIZ-007: Optional tenant-configured HMAC-SHA256 verification for offline devices.
+    hmac_secret = str((tenant.settings or {}).get("offline_sync_hmac_secret") or "").strip()
+    if hmac_secret:
+        provided_sig = (x_device_signature or body.device_signature or "").strip()
+        first_mid = body.mutations[0].mutation_id if body.mutations else ""
+        signed_msg = f"{body.device_id}:{len(body.mutations)}:{first_mid}".encode("utf-8")
+        expected_sig = hmac.new(hmac_secret.encode("utf-8"), signed_msg, hashlib.sha256).hexdigest()
+        if not provided_sig or not hmac.compare_digest(provided_sig.lower(), expected_sig.lower()):
+            raise HTTPException(status_code=401, detail="Invalid offline device HMAC signature")
+
     sec_acts = auth.permissions.get("security") if "security" in auth.permissions else None
     has_gate_perm = auth.staff_role == StaffRole.OWNER or (
         ("edit" in sec_acts or "approve" in sec_acts)
         if sec_acts is not None
-        else (auth.staff_role in {StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SECURITY})
+        else (auth.staff_role in _GATE_SYNC_ROLES)
     )
 
+    # Preload recent offline sync mutation_ids for replay deduplication
+    existing_logs = (
+        await db.execute(
+            select(AuditLog.new_value)
+            .where(
+                AuditLog.tenant_id == auth.tenant_id,
+                AuditLog.action == "GATE_OFFLINE_SYNC_CHECKIN",
+            )
+            .order_by(AuditLog.created_at.desc())
+            .limit(2000)
+        )
+    ).scalars().all()
+    seen_keys: set[tuple[str, str]] = set()
+    for nv in existing_logs:
+        if isinstance(nv, dict) and nv.get("device_id") and nv.get("mutation_id"):
+            seen_keys.add((str(nv["device_id"])[:64], str(nv["mutation_id"])[:64]))
+
+    now = utcnow()
     processed_ids: list[str] = []
     results: list[dict] = []
     for item in body.mutations:
+        dedup_key = (body.device_id[:64], item.mutation_id[:64])
+        if dedup_key in seen_keys:
+            processed_ids.append(item.mutation_id)
+            results.append({"mutation_id": item.mutation_id, "result": "DUPLICATE_IGNORED"})
+            continue
+
         res_status = "IGNORED"
         if item.action_type == "GATE_QR_CHECKIN":
             if not has_gate_perm:
@@ -228,17 +273,25 @@ async def process_offline_batch(
             if token:
                 gp = (
                     await db.execute(
-                        select(GatePass).where(GatePass.qr_token == token, GatePass.tenant_id == auth.tenant_id)
+                        select(GatePass)
+                        .where(GatePass.qr_token == token, GatePass.tenant_id == auth.tenant_id)
+                        .with_for_update()
                     )
                 ).scalar_one_or_none()
+                recorded = item.recorded_at.replace(tzinfo=None) if item.recorded_at.tzinfo else item.recorded_at
                 if not gp:
                     res_status = "INVALID"
                 elif (gp.clearance_status or "APPROVED") != "APPROVED":
                     res_status = f"CLEARANCE_{gp.clearance_status}"
                 elif gp.is_checked_in:
                     res_status = "ALREADY_CHECKED_IN"
+                elif recorded > now + _CLOCK_SKEW_TOLERANCE:
+                    res_status = "INVALID_TIMESTAMP"
+                elif recorded > gp.valid_until + _CLOCK_SKEW_TOLERANCE:
+                    res_status = "EXPIRED"
+                elif recorded < gp.valid_from - _CLOCK_SKEW_TOLERANCE:
+                    res_status = "NOT_YET_VALID"
                 else:
-                    recorded = item.recorded_at.replace(tzinfo=None) if item.recorded_at.tzinfo else item.recorded_at
                     gp.is_checked_in = True
                     gp.checked_in_at = recorded
                     db.add(
@@ -250,12 +303,13 @@ async def process_offline_batch(
                             old_value={"is_checked_in": False},
                             new_value={
                                 "pass_id": str(gp.id),
-                                "device_id": body.device_id[:64],
-                                "mutation_id": item.mutation_id[:64],
+                                "device_id": dedup_key[0],
+                                "mutation_id": dedup_key[1],
                                 "checked_in_at": recorded.isoformat(),
                             },
                         )
                     )
+                    seen_keys.add(dedup_key)
                     res_status = "ADMITTED"
         processed_ids.append(item.mutation_id)
         results.append({"mutation_id": item.mutation_id, "result": res_status})

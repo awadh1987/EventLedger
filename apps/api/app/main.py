@@ -86,17 +86,20 @@ async def _lifespan(_app: FastAPI):
                     pass
 
 
+_is_prod = settings.APP_ENV.strip().lower() == "production"
 app = FastAPI(
     title="EventLedger (إيفنت ليدجر) API",
     version="3.0.0",
     description="Multi-Tenant Venue, Wedding Hall & Conference ERP + Client Portal API",
     lifespan=_lifespan,
+    docs_url=None if _is_prod else "/docs",
+    redoc_url=None if _is_prod else "/redoc",
+    openapi_url=None if _is_prod else "/openapi.json",
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^(https://([a-z0-9-]+\.)?events-ye\.services|https?://localhost(:\d+)?|https?://tauri\.localhost|tauri://localhost|capacitor://localhost|ionic://localhost)$",
-    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -160,6 +163,9 @@ async def security_headers_and_no_store_middleware(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if request.headers.get("authorization") or request.url.path.startswith(_PROTECTED_CACHE_PREFIXES):
         response.headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate"
         response.headers["Pragma"] = "no-cache"

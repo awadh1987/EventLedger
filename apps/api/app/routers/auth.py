@@ -27,6 +27,7 @@ from app.core.security import (
     record_auth_failure,
     resolve_effective_permissions,
     revoke_access_token_async,
+    revoke_user_tokens_async,
     verify_otp_code_async,
     verify_password,
 )
@@ -64,6 +65,7 @@ class OtpRequestBody(BaseModel):
 
 class Toggle2faBody(BaseModel):
     enabled: bool
+    current_password: Optional[str] = None
 
 
 class ChangePasswordBody(BaseModel):
@@ -459,7 +461,7 @@ async def password_login(body: LoginBody, request: Request, db: AsyncSession = D
             "scope": otp_dispatch["scope"],
             "resend_cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
         }
-        if settings.DEBUG:
+        if settings.allow_debug_otp:
             resp["dev_otp"] = otp_code
         return resp
 
@@ -487,11 +489,15 @@ async def request_otp(body: OtpRequestBody, request: Request, db: AsyncSession =
     now = datetime.now(timezone.utc)
     for k in [key for key, (exp_at, _) in _OTP_IDEMPOTENCY_CACHE.items() if exp_at <= now]:
         _OTP_IDEMPOTENCY_CACHE.pop(k, None)
-    if idem_key and idem_key in _OTP_IDEMPOTENCY_CACHE:
-        _, cached = _OTP_IDEMPOTENCY_CACHE[idem_key]
-        return dict(cached)
-
     purpose_key = "AUTH_2FA_OTP" if (body.purpose or "").strip().upper() in ("2FA", "AUTH_2FA_OTP") else "AUTH_PASSWORD_RESET"
+    scoped_idem_key = (
+        f"{extract_client_ip(request)}:{(body.tenant_slug or '').strip().lower()}:{(body.identifier or '').strip().lower()}:{purpose_key}:{idem_key}"
+        if idem_key
+        else ""
+    )
+    if scoped_idem_key and scoped_idem_key in _OTP_IDEMPOTENCY_CACHE:
+        _, cached = _OTP_IDEMPOTENCY_CACHE[scoped_idem_key]
+        return dict(cached)
     tenant = await _resolve_target_tenant(db, request, body.tenant_slug)
     user = await _find_user(db, body.identifier, tenant, password=body.password)
     if not user:
@@ -548,10 +554,12 @@ async def request_otp(body: OtpRequestBody, request: Request, db: AsyncSession =
         "scope": otp_dispatch["scope"],
         "resend_cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
     }
-    if settings.DEBUG:
+    if settings.allow_debug_otp:
         resp["dev_otp"] = otp_code
-    if idem_key:
-        _OTP_IDEMPOTENCY_CACHE[idem_key] = (now + timedelta(seconds=300), dict(resp))
+    if scoped_idem_key:
+        cached_resp = dict(resp)
+        cached_resp.pop("dev_otp", None)
+        _OTP_IDEMPOTENCY_CACHE[scoped_idem_key] = (now + timedelta(seconds=300), cached_resp)
     return resp
 
 
@@ -611,6 +619,7 @@ async def otp_login(body: OtpLoginBody, request: Request, db: AsyncSession = Dep
 
 @auth_router.post("/register-client")
 async def register_client(body: ClientRegisterBody, request: Request, db: AsyncSession = Depends(get_db)):
+    check_endpoint_rate_limit(request, "auth.register_client", max_requests=15, window_seconds=300)
     tenant = await _resolve_target_tenant(db, request, body.tenant_slug)
     if not tenant:
         raise HTTPException(status_code=400, detail="Tenant context required")
@@ -685,6 +694,7 @@ async def reset_password(body: ResetPasswordBody, request: Request, db: AsyncSes
         raise HTTPException(status_code=404, detail="User not found")
     user.password_hash = hash_password(body.new_password)
     user.phone_verified = True
+    await revoke_user_tokens_async(user.id)
     eff_tenant_id = None if is_super else user.tenant_id
     await CommsService.notify_and_whatsapp(
         db,
@@ -723,6 +733,12 @@ async def toggle_two_factor_auth(
                 detail="A valid WhatsApp phone number is required before enabling 2FA",
             )
         auth.user.phone = norm_phone
+    elif auth.user.is_2fa_enabled:
+        if not body.current_password or not verify_password(body.current_password, auth.user.password_hash):
+            raise HTTPException(
+                status_code=401,
+                detail="Current password is required to disable 2FA",
+            )
     auth.user.is_2fa_enabled = bool(body.enabled)
     await db.commit()
     return {"status": "UPDATED", "is_2fa_enabled": bool(auth.user.is_2fa_enabled), "phone": auth.user.phone}
@@ -740,6 +756,7 @@ async def change_password(
     if body.new_password == body.current_password:
         raise HTTPException(status_code=400, detail="New password must differ from current password")
     user.password_hash = hash_password(body.new_password)
+    await revoke_user_tokens_async(user.id)
     await db.commit()
     return {"status": "PASSWORD_CHANGED"}
 
@@ -818,6 +835,11 @@ async def update_me(
                     detail="A valid WhatsApp phone number is required before enabling 2FA",
                 )
             user.phone = norm_phone
+        elif user.is_2fa_enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="Disabling 2FA requires password re-authentication via POST /auth/2fa",
+            )
         user.is_2fa_enabled = bool(body.is_2fa_enabled)
         changed_fields["is_2fa_enabled"] = user.is_2fa_enabled
 

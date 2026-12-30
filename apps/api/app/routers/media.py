@@ -63,7 +63,25 @@ def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 65536):
                 break
             remaining -= len(data)
             yield data
-ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml"}
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+_SAFE_INLINE_MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".mov", ".m4v"}
+
+
+def _detect_media_format(head: bytes) -> tuple[str, str, str] | None:
+    """Return (media_type, mime_type, ext) from file magic bytes, or None if unsupported."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ("image", "image/png", ".png")
+    if head.startswith(b"\xff\xd8\xff"):
+        return ("image", "image/jpeg", ".jpg")
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ("image", "image/webp", ".webp")
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return ("image", "image/gif", ".gif")
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return ("video", "video/mp4", ".mp4")
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return ("video", "video/webm", ".webm")
+    return None
 ALLOWED_AVATAR_TYPES = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
@@ -204,7 +222,16 @@ async def upload_my_avatar(
         scope_slug = tenant.slug
 
     ext = raw_ext or ALLOWED_AVATAR_TYPES[content_type]
-    filename = f"{uuid.uuid4().hex}{ext}"
+    head = await file.read(64)
+    detected = _detect_media_format(head)
+    if not detected or detected[0] != "image":
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid avatar file signature. Allowed: JPEG, PNG, WebP, GIF.",
+        )
+    await file.seek(0)
+    _, detected_mime, detected_ext = detected
+    filename = f"{uuid.uuid4().hex}{detected_ext}"
     target_dir = get_media_root() / scope_slug / "avatars"
     target_dir.mkdir(parents=True, exist_ok=True)
     dest_path = target_dir / filename
@@ -226,7 +253,7 @@ async def upload_my_avatar(
     return {
         "url": public_url,
         "media_type": "image",
-        "content_type": content_type,
+        "content_type": detected_mime,
         "size_bytes": size_bytes,
         "persisted": bool(persist),
     }
@@ -242,16 +269,26 @@ async def upload_media_file(
         require_roles({UserType.INTERNAL_STAFF}, STAFF_MEDIA_ROLES, required_perm=("branding", "edit"))
     ),
 ):
-    content_type = (file.content_type or "").lower()
+    content_type = (file.content_type or "").lower().split(";", 1)[0].strip()
     if content_type not in ALLOWED_TYPES:
         raise HTTPException(status_code=400, detail=f"Unsupported file type: {content_type}")
+
+    head = await file.read(64)
+    detected = _detect_media_format(head)
+    if not detected:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported or invalid media file signature. Allowed: JPEG, PNG, WebP, GIF, MP4, WebM.",
+        )
+    await file.seek(0)
+    media_type, detected_mime, detected_ext = detected
 
     tenant = await _resolve_tenant(request, db, auth)
     safe_folder = re.sub(r"[^a-z0-9_-]", "", folder.lower()) or "general"
     target_dir = get_media_root() / tenant.slug / safe_folder
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    filename = _safe_filename(file.filename or "upload")
+    filename = f"{uuid.uuid4().hex}{detected_ext}"
     dest_path = target_dir / filename
 
     size_bytes = await _save_upload_file_with_limit(
@@ -263,11 +300,10 @@ async def upload_media_file(
     )
 
     public_url = f"/media/{tenant.slug}/{safe_folder}/{filename}"
-    media_type = "video" if content_type in ALLOWED_VIDEO_TYPES else "image"
     return {
         "url": public_url,
         "media_type": media_type,
-        "content_type": content_type,
+        "content_type": detected_mime,
         "size_bytes": size_bytes,
     }
 
@@ -290,10 +326,23 @@ async def update_profile_and_brand_media(
         db.add(branding)
 
     fields_set = payload.model_fields_set
+
     def _norm(v: str | None) -> str | None:
-        if isinstance(v, str):
-            return v.strip() or None
-        return v
+        if v is None:
+            return None
+        s = v.strip()
+        if not s:
+            return None
+        low = s.lower()
+        base = low.split("?", 1)[0].split("#", 1)[0]
+        if (
+            any(ch in s for ch in ("\r", "\n", "\x00", '"', "'", "<", ">"))
+            or low.startswith(("javascript:", "data:", "vbscript:"))
+            or base.endswith(".svg")
+            or not (s.startswith("/media/") or s.startswith("/uploads/") or low.startswith("https://"))
+        ):
+            raise HTTPException(status_code=400, detail="Invalid or unsafe media URL")
+        return s
 
     if "logo_light_url" in fields_set:
         branding.logo_light_url = _norm(payload.logo_light_url)
@@ -408,13 +457,17 @@ async def serve_public_media(file_path: str, request: Request):
         raise HTTPException(status_code=404, detail="Media asset not found")
 
     file_size = target.stat().st_size
-    content_type = _guess_media_type(target)
+    is_safe_inline = target.suffix.lower() in _SAFE_INLINE_MEDIA_EXTS
+    content_type = _guess_media_type(target) if is_safe_inline else "application/octet-stream"
     base_headers = {
         "Accept-Ranges": "bytes",
         "Cache-Control": "public, max-age=86400",
         "Cross-Origin-Resource-Policy": "cross-origin",
         "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
     }
+    if not is_safe_inline:
+        base_headers["Content-Disposition"] = f'attachment; filename="{target.name}"'
 
     range_header = (request.headers.get("range") or "").strip()
     if range_header and range_header.startswith("bytes="):

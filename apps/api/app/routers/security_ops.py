@@ -1,3 +1,4 @@
+import secrets
 import uuid
 from datetime import timedelta
 from decimal import Decimal
@@ -157,7 +158,7 @@ async def get_event_security_overview(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    ev = await verify_event_access(db, auth, event_id)
+    ev = await verify_event_access(db, auth, event_id, required_delegate_perm="canManageGuests")
     profile = (
         await db.execute(
             select(EventSecurityProfile).where(
@@ -362,7 +363,7 @@ async def create_security_pass(
     else:
         clearance_status = "PENDING_APPROVAL" if (body.require_approval or cat not in ("GUEST", "VIP")) else "APPROVED"
 
-    qr_token = f"QR-{ev.event_code}-{uuid.uuid4().hex[:6].upper()}"
+    qr_token = f"QR-{ev.event_code}-{secrets.token_hex(12).upper()}"
     gp = GatePass(
         tenant_id=auth.tenant_id,
         event_id=ev.id,
@@ -506,7 +507,7 @@ async def get_event_deposit_lifecycle(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    ev = await verify_event_access(db, auth, event_id)
+    ev = await verify_event_access(db, auth, event_id, required_delegate_perm="canViewFinance")
     inv = (
         await db.execute(select(Invoice).where(Invoice.event_id == event_id, Invoice.tenant_id == auth.tenant_id))
     ).scalar_one_or_none()

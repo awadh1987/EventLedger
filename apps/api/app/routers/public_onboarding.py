@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import create_access_token, hash_password
+from app.core.security import check_endpoint_rate_limit, create_access_token, hash_password
 from app.core.validators import (
     SLUG_REGEX,
     validate_email_strict,
@@ -244,7 +244,7 @@ class TenantRegisterRequest(BaseModel):
     owner_name: str = Field(..., min_length=2, max_length=120)
     owner_phone: str = Field(..., min_length=7, max_length=32)
     owner_email: Optional[str] = Field(default=None, max_length=160)
-    owner_password: str = Field(default="VenueOwner@2026", min_length=8, max_length=128)
+    owner_password: str = Field(..., min_length=8, max_length=128)
     currency: str = Field(default="YER", max_length=10)
     subscription_tier: SubscriptionTier = Field(default=SubscriptionTier.PRO)
     preferred_lang: str = Field(default="ar", max_length=10)
@@ -344,7 +344,8 @@ async def check_slug(slug: str = Query(..., min_length=2, max_length=40), db: As
 
 
 @router.post("/tenants/register")
-async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Depends(get_db)):
+async def register_tenant(payload: TenantRegisterRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    check_endpoint_rate_limit(request, "public.tenants.register", max_requests=10, window_seconds=300)
     clean_slug = re.sub(r"[^a-z0-9-]", "", payload.slug.lower().strip())
     if len(clean_slug) < 3 or clean_slug in {"www", "admin", "api", "app", "mail", "static"}:
         raise HTTPException(status_code=400, detail="Invalid or reserved subdomain slug")
@@ -387,8 +388,6 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
     tier_usd = TIER_CATALOG[resolved_tier]["price_monthly_usd"]
     cycle_usd = tier_usd * Decimal("10") if resolved_cycle == "yearly" else tier_usd
     bill_amount = convert_usd_amount(cycle_usd, bill_curr)
-    if payload.payment_amount is not None and payload.payment_amount > 0:
-        bill_amount = Decimal(str(payload.payment_amount)).quantize(Decimal("0.01"))
 
     now = utcnow()
     ref_clean = (payload.payment_reference or payload.payment_transfer_reference or "").strip()[:120] or None
@@ -407,12 +406,12 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
         billing_currency=bill_curr,
         subscription_tier=resolved_tier,
         selected_plan=resolved_tier.value,
-        subscription_status=SubscriptionStatus.TRIAL if is_trial else SubscriptionStatus.ACTIVE,
+        subscription_status=SubscriptionStatus.TRIAL if is_trial else SubscriptionStatus.SUSPENDED,
         trial_started_at=trial_started_at,
         trial_ends_at=trial_ends_at,
         trial_used_at=trial_used_at,
-        suspended_at=None,
-        suspension_reason=None,
+        suspended_at=None if is_trial else now,
+        suspension_reason=None if is_trial else "PAYMENT_PENDING_VERIFICATION",
         public_agenda_enabled=True,
         public_agenda_requires_approval=True,
         settings={
@@ -501,7 +500,7 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
                 due_date=trial_ends_at,
             )
     else:
-        resolved_billing_status = "paid_pending_verification" if ref_clean else "active"
+        resolved_billing_status = "paid_pending_verification"
         pm_final = pm_clean or "KURAIMI"
         plat_inv = PlatformInvoice(
             tenant_id=tenant.id,
@@ -510,13 +509,13 @@ async def register_tenant(payload: TenantRegisterRequest, db: AsyncSession = Dep
             billing_cycle=inv_cycle,
             amount=bill_amount,
             currency=bill_curr,
-            status="UNDER_REVIEW" if ref_clean else "PAID",
+            status="UNDER_REVIEW",
             payment_method_code=pm_final,
             transfer_reference=ref_clean,
-            notes=f"Direct permanent registration ({resolved_tier.value}/{resolved_cycle})",
+            notes=f"Direct permanent registration pending payment verification ({resolved_tier.value}/{resolved_cycle})",
             issued_at=now,
             due_date=now + timedelta(days=365 if resolved_cycle == "yearly" else 30),
-            paid_at=None if ref_clean else now,
+            paid_at=None,
         )
     db.add(plat_inv)
     await db.flush()

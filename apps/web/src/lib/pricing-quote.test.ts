@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculateVenueQuote, hasScheduleOverlap, isWeekendPeakDate } from './pricing-quote';
+import { calculateVenueQuote, hasScheduleOverlap, isWeekendPeakDate } from './pricing-quote.ts';
 
 test('isWeekendPeakDate flags Thursday and Friday as peak days', () => {
   // 2026-11-26 is Thursday, 2026-11-27 is Friday, 2026-11-28 is Saturday

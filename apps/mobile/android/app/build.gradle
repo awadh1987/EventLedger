@@ -40,10 +40,14 @@ android {
     }
     buildTypes {
         release {
+            def isReleaseTask = gradle.startParameter.taskNames.any { it.toLowerCase().contains('release') }
+            if (isReleaseTask && !hasElReleaseSigning) {
+                throw new GradleException('Release signing keystore missing: set EL_KEYSTORE_PROPERTIES or EL_KEYSTORE_FILE')
+            }
             if (hasElReleaseSigning) {
                 signingConfig signingConfigs.release
             }
-            minifyEnabled false
+            minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
     }

@@ -50,7 +50,9 @@ async def bulk_import_csv(
 ):
     if not auth.tenant_id:
         raise HTTPException(status_code=400, detail="Tenant context required")
-    raw = await file.read()
+    raw = await file.read(5 * 1024 * 1024 + 1)
+    if len(raw) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="CSV file exceeds maximum allowed size (5 MB)")
     if entity_type == "accounts":
         if auth.staff_role not in (StaffRole.OWNER, StaffRole.ADMIN, StaffRole.FINANCE) and auth.user.user_type != UserType.SUPER_ADMIN:
             raise HTTPException(status_code=403, detail="Only OWNER, ADMIN, or FINANCE may import Chart of Accounts")
@@ -60,6 +62,8 @@ async def bulk_import_csv(
             raise HTTPException(status_code=403, detail="Insufficient role for inventory import")
         return await ImportExportService.import_inventory_csv(db, auth.tenant_id, raw)
     if entity_type == "guests":
+        if auth.staff_role not in (StaffRole.OWNER, StaffRole.ADMIN, StaffRole.OPS_MANAGER, StaffRole.SECURITY) and auth.user.user_type != UserType.SUPER_ADMIN:
+            raise HTTPException(status_code=403, detail="Insufficient role for guest import")
         if not event_id:
             raise HTTPException(status_code=400, detail="event_id is required for guest list import")
         return await ImportExportService.import_guests_csv(db, auth.tenant_id, event_id, raw)

@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -73,8 +74,8 @@ async def _ensure_tables(db: AsyncSession) -> None:
                 last_error TEXT NOT NULL DEFAULT '',
                 last_triggered_at TIMESTAMPTZ,
                 created_by TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
@@ -94,7 +95,7 @@ async def _ensure_tables(db: AsyncSession) -> None:
                 error_message TEXT NOT NULL DEFAULT '',
                 attempt_count INT NOT NULL DEFAULT 1,
                 status TEXT NOT NULL DEFAULT 'pending',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
@@ -113,8 +114,8 @@ async def _ensure_tables(db: AsyncSession) -> None:
                 last_checked_at TIMESTAMPTZ,
                 verified_at TIMESTAMPTZ,
                 last_error TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
@@ -132,7 +133,7 @@ async def _ensure_tables(db: AsyncSession) -> None:
                 resource_id TEXT NOT NULL DEFAULT '',
                 details_json TEXT NOT NULL DEFAULT '{}',
                 ip_address TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
@@ -178,7 +179,7 @@ async def _record_audit(
 
 
 async def _resolve_isolated_workspace(db: AsyncSession, auth: AuthContext, request: Request) -> tuple[str, str, str]:
-    if auth.user_type == UserType.SUPER_ADMIN or not auth.tenant_id:
+    if auth.user.user_type == UserType.SUPER_ADMIN or not auth.tenant_id:
         bg_reason = (request.headers.get("X-Break-Glass-Reason") or "").strip()
         if not (ALLOW_SUPER_ADMIN_BREAK_GLASS and bg_reason):
             raise HTTPException(
@@ -189,8 +190,8 @@ async def _resolve_isolated_workspace(db: AsyncSession, auth: AuthContext, reque
     if not tenant:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Active isolated workspace required.")
     slug = str(tenant.slug).strip().lower()
-    actor_email = str(getattr(auth, "email", "") or getattr(auth, "user_id", "") or "workspace_admin")
-    actor_role = str(getattr(auth, "staff_role", None) or auth.user_type)
+    actor_email = str(auth.user.email or auth.user.id or "workspace_admin")
+    actor_role = str(auth.staff_role.value if auth.staff_role else auth.user.user_type.value)
     return slug, actor_email, actor_role
 
 
@@ -200,68 +201,41 @@ def _mask_secret(secret: str) -> str:
 
 
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    )
+    from app.core.validators import is_forbidden_ip
+
+    return is_forbidden_ip(ip_obj)
 
 
 def _validate_webhook_url(raw_url: str) -> str:
-    cleaned = (raw_url or "").strip()
-    if not cleaned or len(cleaned) > 512:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Valid webhook URL is required.")
-    parsed = urlparse(cleaned)
-    if (parsed.scheme or "").lower() not in ("https", "http"):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Webhook URL must use https:// (or public http://).")
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or host in ("localhost", "localhost.localdomain", "metadata.google.internal", "0.0.0.0", "::1") or host.endswith(
-        (".localhost", ".local", ".internal", ".home.arpa")
-    ):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "SSRF guardrail: localhost and private hosts are rejected.")
+    from app.core.validators import validate_outbound_http_url
+
     try:
-        if _is_forbidden_ip(ipaddress.ip_address(host)):
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "SSRF guardrail: private or loopback IPs are rejected.")
-    except ValueError:
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
-        except socket.gaierror:
-            infos = []
-        for info in infos:
-            addr = str(info[4][0]).split("%", 1)[0]
-            try:
-                if _is_forbidden_ip(ipaddress.ip_address(addr)):
-                    raise HTTPException(status.HTTP_400_BAD_REQUEST, "SSRF guardrail: hostname resolves to a private IP.")
-            except ValueError:
-                continue
-    return cleaned
+        validated = validate_outbound_http_url(raw_url, require_https=True, allow_empty=False, max_len=512)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    if not validated:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Valid HTTPS webhook URL is required.")
+    return validated
 
 
-def _dispatch_signed_webhook(target_url: str, secret: str, event_type: str, payload: dict[str, Any], delivery_id: str) -> tuple[int | None, int, str, bool]:
-    _validate_webhook_url(target_url)
+async def _dispatch_signed_webhook(target_url: str, secret: str, event_type: str, payload: dict[str, Any], delivery_id: str) -> tuple[int | None, int, str, bool]:
+    validated_url = _validate_webhook_url(target_url)
     ts = str(int(time.time()))
     body_str = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     sig = hmac.new(secret.encode("utf-8"), f"{ts}.{body_str}".encode("utf-8"), hashlib.sha256).hexdigest()
-    req = urllib.request.Request(
-        target_url,
-        data=body_str.encode("utf-8"),
-        headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "EventLedger-Webhook-Dispatcher/1.0",
-            "X-Platform-Signature": f"t={ts},v1={sig}",
-            "X-Platform-Timestamp": ts,
-            "X-Platform-Delivery-Id": delivery_id,
-            "X-Platform-Event": event_type,
-        },
-        method="POST",
-    )
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "EventLedger-Webhook-Dispatcher/1.0",
+        "X-Platform-Signature": f"t={ts},v1={sig}",
+        "X-Platform-Timestamp": ts,
+        "X-Platform-Delivery-Id": delivery_id,
+        "X-Platform-Event": event_type,
+    }
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            code = int(getattr(resp, "status", 200) or 200)
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
+            resp = await client.post(validated_url, content=body_str.encode("utf-8"), headers=headers)
+            code = int(resp.status_code)
             return code, int((time.monotonic() - t0) * 1000), "", 200 <= code < 300
     except urllib.error.HTTPError as exc:
         return int(exc.code), int((time.monotonic() - t0) * 1000), f"HTTP {exc.code}: {exc.reason}", False
@@ -351,7 +325,7 @@ def _serialize_domain(row: dict[str, Any]) -> dict[str, Any]:
 @router.get("/webhooks")
 async def list_webhooks(
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, _, _ = await _resolve_isolated_workspace(db, auth, request)
@@ -364,7 +338,7 @@ async def list_webhooks(
 @router.post("/webhooks", status_code=201)
 async def create_webhook(
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, actor_email, actor_role = await _resolve_isolated_workspace(db, auth, request)
@@ -399,7 +373,7 @@ async def create_webhook(
 async def update_webhook(
     webhook_id: str,
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, actor_email, actor_role = await _resolve_isolated_workspace(db, auth, request)
@@ -427,7 +401,7 @@ async def update_webhook(
 async def rotate_webhook_secret(
     webhook_id: str,
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, actor_email, actor_role = await _resolve_isolated_workspace(db, auth, request)
@@ -447,7 +421,7 @@ async def rotate_webhook_secret(
 async def delete_webhook(
     webhook_id: str,
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, actor_email, actor_role = await _resolve_isolated_workspace(db, auth, request)
@@ -465,7 +439,7 @@ async def delete_webhook(
 async def test_webhook(
     webhook_id: str,
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, actor_email, actor_role = await _resolve_isolated_workspace(db, auth, request)
@@ -476,7 +450,7 @@ async def test_webhook(
     delivery_id = f"dlv_{uuid.uuid4().hex[:16]}"
     row_id = f"wdr_{uuid.uuid4().hex[:14]}"
     payload = {"id": delivery_id, "event": "webhook.test", "workspace": slug, "timestamp": datetime.now(timezone.utc).isoformat(), "test": True, "data": {"webhookId": webhook_id, "webhookName": wh["name"]}}
-    code, latency, err_msg, ok_flag = _dispatch_signed_webhook(wh["target_url"], wh["signing_secret"], "webhook.test", payload, delivery_id)
+    code, latency, err_msg, ok_flag = await _dispatch_signed_webhook(wh["target_url"], wh["signing_secret"], "webhook.test", payload, delivery_id)
     st = "delivered" if ok_flag else "failed"
     await db.execute(
         text(
@@ -504,7 +478,7 @@ async def retry_delivery(
     webhook_id: str,
     delivery_id: str,
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, actor_email, actor_role = await _resolve_isolated_workspace(db, auth, request)
@@ -518,7 +492,7 @@ async def retry_delivery(
     payload = json.loads(str(prev.get("payload_json") or "{}"))
     orig_did = str(prev["delivery_id"])
     next_attempt = int(prev.get("attempt_count") or 1) + 1
-    code, latency, err_msg, ok_flag = _dispatch_signed_webhook(wh["target_url"], wh["signing_secret"], str(prev["event_type"]), payload, orig_did)
+    code, latency, err_msg, ok_flag = await _dispatch_signed_webhook(wh["target_url"], wh["signing_secret"], str(prev["event_type"]), payload, orig_did)
     st = "delivered" if ok_flag else "failed"
     row_id = f"wdr_{uuid.uuid4().hex[:14]}"
     await db.execute(
@@ -541,7 +515,7 @@ async def retry_delivery(
 @router.get("/domains")
 async def list_domains(
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, _, _ = await _resolve_isolated_workspace(db, auth, request)
@@ -553,7 +527,7 @@ async def list_domains(
 @router.post("/domains", status_code=201)
 async def link_domain(
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, actor_email, actor_role = await _resolve_isolated_workspace(db, auth, request)
@@ -579,7 +553,7 @@ async def link_domain(
 async def verify_domain(
     domain_id: str,
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, actor_email, actor_role = await _resolve_isolated_workspace(db, auth, request)
@@ -601,13 +575,13 @@ async def verify_domain(
         txt_ok = tok in (proc.stdout or "")
     except Exception:
         txt_ok = False
-    verified = bool(resolved_ips or txt_ok)
+    verified = bool(txt_ok)
     next_st = "VERIFIED" if verified else "PENDING_DNS"
     next_ssl = "SSL_PENDING" if verified else "PENDING"
     note = (
-        f"DNS verified for {dom} ({', '.join(resolved_ips[:2]) or 'TXT matched'}). SSL pending manual Nginx/Certbot reload."
+        f"TXT ownership verified for {dom}."
         if verified
-        else f"Pending DNS propagation for {dom}. Point CNAME to {PRIMARY_PLATFORM_DOMAIN} or add TXT record."
+        else f"Pending TXT verification for {dom}. Add TXT record _eventledger-verify.{dom} with your verification token."
     )
     await db.execute(
         text("UPDATE workspace_custom_domains SET status=:st, ssl_status=:ssl, last_checked_at=NOW(), verified_at=CASE WHEN :v THEN NOW() ELSE verified_at END, last_error=:err, updated_at=NOW() WHERE id=:id AND workspace_slug=:s"),
@@ -623,7 +597,7 @@ async def verify_domain(
 async def unlink_domain(
     domain_id: str,
     request: Request,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, actor_email, actor_role = await _resolve_isolated_workspace(db, auth, request)
@@ -644,7 +618,7 @@ async def unlink_domain(
 async def list_audit_logs(
     request: Request,
     limit: int = 40,
-    auth: AuthContext = Depends(require_roles(WORKSPACE_ADMIN_ROLES)),
+    auth: AuthContext = Depends(require_roles({UserType.INTERNAL_STAFF}, WORKSPACE_ADMIN_ROLES)),
     db: AsyncSession = Depends(get_db),
 ):
     slug, _, _ = await _resolve_isolated_workspace(db, auth, request)

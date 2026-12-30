@@ -302,22 +302,32 @@ export function GatePassQrModal({
     </div>
     ${footerHtml}
   </div>
-  <script>
-    window.onload = function () {
-      setTimeout(function () {
-        window.print();
-        window.onafterprint = function () { window.close(); };
-      }, 150);
-    };
-  </script>
 </body>
 </html>`);
     printWin.document.close();
+    // AUD-FE-005: Trigger print from parent window instead of inline <script> tag.
+    printWin.addEventListener('load', () => {
+      window.setTimeout(() => {
+        try {
+          printWin.print();
+          printWin.addEventListener('afterprint', () => printWin.close(), { once: true });
+        } catch {
+          // ignore print window close errors
+        }
+      }, 150);
+    }, { once: true });
   };
 
   return (
     <div
       dir={isRtl ? 'rtl' : 'ltr'}
+      role="dialog"
+      aria-modal="true"
+      aria-label={isRtl ? 'بطاقة تصريح الدخول — رمز QR' : 'Gate Pass QR Ticket'}
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') onClose();
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-xs"
       onClick={onClose}
     >

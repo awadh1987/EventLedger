@@ -329,7 +329,8 @@ function ScreenDataBlock({
                   );
                 }
                 const obj = row as Record<string, unknown>;
-                const mapsUrl = typeof obj.maps_url === 'string' ? obj.maps_url : null;
+                const rawMapsUrl = typeof obj.maps_url === 'string' ? obj.maps_url.trim() : '';
+                const mapsUrl = /^https?:\/\//i.test(rawMapsUrl) ? rawMapsUrl : null;
                 return (
                   <div
                     key={i}
@@ -458,7 +459,7 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
         if (!active || !data?.contextEnvelope) return;
         setContextBadge({ ar: data.contextEnvelope.badgeAr, en: data.contextEnvelope.badgeEn });
       })
-      .catch(() => {});
+      .catch(() => { });
     return () => { active = false; };
   }, [isAuthenticated, pathname, locale, selectedAccent, readAuthBearer]);
 
@@ -1087,11 +1088,10 @@ export function AgentWorkspaceDrawer({ locale }: { locale: 'ar' | 'en' }) {
                       );
                     }
                   }}
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
-                    teacherOpen
-                      ? 'border-amber-400 bg-amber-400 text-slate-950'
-                      : 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                  }`}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${teacherOpen
+                    ? 'border-amber-400 bg-amber-400 text-slate-950'
+                    : 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                    }`}
                 >
                   <GraduationCap className="h-3 w-3" />
                   <span>{tr('المعلم الذكي', 'Teacher AI')}</span>

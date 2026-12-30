@@ -4,6 +4,7 @@ import {
   buildCateringCsv,
   escapeHtml,
   filterRsvpRoster,
+  formatTravelSummary,
   getCateringStats,
   normalizeDietaryTags,
   parsePartySizeCount,
@@ -13,6 +14,7 @@ import {
   type RsvpRecord,
 } from '../lib/weddingStore';
 import { readRsvpRoster, saveRsvpRoster } from './rsvp';
+import { isHostStaffMode } from '../lib/eventLedgerClient';
 import { getCurrentLanguage, getT } from '../lib/i18n';
 import { fetchEventLedgerRsvps, syncGuestCheckIn } from '../lib/eventLedgerClient';
 
@@ -42,6 +44,14 @@ export function initCateringRsvpView(mount: HTMLElement): CateringViewHandle {
   function render() {
     const t = getT();
     const isAr = getCurrentLanguage() === 'ar';
+    if (!isHostStaffMode()) {
+      mount.innerHTML = `<div class="registry-empty" role="status">${escapeHtml(
+        isAr
+          ? 'سجل الضيوف والمتطلبات الغذائية متاح فقط لإدارة الحفل والموظفين المصرح لهم عبر لوحة التحكم.'
+          : 'The catering roster and check-in panel are restricted to authorized hosts and EventLedger staff.'
+      )}</div>`;
+      return;
+    }
     const stats = getCateringStats(roster);
     const filtered = filterRsvpRoster(roster, {
       dietary: dietaryFilter,
@@ -302,13 +312,27 @@ export function initCateringRsvpView(mount: HTMLElement): CateringViewHandle {
     const searchEl = mount.querySelector<HTMLInputElement>('#cateringSearchInput');
     searchEl?.addEventListener('input', () => {
       searchQuery = searchEl.value;
-      const pos = searchEl.selectionStart ?? searchQuery.length;
-      render();
-      const nextInput = mount.querySelector<HTMLInputElement>('#cateringSearchInput');
-      if (nextInput) {
-        nextInput.focus();
-        nextInput.setSelectionRange(pos, pos);
-      }
+      // AUD-FE-006: Update ONLY the roster rows container to preserve Arabic IME composition.
+      const ledgerEl = mount.querySelector<HTMLElement>('[data-testid="catering-roster"]');
+      if (!ledgerEl) return;
+      const updated = filterRsvpRoster(roster, {
+        dietary: dietaryFilter,
+        attendance: attendanceFilter,
+        query: searchQuery,
+      });
+      const curLang = getCurrentLanguage();
+      const nextRowsHtml =
+        updated.length === 0
+          ? `<div class="registry-empty">${escapeHtml(t.catering.emptyState)}</div>`
+          : updated
+              .map((rec) => {
+                const isAccept = rec.choice === 'accept';
+                const travelSummary = formatTravelSummary(rec.travel);
+                return `<article class="catering-row"><div class="catering-col-guest"><div class="catering-guest-name">${escapeHtml(rec.name)}</div><div class="catering-guest-meta">${escapeHtml(rec.email)}</div></div><div class="catering-col-status"><div class="catering-attendance-text ${isAccept ? 'is-accept' : 'is-decline'}">${escapeHtml(isAccept ? t.catering.badgeAccepted : t.catering.badgeDeclined)}</div></div><div class="catering-col-dietary">${escapeHtml((rec.dietaryRequirements || []).join(', ') || '—')}</div><div class="catering-col-travel">${escapeHtml(travelSummary || '—')}</div><div class="catering-col-checkin">${escapeHtml(rec.passCode || '')}</div></article>`;
+              })
+              .join('');
+      const headEl = ledgerEl.querySelector('.catering-ledger-head');
+      ledgerEl.innerHTML = (headEl ? headEl.outerHTML : '') + nextRowsHtml;
     });
 
     mount

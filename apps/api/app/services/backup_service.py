@@ -287,10 +287,12 @@ def _pg_dump_to_file_sync(url_str: str, final_dump_path: Path) -> None:
     if parsed.password:
         env["PGPASSWORD"] = str(parsed.password)
     try:
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, timeout=600)
         if res.returncode != 0:
-            err = (res.stderr or res.stdout or "pg_dump failed").strip()[:400]
-            raise HTTPException(status_code=500, detail=f"PostgreSQL backup failed: {err}")
+            import logging
+
+            logging.getLogger(__name__).error("pg_dump failed (rc=%s): %s", res.returncode, (res.stderr or res.stdout or "").strip()[:400])
+            raise HTTPException(status_code=500, detail="PostgreSQL backup failed; check server logs for details")
         tmp_dump.replace(final_dump_path)
     finally:
         tmp_dump.unlink(missing_ok=True)
@@ -301,7 +303,15 @@ def _pg_restore_from_file_sync(url_str: str, dump_path: Path) -> None:
     if not pg_restore_bin:
         raise HTTPException(status_code=500, detail="pg_restore binary is not installed on this host")
     parsed = make_url(url_str)
-    cmd = [pg_restore_bin, "--clean", "--if-exists", "--no-owner", "--no-privileges"]
+    cmd = [
+        pg_restore_bin,
+        "--clean",
+        "--if-exists",
+        "--no-owner",
+        "--no-privileges",
+        "--single-transaction",
+        "--exit-on-error",
+    ]
     if parsed.host:
         cmd.extend(["-h", str(parsed.host)])
     if parsed.port:
@@ -315,18 +325,35 @@ def _pg_restore_from_file_sync(url_str: str, dump_path: Path) -> None:
     env = os.environ.copy()
     if parsed.password:
         env["PGPASSWORD"] = str(parsed.password)
-    res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, timeout=600)
     if res.returncode != 0:
-        err = (res.stderr or res.stdout or "pg_restore failed").strip()[:400]
-        raise HTTPException(status_code=500, detail=f"PostgreSQL restore failed: {err}")
+        import logging
+
+        logging.getLogger(__name__).error("pg_restore failed (rc=%s): %s", res.returncode, (res.stderr or res.stdout or "").strip()[:400])
+        raise HTTPException(status_code=500, detail="PostgreSQL restore failed; database transaction rolled back")
+
+
+_BACKUP_ENC_MAGIC = b"ELENC1:"
+
+
+def _get_backup_fernet():
+    key = (getattr(settings, "BACKUP_ENCRYPTION_KEY", "") or "").strip()
+    if not key:
+        return None
+    from cryptography.fernet import Fernet
+
+    return Fernet(key.encode("utf-8"))
 
 
 def _write_json_gz_sync(payload: dict[str, Any], final_gz_path: Path) -> None:
     tmp_gz = final_gz_path.with_name(f"{final_gz_path.name}.gz.tmp")
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     try:
-        with gzip.open(tmp_gz, "wb", compresslevel=6) as gz_fh:
-            gz_fh.write(encoded)
+        compressed = gzip.compress(encoded, compresslevel=6)
+        fernet = _get_backup_fernet()
+        out_bytes = (_BACKUP_ENC_MAGIC + fernet.encrypt(compressed)) if fernet is not None else compressed
+        with tmp_gz.open("wb") as fh:
+            fh.write(out_bytes)
         tmp_gz.replace(final_gz_path)
     finally:
         tmp_gz.unlink(missing_ok=True)
@@ -334,8 +361,15 @@ def _write_json_gz_sync(payload: dict[str, Any], final_gz_path: Path) -> None:
 
 def _read_json_gz_sync(gz_path: Path) -> dict[str, Any]:
     try:
-        with gzip.open(gz_path, "rb") as gz_fh:
-            raw = gz_fh.read()
+        raw_file = gz_path.read_bytes()
+        if raw_file.startswith(_BACKUP_ENC_MAGIC):
+            fernet = _get_backup_fernet()
+            if fernet is None:
+                raise ValueError("BACKUP_ENCRYPTION_KEY is required to decrypt this archive")
+            compressed = fernet.decrypt(raw_file[len(_BACKUP_ENC_MAGIC):])
+        else:
+            compressed = raw_file
+        raw = gzip.decompress(compressed)
         data = json.loads(raw.decode("utf-8"))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Backup archive is unreadable or corrupted: {exc}") from exc
@@ -530,6 +564,22 @@ class BackupService:
         sweep_orphans: bool = True,
     ) -> dict[str, int]:
         now = utcnow()
+        # AUD-OPS-005: Always keep at least the latest COMPLETED backup per (scope, tenant_id).
+        all_completed = (
+            await db.execute(
+                select(BackupRecord)
+                .where(BackupRecord.status == "COMPLETED")
+                .order_by(BackupRecord.created_at.desc())
+            )
+        ).scalars().all()
+        protected_latest_ids: set[uuid.UUID] = set()
+        seen_scopes: set[tuple[str, Optional[uuid.UUID]]] = set()
+        for c_rec in all_completed:
+            key = (str(c_rec.scope), c_rec.tenant_id)
+            if key not in seen_scopes:
+                seen_scopes.add(key)
+                protected_latest_ids.add(c_rec.id)
+
         expired_rows = (
             await db.execute(select(BackupRecord).where(BackupRecord.expires_at <= now))
         ).scalars().all()
@@ -537,6 +587,8 @@ class BackupService:
         purged_records = 0
         freed_bytes = 0
         for rec in expired_rows:
+            if rec.id in protected_latest_ids:
+                continue
             file_bytes = int(rec.file_size_bytes or 0)
             try:
                 path = _resolve_contained_path(rec.file_path)
@@ -1474,9 +1526,16 @@ class BackupService:
                 existing_u.is_active = False
         await db.flush()
 
+        valid_user_ids = (
+            set((await db.execute(select(User.id).where(User.tenant_id == tid))).scalars().all()) | {actor.id}
+        )
+
         for row in payload.get("client_profiles") or []:
             uid = _parse_uuid(row["user_id"])
-            assert uid is not None
+            if uid is None or uid not in restored_client_ids:
+                continue
+            archived_by = _parse_uuid(row.get("archived_by_id"))
+            safe_archived_by = archived_by if (archived_by is not None and archived_by in valid_user_ids) else None
             cp_existing = (await db.execute(select(ClientProfile).where(ClientProfile.user_id == uid))).scalar_one_or_none()
             if cp_existing is None:
                 db.add(
@@ -1493,7 +1552,7 @@ class BackupService:
                         notes=row.get("notes"),
                         is_archived=bool(row.get("is_archived", False)),
                         archived_at=_parse_dt(row.get("archived_at")),
-                        archived_by_id=_parse_uuid(row.get("archived_by_id")),
+                        archived_by_id=safe_archived_by,
                         archive_reason=row.get("archive_reason"),
                     )
                 )
@@ -1509,10 +1568,8 @@ class BackupService:
                 cp_existing.notes = row.get("notes")
                 cp_existing.is_archived = bool(row.get("is_archived", False))
                 cp_existing.archived_at = _parse_dt(row.get("archived_at"))
-                cp_existing.archived_by_id = _parse_uuid(row.get("archived_by_id"))
+                cp_existing.archived_by_id = safe_archived_by
                 cp_existing.archive_reason = row.get("archive_reason")
-
-        valid_user_ids = set((await db.execute(select(User.id))).scalars().all()) | {actor.id}
 
         def _req_user(raw: Any) -> uuid.UUID:
             u = _parse_uuid(raw)
@@ -1545,9 +1602,15 @@ class BackupService:
                     lifecycle=row.get("lifecycle") or "ACTIVE",
                 )
             )
+        restored_coa_ids = {cid for cid in (_parse_uuid(row["id"]) for row in coa_list) if cid is not None}
         await db.flush()
         for cid, pid in coa_pending_parents:
-            await db.execute(update(ChartOfAccount).where(ChartOfAccount.id == cid).values(parent_id=pid))
+            if pid in restored_coa_ids:
+                await db.execute(
+                    update(ChartOfAccount)
+                    .where(ChartOfAccount.id == cid, ChartOfAccount.tenant_id == tid)
+                    .values(parent_id=pid)
+                )
 
         acfg = payload.get("accounting_config")
         if isinstance(acfg, dict):
@@ -1846,9 +1909,17 @@ class BackupService:
                     created_at=_parse_dt(row.get("created_at")) or utcnow(),
                 )
             )
+        restored_je_ids = {
+            jid for jid in (_parse_uuid(row["id"]) for row in (payload.get("journal_entries") or [])) if jid is not None
+        }
         await db.flush()
         for je_id, rev_id in je_pending_reversals:
-            await db.execute(update(JournalEntry).where(JournalEntry.id == je_id).values(reversed_entry_id=rev_id))
+            if rev_id in restored_je_ids:
+                await db.execute(
+                    update(JournalEntry)
+                    .where(JournalEntry.id == je_id, JournalEntry.tenant_id == tid)
+                    .values(reversed_entry_id=rev_id)
+                )
 
         for row in payload.get("journal_lines") or []:
             db.add(

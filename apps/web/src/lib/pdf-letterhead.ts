@@ -165,9 +165,17 @@ export function buildPrintLetterheadHtml(opts: PrintLetterheadOptions): {
 
   const venue = (opts.venueName || '').trim() || (isAr ? 'القاعة' : 'Venue');
   const initial = venue.charAt(0).toUpperCase() || 'V';
-  const safeLogo = (opts.logoUrl || '').trim();
+  const rawLogo = (opts.logoUrl || '').trim();
+  const safeLogo =
+    rawLogo &&
+    !/[<>'"\r\n]/.test(rawLogo) &&
+    (/^https?:\/\//i.test(rawLogo) ||
+      (rawLogo.startsWith('/') && !rawLogo.startsWith('//')) ||
+      /^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(rawLogo))
+      ? rawLogo
+      : '';
   const markHtml = safeLogo
-    ? `<img src="${escapeHtml(safeLogo)}" alt="${escapeHtml(venue)}" class="el-lh-logo" onerror="this.style.display='none'" />`
+    ? `<img src="${escapeHtml(safeLogo)}" alt="${escapeHtml(venue)}" class="el-lh-logo" />`
     : `<div class="el-lh-monogram">${escapeHtml(initial)}</div>`;
   const attrHtml = `<bdi dir="rtl">مدعوم من إيفنت ليدجر</bdi> &nbsp;•&nbsp; <bdi dir="ltr">Powered by EventLedger</bdi>`;
   const contactParts: string[] = [];

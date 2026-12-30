@@ -256,7 +256,7 @@ async def synthesize_cloud_speech_wav(
             started = time.monotonic()
             url = f"{base_url}/models/{model}:generateContent"
             try:
-                resp = await client.post(url, params={"key": api_key}, json=payload)
+                resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
                 duration_ms = int((time.monotonic() - started) * 1000)
                 if resp.status_code != 200:
                     logger.info(
